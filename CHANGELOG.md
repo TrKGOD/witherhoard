@@ -1,6 +1,51 @@
 # Changelog
 
 ## Unreleased
+- **Reflected-input soundness, and a reflection executor** (full inventory in
+  `docs/CAPABILITY_AUDIT.md`).
+  - *Fixed a false-positive oracle.* `oracles.reflected_input` treated a marker reflected in an
+    "executable context" (`html_body`, `html_attribute`, `script`) as **SUPPORTED**. A probe marker is
+    alphanumeric, so it returns byte-identical whether or not the payload around it was escaped:
+    `<p>MARKER</p>` was a confirmed XSS, as almost any application that echoes a search term would have
+    produced, and a test asserted it. The oracle now separates *echoed*, *injected* and *executed*, and
+    only the last confirms — see `docs/EXPLOIT_VALIDATION.md`. New `core/html_context.py` performs the
+    analysis, with the three `html.parser` behaviours it depends on pinned against the real parser
+    (`tests/test_html_context.py`), including the trap that attribute values are entity-decoded whatever
+    `convert_charrefs` says.
+  - *Markup injection is now established, not guessed.* An element or attribute **name** carrying the
+    marker is a deterministic proof that the probe's markup survived, because neither is ever
+    entity-decoded. It is reported as a prioritised lead and still not a finding: a CSP, a sandbox
+    attribute or the sink's own escaping can all stop injected markup from running. The signal is gated on
+    the response being served as HTML — a JSON body that echoes the probe injects no element.
+  - *The `xss` family is executed rather than only planned.* `core/pipeline/executor.py` gained a
+    single-request strategy shape and sends one **inert** probe (an unknown element, which a browser
+    builds as an `HTMLUnknownElement` that runs no script, fires no handler and issues no request). Its
+    ceiling is `INCONCLUSIVE` and a test pins that ceiling. Guards in the executor itself, independent of
+    planner policy: read-only methods only, no templated paths, and no credential parameters — `_safe_url`
+    redacts a sensitive parameter's value before storage, so probing one would destroy the evidence the
+    oracle needs. Confirming reflected XSS additionally needs a `dom_execution` artifact; the oracle and
+    the vault-resolved evidence role exist and are tested, and nothing in this release produces one.
+  - *Fixed a bypassed approval gate.* `core/planner/candidates.py` computed `state_changing` from the
+    endpoint's method, honoured it for the `ssrf` and `idor_bola` families, and hardcoded `False` for
+    `sqli` and `xss` — so an injection or reflection probe against a POST/PUT/PATCH/DELETE endpoint
+    reached `READY` without the operator approval `PolicyValidator` exists to require.
+  - *Fixed a benchmark that scored the unsound rule against itself.* `core/benchmark/runner.py` built the
+    positive reflected-input case as the plain echo above, so the XSS arm's precision/recall was
+    meaningless.
+  - *Fixed a context-losing parse.* `core/html_context.py` unwound its element stack
+    unconditionally, so one end tag matching nothing open cleared the whole stack and misreported the
+    sink for everything after it (`<textarea></span>MARKER</textarea>` read as HTML body text).
+  - *Fixed a defeated test seam.* `core/auth/playwright_runner.py` imported the optional
+    `playwright.sync_api` before checking for the injected driver that replaces it, so six browser-guard
+    tests errored instead of running without the optional package — the scope-guard, IP-pinning,
+    request-blocking and credential-scrubbing tests were silently not running outside CI.
+  - *Repository QA and publishing are runnable locally again.* `hooks/command_guard.py` denied every
+    command without `config/engagement.local.json`, so with no engagement configured neither the
+    documented local checks nor `git` could run at all. It now recognises exactly the commands in README
+    "Local checks", plus a fixed git set for publishing a development branch, and permits either only
+    while no engagement is active — refusing when that cannot be established. History rewriting, hook
+    bypassing, remote retargeting and anything reaching outside the repository stay denied
+    unconditionally. The active-execution path is unchanged.
 - CI supply chain: every third-party GitHub Action is pinned to a full commit SHA (the release is kept in a
   trailing comment), the container test image to a digest, and the tools CI installs by name (`pip-audit`,
   and `@anthropic-ai/claude-code` in the gated agent-benchmark job) to exact versions, so a change in what CI
@@ -17,9 +62,10 @@
   - *Pipeline*: `core/pipeline/` connects discovery, graph facts, hypotheses, deterministic policy, tool
     selection, the scope-enforcing broker, the evidence vault, independent validation, graph/coverage and
     the next cycle, proven end to end against a local synthetic access-control fixture
-    (`tests/test_pipeline_e2e.py`, measured in `tests/test_pipeline_metrics.py`). Only object-level and
-    function-level authorization have automated executors; SQLi/XSS/SSRF hypotheses are recorded as
-    `INCONCLUSIVE` with a structured request for specialist testing and are counted as not executed.
+    (`tests/test_pipeline_e2e.py`, measured in `tests/test_pipeline_metrics.py`). At the time of this
+    entry only object-level and function-level authorization had automated executors; SQLi/XSS/SSRF
+    hypotheses were recorded as `INCONCLUSIVE` with a structured request for specialist testing and
+    counted as not executed. (Reflection gained an executor later — see the reflected-input entry above.)
   - *Persistence*: execution ledger (migration `014`) with compare-and-swap transitions, leases, an
     append-only event log, evidence↔execution links and crash reconciliation that never re-sends a request;
     migrations gained checksums, gap/duplicate detection and staged upgrade (`scripts/migrate.py`).

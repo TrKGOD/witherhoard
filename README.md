@@ -64,7 +64,7 @@ A deterministic, CI-safe evaluation harness, documented in [docs/BENCHMARK_LAB.m
 
 A repository-wide revalidation hardened the existing components and connected them into one pipeline. The register of defects found and fixed, what is verified and how, and what is **not**, is [docs/REVALIDATION_STATUS.md](docs/REVALIDATION_STATUS.md). In short:
 
-- `core/pipeline/` runs observation → hypothesis → prioritisation → deterministic policy → tool selection → authorised execution → evidence → independent validation → graph/coverage → next cycle, end to end against a local synthetic fixture (`tests/test_pipeline_e2e.py`). Only the two authorization classes (object-level and function-level access control) have automated executors; hypotheses for other classes are recorded as `INCONCLUSIVE` with a structured request for specialist testing and are counted as *not executed*.
+- `core/pipeline/` runs observation → hypothesis → prioritisation → deterministic policy → tool selection → authorised execution → evidence → independent validation → graph/coverage → next cycle, end to end against a local synthetic fixture (`tests/test_pipeline_e2e.py`). Three hypothesis families have automated executors: the two authorization classes (object-level and function-level access control), which can reach a confirmed finding, and reflection, which sends one benign non-executing markup probe and can reach only `INCONCLUSIVE`. The remaining families (SQL injection, SSRF) are recorded as `INCONCLUSIVE` with a structured request for specialist testing and are counted as *not executed*.
 - `core/execution_ledger.py` (migration `014`): one state machine for every request and tool run, with leases and crash reconciliation that never re-sends anything automatically.
 - `core/netpolicy.py`, `core/redaction.py`, `core/pathsafe.py`, `core/runtime.py`: centralised destination policy, secret redaction, link/junction-aware path confinement and cross-platform executable lookup.
 - Validation only trusts evidence it resolved from the vault and re-hashed; the container worker backend fails closed; experience memory promotes only validated findings; Skills are version- and hash-pinned; agent contracts are checked against the code (`docs/AGENT_CONTRACTS.md`).
@@ -125,6 +125,17 @@ python -m unittest discover -s tests -v
 python scripts/evaluate_benchmark.py --cases benchmarks/cases --predictions benchmarks/predictions.example.json --allow-missing
 pre-commit run --all-files
 ```
+
+`hooks/command_guard.py` recognises exactly the commands above as repository QA, and a fixed set of
+git commands as publishing, and permits either **only while no engagement is active** — in keeping
+with the assessment-vs-engineering separation in `CLAUDE.md`. If any engagement database holds an
+active engagement, or if that cannot be established, both are refused, so neither can run
+concurrently with live testing; pause the engagement first. The git set covers read-only
+inspection, `add -A`, `commit -F <.local/*.txt>`, `checkout [-b] <branch>` and
+`push -u origin <branch>`. Anything that rewrites history, bypasses a hook, retargets a remote or
+escapes the repository (`--amend`, `--force`, `--no-verify`, `reset --hard`, `rebase`, `remote`,
+`config`, `-c`, `-C`, `--git-dir`, `--work-tree`, `clean`) stays denied, whether or not an
+engagement is active. Nothing about the active-execution path is affected.
 
 Dependencies are split: `requirements.txt` (runtime: `jsonschema`, `cryptography`), `requirements-browser.txt` (optional Playwright; the framework and its tests run without it and the real-browser tests report an explicit skip unless `WITHERHOARD_REQUIRE_BROWSER=1`, which the CI `test` job sets so that a broken Chromium install fails instead of skipping) and `requirements-dev.txt` (both plus tooling). The example predictions cover only a few of the synthetic cases, so the last evaluator command needs `--allow-missing`; it is an evaluator fixture, not an agent run.
 
@@ -229,7 +240,8 @@ This is a fixed sequential specialist-pipeline simulation, not autonomous Orches
 - Managed KMS integration, automated redaction review, retention/deletion and immutable evidence storage. (Operator-managed multi-key vault rotation exists: `python scripts/auth.py rotate-keys`.)
 - Hardened multi-user filesystem isolation and reconciliation between evidence files and SQLite rows. (Crash reconciliation of in-flight executions exists in the execution ledger.)
 - Robust concurrent multi-process orchestration; a manager and its SQLite connection belong to one thread.
-- Pipeline executors that actually send SQL injection, XSS and SSRF tests, and an SSRF oracle: those hypotheses are generated but explicitly not executed by the pipeline (the SQLi and reflected-XSS oracles judge evidence they are handed; nothing in the pipeline produces it; the operator-driven `scripts/active_ssrf_probe.py` analyzer pre-dates this work and is not wired into the pipeline or the validation engine).
+- Pipeline executors that actually send SQL injection and SSRF tests, and an SSRF oracle: those two hypothesis families are generated but explicitly not executed by the pipeline (the SQLi oracle judges evidence it is handed; nothing in the pipeline produces it; the operator-driven `scripts/active_ssrf_probe.py` analyzer pre-dates this work and is not wired into the pipeline or the validation engine). Reflection **is** now executed — see below — but cannot confirm.
+- A producer for `dom_execution` evidence. Reflected input can establish that injected markup survived, but confirming reflected XSS needs an observation that the injected script *ran*; the oracle and the evidence role exist and are tested, and nothing in this release produces the artifact. Until then the reflection class is lead-generating by design.
 - Repeated authenticated Model 1/hybrid pipeline runs and a variance-aware benchmark report; the current comparison harness is implemented but has not been executed against a live Claude CLI in this session.
 
 ## Safety and limitations

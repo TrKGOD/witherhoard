@@ -14,22 +14,39 @@ from core.tools.registry import ToolDefinition, ToolRegistry
 from core.workers.tools import ToolSpec
 
 BROKER_AUTHZ_COMPARE = "broker-authz-compare"
+BROKER_REFLECTION_PROBE = "broker-reflection-probe"
+
+
+def _broker_spec(tool_id, name, description):
+    return ToolSpec(
+        tool_id, name, "1", description, command=("<in-process:ActiveHTTPExecutor>",),
+        network="egress_allowlist", risk="medium", timeout_seconds=120, max_output_bytes=1_000_000)
 
 
 def broker_tool_definitions() -> list[ToolDefinition]:
-    spec = ToolSpec(
-        BROKER_AUTHZ_COMPARE, "Brokered authorization comparison", "1",
-        "Paired read-only requests as two approved identities through the scope-enforcing HTTP broker",
-        command=("<in-process:ActiveHTTPExecutor>",), network="egress_allowlist", risk="medium",
-        timeout_seconds=120, max_output_bytes=1_000_000)
     return [ToolDefinition(
         tool_id=BROKER_AUTHZ_COMPARE, name="Brokered authorization comparison", category="validation",
-        version="1", spec=spec, capabilities=("authorization_comparison",),
+        version="1", capabilities=("authorization_comparison",),
+        spec=_broker_spec(BROKER_AUTHZ_COMPARE, "Brokered authorization comparison",
+                          "Paired read-only requests as two approved identities through the "
+                          "scope-enforcing HTTP broker"),
         vulnerability_classes=("object_authorization", "function_authorization"),
         execution_profile="active_controlled", state_changing=False, risk="medium",
         network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
         status="lab_tested", requires=("http_broker",),
-        description="Read-only GET comparison across identities; judged by the validation engine on vault evidence.")]
+        description="Read-only GET comparison across identities; judged by the validation engine on vault evidence."
+    ), ToolDefinition(
+        tool_id=BROKER_REFLECTION_PROBE, name="Brokered reflection probe", category="validation",
+        version="1", capabilities=("reflection_testing",),
+        spec=_broker_spec(BROKER_REFLECTION_PROBE, "Brokered reflection probe",
+                          "One read-only request carrying a benign, non-executing markup probe "
+                          "through the scope-enforcing HTTP broker"),
+        vulnerability_classes=("reflected_input",),
+        execution_profile="active_controlled", state_changing=False, risk="medium",
+        network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
+        status="lab_tested", requires=("http_broker",),
+        description="Sends an inert marker element, never an executing payload; the oracle judges whether "
+                    "markup survived. Cannot confirm execution.")]
 
 
 def build_pipeline_registry(*, include_catalog: bool = True) -> ToolRegistry:

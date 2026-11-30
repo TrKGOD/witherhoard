@@ -7,6 +7,7 @@ and the browser login guards.
 """
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
@@ -418,6 +419,21 @@ class BrowserLoginGuardTests(unittest.TestCase):
         _fake, _runner, call = self._run(config=bad)
         with self.assertRaisesRegex(RuntimeError, "exact configured origin"):
             call()
+
+    def test_an_injected_driver_needs_no_optional_dependency(self):
+        """The injectable-driver seam must hold when Playwright is not installed. ``__call__`` used
+        to import ``playwright.sync_api`` eagerly, before checking for an injected factory, so every
+        guard test above depended on the optional package and errored without it."""
+        fake, _runner, call = self._run()
+        with patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}):
+            self.assertEqual(call(), {"session_headers": {"Cookie": "sid=cookie-value"}})
+        self.assertTrue(fake.launches, "the injected factory was not used")
+
+    def test_without_a_driver_the_missing_dependency_is_reported_explicitly(self):
+        runner = PlaywrightAuthRunner()
+        with patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}):
+            with self.assertRaisesRegex(RuntimeError, "optional Playwright dependency"):
+                runner(config=CONFIG, secret_resolver=SECRETS.__getitem__)
 
 
 class RotationCommandTests(_AuthBase):

@@ -51,10 +51,17 @@ class PlaywrightAuthRunner:
         self.scope_guard = scope_guard
 
     def __call__(self, *, config, secret_resolver):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise RuntimeError("Install the optional Playwright dependency to use browser authentication") from exc
+        # The real driver is imported only when no driver was injected: Playwright is an optional
+        # dependency, and an eager import here would defeat the seam this class exists to offer
+        # (the injected factory replaces ``sync_playwright`` entirely -- see ``_login``).
+        factory = self.playwright_factory
+        if factory is None:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Install the optional Playwright dependency to use browser authentication") from exc
+            factory = sync_playwright
 
         target = config.get("base_url")
         login_url = config.get("login_url")
@@ -89,15 +96,14 @@ class PlaywrightAuthRunner:
                             "--no-proxy-server"]
         try:
             return self._login(
-                sync_playwright, base, login_url, target, username, password, timeout,
+                factory, base, login_url, target, username, password, timeout,
                 (username_selector, password_selector, submit_selector), challenge_selectors, launch_args)
         except Exception as exc:  # noqa: BLE001 - re-raised scrubbed; the cause chain is dropped on purpose
             raise RuntimeError("Browser authentication failed: " + _scrub(exc, username, password)) from None
 
-    def _login(self, sync_playwright, base, login_url, target, username, password, timeout,
+    def _login(self, factory, base, login_url, target, username, password, timeout,
                selectors, challenge_selectors, launch_args):
         username_selector, password_selector, submit_selector = selectors
-        factory = self.playwright_factory or sync_playwright
         origin = (base.scheme, base.hostname, base.port or _DEFAULT_PORTS[base.scheme])
         with factory() as playwright:
             browser = playwright.chromium.launch(headless=True, args=launch_args) \

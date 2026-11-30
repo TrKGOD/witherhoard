@@ -27,6 +27,19 @@ def capture_http_response(vault, engagement_id: str, name: str, *, status: int =
     return stored["evidence_id"]
 
 
+def capture_dom_execution(vault, engagement_id: str, name: str, *, marker: str, executed: bool = True,
+                          detail: str = "the injected script ran",
+                          captured_by: str = "synthetic-fixture") -> str:
+    """A browser's record that an injected script executed -- the only evidence that can carry a
+    reflected-input hypothesis to SUPPORTED. No component in this release produces one; this
+    fixture exists so the resolver and oracle path is tested rather than assumed."""
+    artifact = {"marker": marker, "executed": executed, "detail": detail, "observed_by": captured_by,
+                "note": "synthetic benchmark/test fixture"}
+    stored = vault.capture(engagement_id, "dom_execution", name + "-execution.json",
+                           json.dumps(artifact, sort_keys=True).encode(), captured_by, redacted=True)
+    return stored["evidence_id"]
+
+
 def capture_http_request(vault, engagement_id: str, name: str, *, url: str, method: str = "GET",
                          body: str | None = None, execution_id: str | None = None,
                          captured_by: str = "synthetic-fixture") -> str:

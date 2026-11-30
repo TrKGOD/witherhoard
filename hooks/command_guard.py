@@ -17,6 +17,43 @@ DB = ".local/state.sqlite3"
 KB_DB = ".local/knowledge-base.sqlite3"
 KB_ALLOWED_SUBCOMMANDS = {"search", "search-patterns", "show"}
 
+# Repository QA: the exact commands README "Local checks" documents. These are *engineering*
+# commands, not engagement commands -- CLAUDE.md keeps the two workflows separate -- so they are
+# permitted only while no engagement is active, and they are refused (not skipped) whenever that
+# cannot be established. They need no engagement config, because there is no engagement.
+QA_SCRIPT_COMMANDS = frozenset({
+    ("scripts/validate_config.py",),
+    ("scripts/validate_contracts.py",),
+    ("scripts/validate_agent_tools.py",),
+    ("scripts/validate_agent_contracts.py",),
+    ("scripts/validate_agent_contracts.py", "--check-docs"),
+    ("scripts/skill_registry.py", "validate"),
+})
+QA_MODULE_COMMANDS = frozenset({
+    ("-m", "compileall", "-q", "core", "scripts", "tests", "hooks"),
+    ("-m", "tests.test_pipeline_metrics"),
+})
+# tests.test_x, tests.test_x.ClassName, tests.test_x.ClassName.test_method
+_QA_TEST_TARGET = re.compile(r"tests\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}\Z")
+
+# Publishing code is an engineering workflow, separate from an engagement (CLAUDE.md), so git is
+# permitted under exactly the same engagement gate as repository QA above. Read-only inspection
+# plus the commands needed to commit and push a development branch -- nothing that rewrites
+# history, changes a remote, runs a hook-bypassing flag or reaches a path outside the repository.
+_GIT_READ_ONLY = frozenset({
+    ("status",), ("status", "--short"), ("status", "--porcelain"),
+    ("diff",), ("diff", "--stat"), ("diff", "--cached"), ("diff", "--cached", "--stat"),
+    ("branch",), ("branch", "--show-current"), ("rev-parse", "HEAD"), ("rev-parse", "--abbrev-ref", "HEAD"),
+    ("log", "--oneline", "-10"), ("log", "--oneline", "-20"), ("log", "-1", "--stat"),
+    ("add", "-A"), ("add", "--all"),
+})
+# A branch name: no option-looking value, no refspec punctuation, no traversal.
+_GIT_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+# Flags that would defeat a hook, a signature, a path restriction or the working tree.
+_GIT_FORBIDDEN = ("--no-verify", "--force", "-f", "--hard", "--exec", "--upload-pack",
+                  "--receive-pack", "-c", "--config-env", "-C", "--git-dir", "--work-tree",
+                  "--amend", "--allow-empty")
+
 
 def _is_link_like(path):
     """True for a symbolic link *or* a Windows directory junction.
@@ -48,6 +85,13 @@ def deny(message):
         "permissionDecisionReason": message,
     }}))
     raise SystemExit(0)
+
+
+def allow():
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow",
+    }}))
 
 
 def safe_local_json(path):
@@ -240,9 +284,108 @@ def active_security_args(argv):
     return None
 
 
+def qa_args(argv):
+    """Repository QA commands from README "Local checks", or ``None``.
+
+    Recognition only: :func:`main` still refuses these while an engagement is active. Nothing here
+    takes a path or a pattern from the caller, so there is no argument to confine -- the command is
+    either one of the fixed forms below or it is not a QA command.
+    """
+    if len(argv) < 2 or argv[0] not in {"python", "python3"}:
+        return None
+    rest = tuple(argv[1:])
+    if rest in QA_SCRIPT_COMMANDS:
+        return {"kind": "validator"}
+    if rest in QA_MODULE_COMMANDS:
+        return {"kind": rest[1]}
+    if rest[:2] == ("-m", "unittest"):
+        flags = [arg for arg in rest[2:] if arg == "-v"]
+        targets = [arg for arg in rest[2:] if arg != "-v"]
+        if len(flags) > 1:
+            return None
+        if targets == ["discover", "-s", "tests"]:
+            return {"kind": "unittest-discover"}
+        if targets and all(_QA_TEST_TARGET.fullmatch(arg) for arg in targets):
+            return {"kind": "unittest-targets"}
+    return None
+
+
+def git_args(argv):
+    """Allowlisted git commands from the publishing workflow, or ``None``.
+
+    Recognition only: :func:`main` refuses these while an engagement is active, exactly as it does
+    for :func:`qa_args`. ``git push`` is network-capable, which is why the engagement gate applies
+    to it too -- but it reaches only this repository's own remote, never a target.
+    """
+    if not argv or argv[0] != "git":
+        return None
+    rest = tuple(argv[1:])
+    if not rest or any(arg in _GIT_FORBIDDEN for arg in rest):
+        return None
+    if rest in _GIT_READ_ONLY:
+        return {"kind": rest[0]}
+    if rest[:2] == ("commit", "-F") and len(rest) == 3 and safe_local_text(rest[2]):
+        # The message is a file under .local/ so it never has to survive shell quoting.
+        return {"kind": "commit"}
+    if rest[:1] == ("checkout",) and len(rest) == 2 and _GIT_BRANCH.fullmatch(rest[1]):
+        return {"kind": "checkout"}
+    if rest[:2] == ("checkout", "-b") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]):
+        return {"kind": "checkout"}
+    if rest[:1] == ("push",) and rest[1:3] == ("-u", "origin") and len(rest) == 4 \
+            and _GIT_BRANCH.fullmatch(rest[3]):
+        return {"kind": "push"}
+    return None
+
+
+def safe_local_text(path):
+    candidate = Path(path)
+    return (
+        not candidate.is_absolute()
+        and ".." not in candidate.parts
+        and candidate.parts[:1] == (".local",)
+        and candidate.suffix.lower() in {".txt", ".msg"}
+    )
+
+
+def _any_engagement_active():
+    """``True``/``False`` if that could be established across every known engagement database,
+    ``None`` if it could not -- the caller treats ``None`` as deny."""
+    local = ROOT / ".local"
+    engagements = local / "engagements"
+    if _is_link_like(local) or _is_link_like(engagements):
+        return None
+    candidates = [ROOT / DB]
+    try:
+        if engagements.is_dir():
+            for child in sorted(engagements.iterdir()):
+                if _is_link_like(child):
+                    return None
+                candidates.append(child / "state.sqlite3")
+    except OSError:
+        return None
+    for path in candidates:
+        if _is_link_like(path):
+            return None
+        try:
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path)) as connection:
+                row = connection.execute(
+                    "SELECT 1 FROM engagements WHERE status='active' LIMIT 1").fetchone()
+        except (OSError, sqlite3.Error):
+            return None
+        if row:
+            return True
+    return False
+
+
 def allowed_argv(argv):
+    if git_args(argv) is not None:
+        return True
     if len(argv) < 2 or argv[0] not in {"python", "python3"}:
         return False
+    if qa_args(argv) is not None:
+        return True
     script = argv[1]
     if script in {"scripts/analyze_http_framing.py", "scripts/analyze_race_capture.py", "scripts/analyze_protocol_artifacts.py"}:
         return passive_framing_args(argv) is not None
@@ -386,10 +529,18 @@ def main():
         deny("Unable to parse command; default deny.")
     if not allowed_argv(argv):
         deny("Command is not in the workflow/KB allowlist or approved active HTTP broker.")
+    if qa_args(argv) is not None or git_args(argv) is not None:
+        workflow = "Repository QA" if qa_args(argv) is not None else "Publishing (git)"
+        active = _any_engagement_active()
+        if active is None:
+            deny(f"Unable to establish that no engagement is active; {workflow.lower()} commands are refused.")
+        if active:
+            deny(f"{workflow} commands are refused while an engagement is active: assessment work "
+                 "and engineering workflows are separate. Pause the engagement first.")
+        allow()
+        return
     if passive_framing_args(argv):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "allow",
-        }}))
+        allow()
         return
     active_args = active_http_args(argv)
     surface_args = active_surface_args(argv)
@@ -412,23 +563,17 @@ def main():
                 "task_id": security_args["task_id"], "request_file": request_file,
             }, engagement):
                 deny("Specialist security test requires an active approved task and every request manifest SHA-256-pinned in that task.")
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "allow",
-        }}))
+        allow()
         return
     if active_args:
         if not _active_request_is_approved(active_args, engagement):
             deny("Active HTTP request is not authorized by the approved engagement, running task, and pinned manifest.")
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "allow",
-        }}))
+        allow()
         return
     if surface_args:
         if not _active_surface_is_approved(surface_args, engagement):
             deny("Surface discovery requires an active, explicitly approved engagement and running scoped discovery task.")
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "allow",
-        }}))
+        allow()
         return
     db_status = None
     try:
@@ -456,9 +601,7 @@ def main():
             deny("Only the active HTTP broker and allowlisted read-only status/KB commands are permitted during active execution.")
     elif engagement.get("rules_of_engagement", {}).get("execution_enabled") is not False:
         deny("Local config cannot enable active execution; operator approval must be recorded in the engagement database.")
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "allow",
-    }}))
+    allow()
 
 
 if __name__ == "__main__":

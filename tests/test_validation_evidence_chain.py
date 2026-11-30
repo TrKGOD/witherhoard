@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 
 from core.authorization_testing import response_fingerprint
-from core.benchmark.synthetic import (bola_request, capture_http_request, capture_http_response)
+from core.benchmark.synthetic import (bola_request, capture_dom_execution, capture_http_request,
+                                      capture_http_response)
 from core.evidence import EvidenceVault
 from core.graph import AttackGraph, GraphIngestor
 from core.protocol_testing import analyze_sqli_pair
@@ -189,19 +190,85 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
             "h2", 200, "x", headers={"Content-Security-Policy": "default-src 'self'"})}
         self.assertEqual(self.engine().validate(request).disposition, REFUTED)
 
-    def test_reflected_input_never_confirms_without_an_established_context(self):
+    def test_reflected_input_never_confirms_from_a_response_body_alone(self):
         marker = "wh-probe-7f3a"
         sent = capture_http_request(self.vault, "eng", "reflect-req", url="https://app.local/search?q=" + marker)
         html = self.response("reflect-html", 200, "<p>" + marker + "</p>", headers={"Content-Type": "text/html"})
         record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
                                          "evidence": {"request": sent, "response": html}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
-        self.assertEqual(record.evidence_requests[0]["kind"], "determine_execution_context")
+        self.assertEqual(record.evidence_requests[0]["kind"], "probe_sink_with_context_payload")
         json_response = self.response("reflect-json", 200, '{"q": "' + marker + '"}',
                                       headers={"Content-Type": "application/json"})
         record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
                                          "evidence": {"request": sent, "response": json_response}})
         self.assertNotEqual(record.disposition, SUPPORTED)
+
+    def test_established_markup_injection_is_recorded_as_a_lead(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "inj-req",
+                                    url="https://app.local/search?q=%3C" + marker + "-x%3E")
+        html = self.response("inj-html", 200, "<p>a <" + marker + "-x></p>",
+                             headers={"Content-Type": "text/html"})
+        record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                         "evidence": {"request": sent, "response": html}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+        self.assertTrue(record.comparison["structural_injection"])
+        self.assertEqual(record.evidence_requests[0]["kind"], "observe_execution_in_browser")
+
+    def test_a_percent_encoded_probe_still_counts_as_sent(self):
+        """A probe carrying `<`/`>` is percent-encoded in a correctly built URL, so comparing the
+        marker against the raw URL alone would reject every real probe."""
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "enc-req",
+                                    url="https://app.local/s?q=%3C" + marker + "%3E")
+        html = self.response("enc-html", 200, "<p>" + marker + "</p>",
+                             headers={"Content-Type": "text/html"})
+        record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                         "evidence": {"request": sent, "response": html}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+
+    def test_an_execution_observation_must_be_an_artifact_not_a_claim(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "claim-req", url="https://app.local/s?q=" + marker)
+        html = self.response("claim-html", 200, "<p>a <" + marker + "-x></p>",
+                             headers={"Content-Type": "text/html"})
+        base = {"vulnerability_class": "reflected_input", "marker": marker,
+                "evidence": {"request": sent, "response": html}}
+        with self.assertRaisesRegex(ValidationError, "Inline"):
+            self.engine().validate({**base, "execution_observation": {"executed": True, "marker": marker}})
+
+    def test_a_resolved_execution_observation_confirms(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "ok-req", url="https://app.local/s?q=" + marker)
+        html = self.response("ok-html", 200, "<p>a <" + marker + "-x></p>",
+                             headers={"Content-Type": "text/html"})
+        observation = capture_dom_execution(self.vault, "eng", "ok-exec", marker=marker)
+        record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                         "evidence": {"request": sent, "response": html,
+                                                      "execution": observation}})
+        self.assertEqual(record.disposition, SUPPORTED)
+        self.assertIn("dom_execution", [d["evidence_type"] for d in record.evidence_hashes])
+
+    def test_an_observation_for_another_probe_does_not_confirm(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "mm-req", url="https://app.local/s?q=" + marker)
+        html = self.response("mm-html", 200, "<p>a <" + marker + "-x></p>",
+                             headers={"Content-Type": "text/html"})
+        observation = capture_dom_execution(self.vault, "eng", "mm-exec", marker="a-different-probe")
+        record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                         "evidence": {"request": sent, "response": html,
+                                                      "execution": observation}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+
+    def test_the_execution_role_must_carry_the_execution_evidence_type(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "ty-req", url="https://app.local/s?q=" + marker)
+        html = self.response("ty-html", 200, "<p>" + marker + "</p>", headers={"Content-Type": "text/html"})
+        other = self.response("ty-other", 200, "x")
+        with self.assertRaisesRegex(EvidenceResolutionError, "dom_execution"):
+            self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                    "evidence": {"request": sent, "response": html, "execution": other}})
 
     def test_the_marker_must_have_been_part_of_the_executed_request(self):
         sent = capture_http_request(self.vault, "eng", "other-req", url="https://app.local/search?q=something")

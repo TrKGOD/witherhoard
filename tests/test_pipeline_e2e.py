@@ -13,9 +13,10 @@ the adaptive planner. The only test double is the fixture target itself.
 import json
 import os
 import unittest
+from html import escape
 from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from core.execution_ledger import ExecutionLedger
 from core.graph import AttackGraph, GraphIngestor
@@ -37,6 +38,10 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
               "8": {"id": 8, "owner": "alice", "item": "synthetic item 8"}}
     enforce_ownership = False
     protect_admin = False
+    # How /search treats the `q` parameter: "raw" echoes it into the HTML unchanged (markup
+    # survives), "escaped" contextually escapes it, "echo" returns it as plain text in a non-HTML
+    # body. Gives the reflection executor a real positive, negative and ambiguous case.
+    reflect = "escaped"
     hits: list = []
 
     def _send(self, status, body, content_type="application/json"):
@@ -72,6 +77,17 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
                 self._send(403, {"error": "forbidden"})
             else:
                 self._send(200, [{"user": "alice"}, {"user": "bob"}])
+        elif path == "/search":
+            query = parse_qs(urlsplit(self.path).query).get("q", [""])[0]
+            mode = type(self).reflect
+            if mode == "raw":
+                self._send(200, f"<html><body><p>Results for {query}</p></body></html>".encode(),
+                           "text/html")
+            elif mode == "escaped":
+                self._send(200, f"<html><body><p>Results for {escape(query)}</p></body></html>".encode(),
+                           "text/html")
+            else:
+                self._send(200, {"query": query})
         else:
             self._send(404, {"error": "not found"})
 
@@ -83,10 +99,13 @@ class PipelineBase(unittest.TestCase):
     enforce_ownership = False
     protect_admin = False
 
+    reflect = "escaped"
+
     def setUp(self):
         AccessPolicyFixture.hits = []
         AccessPolicyFixture.enforce_ownership = self.enforce_ownership
         AccessPolicyFixture.protect_admin = self.protect_admin
+        AccessPolicyFixture.reflect = self.reflect
         self.env = patch.dict(os.environ, ENV)
         self.env.start()
         self.lab = LabEngagement(AccessPolicyFixture, allowed_classes=CLASSES, extra_rules=self.rules()).open()
@@ -241,9 +260,13 @@ class TenStepAcceptanceTests(PipelineBase):
         self.assertEqual((idor_class["attempted"], idor_class["SUPPORTED"]), (1, 1))
         sqli_class = second["coverage"]["by_test_class"]["web-sqli"]
         self.assertEqual((sqli_class["hypotheses"], sqli_class["attempted"]), (1, 0))   # generated, never really tested
+        # Reflection now has an executor, so /search is probed rather than listed as a gap -- but
+        # it can only reach INCONCLUSIVE: markup surviving is not proof that it executes.
+        xss_class = second["coverage"]["by_test_class"]["web-xss"]
+        self.assertEqual((xss_class["hypotheses"], xss_class["attempted"]), (1, 1))
+        self.assertEqual(xss_class.get("SUPPORTED", 0), 0,
+                         "a reflection probe must never reach a confirmed finding on its own")
         untested = second["coverage"]["untested_endpoints"]
-        self.assertTrue(any("/search" in key for key in untested),
-                        "the endpoint with no automated executor must be listed as a coverage gap")
         self.assertFalse(any("/api/orders/" in key for key in untested))
 
         # BFLA on the permissive fixture: the unprivileged identity reached the restricted function.
@@ -278,6 +301,124 @@ class NegativeCaseTests(PipelineBase):
             self.hypothesis(category="idor_bola")["hypothesis_id"])[0]
         self.assertTrue(record["evidence_verified"])
         self.assertEqual(record["disposition"], "REFUTED")
+
+
+class ReflectionProbeTests(PipelineBase):
+    """The reflection executor sends one inert markup probe and reports what it established.
+
+    The probe is an unknown element, so it cannot execute; a browser builds an inert
+    ``HTMLUnknownElement``. The point of the strategy is to find out whether markup *survives*
+    without firing a payload to find out whether a payload fires. The ceiling is therefore
+    INCONCLUSIVE, and these tests pin that ceiling as hard as they pin the detection.
+    """
+
+    def seed_search(self, *, parameter="q"):
+        node = self.ingest.register_endpoint("GET", self.origin, "/search", trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node("parameter", f"GET {self.origin}/search?{parameter}",
+                                       label=parameter, trust="observed",
+                                       provenance=[{"source": "discovery"}], confidence=0.5)
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        self.ingest.register_identity("alice")
+        self.ingest.authorize_access("alice", node)
+        return node
+
+    def run_probe(self):
+        self.pipeline().run()
+        return self.hypothesis(category="xss")
+
+    def probe_requests(self):
+        return [h for h in AccessPolicyFixture.hits if h[0] == "/search"]
+
+    def record(self, hypothesis):
+        return ValidationRecordStore(self.connection, self.lab.engagement_id).for_hypothesis(
+            hypothesis["hypothesis_id"])[0]
+
+    def test_surviving_markup_is_established_but_never_confirmed(self):
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        record = self.record(hypothesis)
+        self.assertTrue(record["evidence_verified"])
+        self.assertTrue(record["comparison"]["structural_injection"],
+                        "a raw echo of the probe must be detected as markup injection")
+        self.assertEqual(record["disposition"], "INCONCLUSIVE")
+        self.assertEqual(record["evidence_requests"][0]["kind"], "observe_execution_in_browser")
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) c FROM findings").fetchone()["c"], 0,
+                         "markup injection alone must not create a finding")
+        self.assertEqual(len(self.probe_requests()), 1, "exactly one probe request")
+
+    def test_contextual_escaping_is_refuted(self):
+        AccessPolicyFixture.reflect = "escaped"
+        self.seed_search()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "REFUTED")
+        record = self.record(hypothesis)
+        self.assertFalse(record["comparison"]["structural_injection"])
+        self.assertTrue(record["comparison"]["fully_neutralised"])
+
+    def test_a_json_echo_is_not_markup_injection(self):
+        """A JSON body that echoes the probe contains no injected element, however the HTML parser
+        reads its bytes -- a browser does not parse `application/json` as markup."""
+        AccessPolicyFixture.reflect = "echo"
+        self.seed_search()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        record = self.record(hypothesis)
+        self.assertFalse(record["comparison"]["structural_injection"])
+        self.assertFalse(record["comparison"]["renders_as_html"])
+        self.assertEqual(record["evidence_requests"][0]["kind"],
+                         "confirm_response_is_rendered_as_html")
+
+    def test_the_probe_sent_is_inert_and_carries_no_executing_payload(self):
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        hypothesis = self.run_probe()
+        marker = self.record(hypothesis)["comparison"]["marker"]
+        sent = json.loads((self.lab.root / ".local" / "requests").glob("*.json").__next__()
+                          .read_text(encoding="utf-8"))
+        self.assertIn(marker, sent["url"])
+        for forbidden in ("<script", "javascript:", "onerror", "onload", "alert(", "fetch("):
+            self.assertNotIn(forbidden, sent["url"].lower(), "the probe must not carry a live payload")
+        self.assertEqual(sent["method"], "GET")
+
+    def test_a_state_changing_endpoint_is_refused_by_the_executor(self):
+        """Refused in the executor, not only by planner policy: the two guards are independent."""
+        node = self.ingest.register_endpoint("POST", self.origin, "/search", trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node("parameter", f"POST {self.origin}/search?q", label="q",
+                                       trust="observed", provenance=[{"source": "discovery"}])
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        self.ingest.register_identity("alice")
+        self.ingest.authorize_access("alice", node)
+        self.pipeline().run()
+        hypothesis = self.hypothesis(category="xss")
+        # Planner policy stops it first; either way nothing reaches the target.
+        self.assertIn(hypothesis["status"], ("BLOCKED", "INCONCLUSIVE"))
+        self.assertEqual(self.probe_requests(), [])
+
+    def test_a_credential_parameter_is_never_probed(self):
+        """`_safe_url` redacts a sensitive parameter's value before evidence is stored, so probing
+        one would both be wrong and destroy the evidence the oracle needs."""
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search(parameter="session_token")
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "no_probeable_parameter")
+        self.assertEqual(self.probe_requests(), [])
+
+    def test_an_inconclusive_probe_is_not_repeated_on_the_next_cycle(self):
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        pipeline = self.pipeline()
+        pipeline.run()
+        before = len(self.probe_requests())
+        pipeline.run()
+        self.assertEqual(len(self.probe_requests()), before,
+                         "an inconclusive result must not be retried without new facts")
 
 
 class PolicyAndSelectionTests(PipelineBase):

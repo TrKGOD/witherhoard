@@ -53,8 +53,13 @@ def _synth_request(vclass: str, support: bool) -> dict:
             "true_case": {"status_code": 200, "normalized_fingerprint": fp[1]},
             "false_case": {"status_code": 200, "normalized_fingerprint": fp[2]}}}
     if vclass == "reflected_input":
-        body = "<p>zzmk</p>" if support else "safe output"
-        return {"vulnerability_class": vclass, "marker": "zzmk", "response_body": body, "context": "html_body"}
+        # The "supported" body must actually inject markup. It used to be `<p>zzmk</p>`, a plain
+        # echo, which the old oracle scored as a confirmation -- so the XSS arm of this benchmark
+        # was measuring an unsound rule against itself. A reflected-input hypothesis can no longer
+        # reach SUPPORTED without an execution observation, so the positive case here is the
+        # strongest result available: established markup injection, reported as INCONCLUSIVE.
+        body = "<p>Results for <zzmk-probe></p>" if support else "<p>Results for zzmk</p>"
+        return {"vulnerability_class": vclass, "marker": "zzmk", "response_body": body}
     return {"vulnerability_class": vclass}
 
 
