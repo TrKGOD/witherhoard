@@ -310,22 +310,116 @@ installed git hook (`.git/hooks/` holds only `*.sample`), so there is no local g
 that ban to protect. Secret scanning is CI's `gitleaks` job only. The ban is correct for
 environments where `pre-commit install` has been run; it is not a local control here.
 
-## 8. What was verified, and how
+## 8. Agents, execution engine and autonomy — verified against the code
+
+### 8.1 Agents: specialised, not redundant
+
+All 12 contracts in `config/agent-contracts.json` are reachable from a plan template under
+`templates/examples/`, so there is no scaffolding agent. Each contract carries an explicit
+`distinct_from` map, and `scripts/validate_agent_contracts.py --check-docs` checks the contracts
+against the implementation and the generated documentation (it passes).
+
+| Agent | Role | Reachable from | Note |
+|---|---|---|---|
+| `pentest-orchestrator` | coordinator | `core/llm_orchestrator.py` | plans; Python dispatches |
+| `scope-analyst` | analysis | every non-Model-1 template | fail-closed scope review |
+| `recon-agent` | executor | web/api/hybrid templates | `active_surface.py` only |
+| `technology-profiler` | analysis | hybrid/mobile/cloud/AD | overlaps recon on fingerprinting |
+| `enumeration-agent` | executor | every template | `active_surface.py` only |
+| `vulnerability-agent` | analysis | every template | proposes; never validates |
+| `active-testing-agent` | executor | enumeration-first (active) | the pipeline's own agent id |
+| `exploitation-agent` | executor | **Model-1 baseline only** | see below |
+| `validation-agent` | validator | every template | proposer ≠ validator enforced in `core/store.py` |
+| `impact-analyst` | analysis | api/hybrid/enumeration-first | validated findings only |
+| `duplicate-checker` | analysis | api/hybrid/enumeration-first | no mutation |
+| `reporting-agent` | analysis | every template | confirmed-only gate |
+
+**The one genuine near-redundancy:** `exploitation-agent` and `active-testing-agent` are both
+broker executors, and the contracts distinguish them by whether they reason about *which*
+candidate to reproduce. In the current Enumeration-First architecture only `active-testing-agent`
+is used; `exploitation-agent` appears solely in `plan.model1.passive.example.json`, the baseline
+kept for architecture comparison. That is defensible — the baseline must not change — but it means
+one of the two executor contracts is exercised only by a benchmark. Consolidating them would
+alter the Model-1 baseline, so this audit **recommends leaving it** and recording the overlap
+rather than refactoring it.
+
+### 8.2 Execution engine
+
+| Requirement (§4 of the request) | Status | Evidence |
+|---|---|---|
+| Process-tree termination | `operational` | `core/workers/backends.py`: POSIX session + `killpg` on the group leader; Windows Job Object |
+| Resource limits | `operational` | `RLIMIT_CPU`/`AS`/`NPROC`/`FSIZE`; cgroup limits in the container backend |
+| Output limits, timeouts | `operational` | `core/workers/resources.py`, `max_output_bytes` |
+| Cancellation | `operational` | `WorkerManager.cancel`, `ResourceBudget.cancel` |
+| Execution provenance | `operational` | `core/execution_ledger.py`; evidence rows carry `execution_id` |
+| Recovery after interruption | `operational` | `reconcile_stale`, `reconcile_interrupted` |
+| Idempotency / duplicate prevention | `partial` | leases and a compare-and-swap state machine prevent concurrent re-entry; there is no content-hash dedup of *equivalent* executions |
+| Artifact management | `operational` | per-engagement, per-task worker directories |
+| **Asynchronous execution** | `missing` | one manager, one SQLite connection, one thread |
+| **Retry policies** | **deliberately absent** | see below |
+
+**Retries are a requirement this audit declines to implement.** §4 asks for retry policies, but
+`CLAUDE.md` says: *"Never retry an active task automatically after an error or interruption:
+inspect persisted broker logs and evidence first because a request may already have consumed
+budget."* The ledger implements exactly that — it reconciles and reports, and never re-sends. An
+automatic retry policy for active requests would contradict the project's own safety contract, so
+the gap is reported rather than closed. Retries for *read-only, idempotent* tool runs would be a
+separate, narrower feature.
+
+### 8.3 Autonomous exploration loop
+
+The loop in §5.1 of the request is connected end to end and a discovery really does generate new
+executable work. Traced in `tests/test_pipeline_e2e.py::TenStepAcceptanceTests`:
+
+discovery (`active_surface.py` through the broker) → graph projection at `observed` trust →
+hypotheses from graph facts → transparent scoring → deterministic policy gate → capability-based
+tool selection → brokered execution → vault evidence → independent oracle → finding lifecycle →
+graph/coverage update → next cycle.
+
+Concretely, in `ReflectionProbeTests` a crawled form parameter becomes an `xss` hypothesis,
+becomes a brokered probe, and — when markup injection is established — becomes a browser execution
+probe and then a validated finding. Nothing in that chain is invented by a model: the planner
+reads graph facts, and `core/planner/policy.py` can only refuse.
+
+**Stopping criteria are `partial`.** The loop terminates deterministically on
+`no_ready_candidates` and on cycle/task budgets (`PlannerBudget`), and an INCONCLUSIVE result is
+not retried without new facts (verified). Coverage-based and wall-clock/cost-based criteria from
+§5.4 are not implemented. There is no priority queue or dead-letter handling; selection is by
+score each cycle.
+
+### 8.4 A process finding about verification itself
+
+The report for `1c0a9aa` called the suite verified on the strength of a local run. CI was red at
+the time, for a test of mine that asserted platform-dependent parser behaviour — and the local
+environment could not have caught it. The second pass then found that the eight tests which are
+the entire point of the DOM execution producer had never run against a browser at all, because
+the fixture's scope omitted `allowed_http_ports`.
+
+Both were only visible by reading the CI logs. The operational lesson, recorded here because it
+generalises: **in this container a green local suite is not evidence about Windows, about other
+Python versions, or about anything needing a browser or a container runtime.** For those, CI is
+the authority, and a claim of verification has to name which environment produced it.
+
+## 9. What was verified, and how
 
 - Full suite: **839 tests, 0 failures, 24 skipped** (`python -m unittest discover -s tests`).
   Before any of this work: 757 tests with 6 errors/failures, all from §4.5.
 - `compileall`, `validate_config`, `validate_contracts`, `validate_agent_tools`,
   `validate_agent_contracts --check-docs` and `skill_registry validate` all pass locally.
   Gitleaks runs in CI only.
-- **The 24 skips, and what that costs.** 16 are the pre-existing container-runtime and
-  browser-authentication tests. The other 8 are
-  `test_dom_execution.py::LabExecutionTests` — the real-Chromium tests, and the *only* ones that
-  answer "does execution detection actually work". Python Playwright is not installed in this
-  container and `pip` is not in the command guard's allowlist, so they cannot run here and **their
-  result is not claimed from this environment**. They are gated
-  `skipUnless(playwright_available() or WITHERHOARD_REQUIRE_BROWSER)`, and CI's `test` job sets
-  that variable *and* installs Chromium, so there they must run and cannot pass by skipping. CI is
-  the authority for those eight; this file records their CI outcome, not a local one.
+- **Local, at `30bd670`: 835 tests, 0 failures, 17 skipped.** 16 skips are the pre-existing
+  container-runtime and browser-authentication tests; the 17th is the class-level skip of
+  `test_dom_execution.py::LabExecutionTests`, which suppresses its 8 real-Chromium tests. Python
+  Playwright is not installed in this container and `pip` is not in the command guard's allowlist,
+  so **no local run is evidence about the browser path**.
+- **CI, at `30bd670` (run 1097): the `test` job is green.** It installs Chromium and sets
+  `WITHERHOARD_REQUIRE_BROWSER=1`, and `require_browser_or_skip` *raises* rather than skips under
+  that gate — so the step's `success` conclusion means the eight lab tests ran against a real
+  browser and passed. Gitleaks also reports no leaks. This is the only environment that has
+  verified the DOM execution producer; the two preceding runs are in §8.4.
+- **Both earlier runs were red, and the audit says so.** Run 1095 (`1c0a9aa`) failed on
+  windows-2022/3.11; run 1096 (`9da5fb3`) failed the `test` job and two ubuntu compatibility jobs.
+  The causes and fixes are §8.4 and the `30bd670` commit message.
 - Nothing in this audit was run against a live target. Every "connected" claim above means
   connected against a local synthetic fixture or the local lab in `test_dom_execution.py`.
 - The 16 skips are the real-browser and container-runtime tests, which CI runs with the
