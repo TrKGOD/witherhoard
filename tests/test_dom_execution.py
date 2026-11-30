@@ -16,7 +16,6 @@ Two layers, and the split is deliberate:
 The invariant every layer shares: a reflection-only result is never a confirmed XSS.
 """
 import json
-import os
 import tempfile
 import threading
 import unittest
@@ -26,7 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from core.browser.execution import (EXECUTED, FAILED, NOT_EXECUTED, REFUSED, TIMED_OUT,
-                                    DomExecutionProber, ExecutionObservation, ExecutionProbe,
+                                    DomExecutionProber, ExecutionObservation,
                                     ExecutionProbeError, build_probe_url,
                                     capture_execution_evidence, execution_artifact,
                                     new_execution_probe)
@@ -35,19 +34,9 @@ from core.evidence import EvidenceVault
 from core.graph import AttackGraph
 from core.store import StateStore
 from core.validation_engine import (EvidenceResolver, ExploitValidationEngine, GraphFacts,
-                                    INCONCLUSIVE, REFUTED, SUPPORTED, ValidationError,
-                                    ValidationRecordStore)
+                                    REFUTED, SUPPORTED, ValidationError, ValidationRecordStore)
 from scripts.migrate import migrate
-
-REQUIRE_BROWSER = os.environ.get("WITHERHOARD_REQUIRE_BROWSER") == "1"
-
-
-def playwright_available():
-    try:
-        import playwright.sync_api  # noqa: F401
-        return True
-    except ImportError:
-        return False
+from tests.support import require_browser_or_skip
 
 
 # --------------------------------------------------------------------------------------------
@@ -114,9 +103,18 @@ class LabServer:
 
 
 def lab_scope(origin):
-    host = urlsplit(origin).hostname
-    return OriginScope({"allowed_domains": [host], "allowed_ips": [host],
-                        "allow_private_targets": True}, [host])
+    """The engagement scope shape the broker actually enforces, for one loopback port.
+
+    ``allowed_http_ports`` is load-bearing and was missing from the first version of this helper:
+    the lab binds an ephemeral port, and the broker's allowlist refuses a destination port it was
+    not explicitly given ("Destination port is not explicitly allowed"). The scope guard was right
+    and the fixture was wrong -- mirrored from ``tests/lab.py``, which is what production uses.
+    """
+    parsed = urlsplit(origin)
+    return OriginScope({"allowed_domains": [], "allowed_ips": [parsed.hostname],
+                        "allowed_cidrs": [], "allowed_http_ports": [parsed.port],
+                        "excluded_assets": [], "allowed_applications": []},
+                       [parsed.hostname])
 
 
 # --------------------------------------------------------------------------------------------
@@ -136,6 +134,26 @@ class ScriptedDriver:
 
     def close(self):
         return None
+
+
+class LabScopeFixtureTests(unittest.TestCase):
+    """The lab scope must actually allow the lab, verified without needing a browser.
+
+    This exists because the first version of ``lab_scope`` omitted ``allowed_http_ports``, so every
+    real-browser test below failed with ``refused_out_of_scope`` -- the scope guard behaving
+    correctly against a wrong fixture. Checking the fixture here means that mistake surfaces as one
+    clear failure on every platform, instead of seven confusing ones only where Chromium exists.
+    """
+
+    def test_the_lab_scope_allows_the_lab_origin_and_refuses_everything_else(self):
+        with LabServer() as server:
+            scope = lab_scope(server.origin)
+            allowed, reason = scope.check(server.origin + "/raw?q=1")
+            self.assertTrue(allowed, reason)
+            port = urlsplit(server.origin).port
+            self.assertFalse(scope.allows(f"http://127.0.0.1:{port + 1}/raw"), "a different port")
+            self.assertFalse(scope.allows("http://10.0.0.1/raw"), "a different host")
+            self.assertFalse(scope.allows("https://example.invalid/raw"))
 
 
 class ProbeConstructionTests(unittest.TestCase):
@@ -350,14 +368,19 @@ class EvidenceAssociationTests(_VaultBase):
         self.assertEqual(stored["observed_by"], "test")
 
 
-@unittest.skipUnless(playwright_available() or REQUIRE_BROWSER,
-                     "Playwright is an optional dependency; CI sets WITHERHOARD_REQUIRE_BROWSER=1")
 class LabExecutionTests(_VaultBase):
     """A real Chromium against a local lab. These answer "does detection actually work".
 
-    When ``WITHERHOARD_REQUIRE_BROWSER=1`` the class is not skipped, so a broken or missing
-    Chromium fails CI instead of quietly passing.
+    ``require_browser_or_skip`` probes an actual browser launch rather than merely importing the
+    package -- the ``compatibility`` CI jobs install the pip package *without* a Chromium binary,
+    so an import check would let these run and fail there. Where ``WITHERHOARD_REQUIRE_BROWSER=1``
+    (the CI ``test`` job, which does install Chromium) it raises instead of skipping, so "the
+    browser tests did not run" can never be reported as green.
     """
+
+    @classmethod
+    def setUpClass(cls):
+        require_browser_or_skip()
 
     def driver(self, origin):
         from core.browser.playwright_driver import PlaywrightExecutionDriver

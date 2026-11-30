@@ -191,10 +191,22 @@ class SinkContextTests(unittest.TestCase):
         self.assertEqual(nested.occurrences[0].detail, "p")
 
     def test_a_marker_only_in_the_tag_source_is_reported_conservatively(self):
-        report = analyze(f"<input {M}", M)       # unterminated: no attrs are parsed
+        """An *unterminated* tag is implementation-defined: whether `html.parser` flushes the
+        incomplete buffer as data at `close()` varies by Python version and platform (it reports
+        `tag_source` on CPython 3.13/Linux and `html_text` on 3.11/Windows). The guaranteed
+        invariant -- the only one this module may rely on -- is that a marker which never became a
+        tag or attribute NAME is never a structural injection."""
+        report = analyze(f"<input {M}", M)
         self.assertFalse(report.structural_injection)
-        if report.occurrences:
-            self.assertEqual(report.contexts, (TAG_SOURCE,))
+        self.assertEqual(report.injections, ())
+        for occurrence in report.occurrences:
+            self.assertIn(occurrence.context, (TAG_SOURCE, HTML_TEXT))
+
+    def test_a_marker_inside_a_terminated_tag_is_attributed_to_the_attribute(self):
+        """The deterministic counterpart to the test above: a well-formed tag is unambiguous."""
+        report = analyze(f'<input value="{M}">', M)
+        self.assertEqual(report.contexts, (HTML_ATTRIBUTE,))
+        self.assertEqual(report.occurrences[0].detail, "input@value")
 
 
 class RobustnessTests(unittest.TestCase):
