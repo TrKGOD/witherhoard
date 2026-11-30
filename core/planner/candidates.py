@@ -103,16 +103,23 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
 
         if params:
             names = ", ".join(sorted(p.get("label") or p["key"] for p in params))
+            # `state_changing` must describe the ENDPOINT, not the intent of the probe. It was
+            # hardcoded False here while being computed above and honoured for the ssrf and
+            # idor_bola families, so an injection or reflection probe against a POST/PUT/PATCH/
+            # DELETE endpoint reached READY without the operator approval that
+            # `PolicyValidator.validate` exists to require.
             candidates.append(_hyp(
                 engagement_id, "sqli", endpoint, required_identity=identity,
                 proposed_test=f"Send non-destructive SQL-injection probes to parameters [{names}] of {endpoint['key']}.",
                 expected="Differential or error behavior indicating unsafe query construction.",
-                supporting=[f"endpoint accepts parameters: {names}"], state_changing=False, confidence=0.25))
+                supporting=[f"endpoint accepts parameters: {names}"],
+                state_changing=state_changing, confidence=0.25))
             candidates.append(_hyp(
                 engagement_id, "xss", endpoint, required_identity=identity,
                 proposed_test=f"Probe parameters [{names}] of {endpoint['key']} for reflected/stored XSS with browser evidence.",
                 expected="Injected marker reaches an executable sink.",
-                supporting=[f"endpoint accepts parameters: {names}"], state_changing=False, confidence=0.2))
+                supporting=[f"endpoint accepts parameters: {names}"],
+                state_changing=state_changing, confidence=0.2))
             for param in params:
                 name = str(param.get("label") or param["key"]).lower()
                 if any(hint in name for hint in _SSRF_HINTS):

@@ -31,7 +31,8 @@ from core.planner import AdaptivePlanner, PlannerBudget
 
 class AssessmentPipeline:
     def __init__(self, workflow, engagement_id: str, identities: IdentityDirectory, *, registry=None,
-                 budget: PlannerBudget | None = None, project_root=None, audit=None):
+                 budget: PlannerBudget | None = None, project_root=None, audit=None,
+                 execution_driver=None):
         self.workflow = workflow
         self.engagement_id = engagement_id
         self.budget = budget
@@ -39,8 +40,11 @@ class AssessmentPipeline:
         self.graph = AttackGraph(workflow.store.connection, engagement_id)
         self.ingestor = GraphIngestor(self.graph)
         self.ledger = ExecutionLedger(workflow.store.connection)
+        # ``execution_driver`` is optional: without one, reflection stops at established markup
+        # injection, because nothing has observed execution.
         self.executor = PipelineExecutor(workflow, engagement_id, self.graph, identities,
-                                         registry=registry, project_root=project_root, audit=self.audit)
+                                         registry=registry, project_root=project_root,
+                                         audit=self.audit, execution_driver=execution_driver)
 
     # -- observation ---------------------------------------------------------------------------------
     def observe(self, report: dict, *, origin: str) -> dict:

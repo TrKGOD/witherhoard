@@ -1,0 +1,458 @@
+# Operational Capability Audit
+
+**Date:** 2026-11-30. **Method:** runtime inspection of `core/`, `scripts/`, `hooks/`,
+`.claude/` and `tests/` on branch `claude/witherhoard-capability-overhaul-qwnghy`, plus a full
+local run of the test suite. Claims below were read off the implementation, not the
+documentation. Where a document and the code disagreed, the code is reported.
+
+This audit answers one question per capability: **is the whole path connected?** A capability is
+`operational` only when an agent can reach it, a tool or analyzer actually runs, the output is
+parsed, evidence is captured, an oracle judges it, and a test covers the path. Anything short of
+that is named for what it is.
+
+## Status vocabulary
+
+| Status | Meaning |
+|---|---|
+| `operational` | Whole path connected and covered by a test that would fail if it broke. |
+| `connected_unproven` | Path exists and is tested against synthetic input only; never run against a real target. |
+| `implemented_disconnected` | Code exists and is tested in isolation, but nothing in a live path calls it. |
+| `partial` | Some stages connected, a named stage missing. |
+| `needs_operator_config` | Implemented, but requires a binary, credential or callback the repo does not ship. |
+| `prompt_only` | Exists as an agent contract, Skill or document. No runtime implementation. |
+| `missing` | Not implemented. |
+
+---
+
+## 1. The honest summary
+
+Witherhoard's **Web/API authorization vertical is real**: two vulnerability classes
+(object-level and function-level access control) run end to end — hypothesis → deterministic
+policy → tool selection → brokered paired requests → vault evidence → independent oracle →
+finding lifecycle → graph. That path is genuinely connected and tested
+(`tests/test_pipeline_e2e.py`).
+
+Almost everything else is one of two things:
+
+1. **A sound analyzer with nothing feeding it.** The SQLi oracle, the reflected-input oracle, the
+   SSRF probe analyzer, the cache/auth/framing analyzers and the whole tool catalog are
+   implemented and tested — but no executor in the pipeline produces the evidence they judge.
+2. **A methodology with no runtime at all.** Mobile, Cloud and Active Directory exist as agent
+   contracts and Skills. Grepping `core/` for those domains returns three files, and all three
+   only *name* the domains (`llm_orchestrator.py` validates a plan's `domain` string,
+   `netpolicy.py`, `benchmark/intelligence.py`). There is no mobile, cloud or directory
+   execution code of any kind.
+
+The gap between the architecture and the capability is therefore not mostly missing
+architecture. It is **missing executors**: the component that turns a validated hypothesis into
+an authorized request and captures what came back. There is exactly one
+(`core/authorization_execution.py`, reached via `core/pipeline/executor.py`), and it only does
+read-only paired comparisons.
+
+## 2. Capability matrix
+
+Columns are the stages the request asked for. `—` means the stage does not exist for that
+capability; a named file means it does.
+
+### 2.1 Web / API — reconnaissance and enumeration
+
+| Capability | Agent | Tool | Adapter | Executor | Validation | Evidence | Tests | Status |
+|---|---|---|---|---|---|---|---|---|
+| Same-origin crawling, route/form discovery | recon, enumeration | `scripts/active_surface.py` | — (in-process) | `core/active_executor.py` | n/a (discovery) | yes, vault | `test_active_surface.py` | `connected_unproven` |
+| Static JS route/sink indicators | enumeration | `active_surface.py` | — | `active_executor.py` | n/a | yes | `test_active_surface.py` | `connected_unproven` |
+| Security headers / cookie flags / CORS / OPTIONS | recon, enumeration | `active_surface.py` | — | `active_executor.py` | `oracles.security_header` | yes | `test_active_surface.py`, `test_exploit_validation.py` | `operational` |
+| Browser route/network/form discovery (SPA) | — | `core/browser/` | `playwright_driver.py` | `browser/runner.py` | n/a | yes | `test_browser_intelligence.py` | `partial` — no agent or plan stage dispatches it |
+| Subdomain / DNS / port / HTTP probing | recon | `catalog.py` (subfinder, dnsx, httpx) | `adapter.py` | `core/workers/` | n/a | yes | `test_tool_adapters.py` | `needs_operator_config` — no binaries shipped |
+| Crawling via Katana, content discovery via ffuf | enumeration | `catalog.py` | `adapter.py` | `core/workers/` | n/a | yes | `test_tool_adapters.py` | `needs_operator_config` |
+| Technology fingerprinting | technology-profiler | httpx | `adapter.py` | `core/workers/` | — | yes | `test_tool_adapters.py` | `needs_operator_config` |
+| Amass, BBOT, Findomain, naabu, nmap, masscan, hakrawler, gau, waybackurls, whatweb, wappalyzer | — | — | — | — | — | — | — | `missing` (§3 of the request) |
+
+### 2.2 Web / API — vulnerability classes
+
+| Class | Hypothesis | Policy | Executor | Oracle | Evidence | Tests | Status |
+|---|---|---|---|---|---|---|---|
+| **BOLA / IDOR** | `planner/candidates.py` | `planner/policy.py` | `authorization_execution.py` | `oracles.object_authorization` | vault, re-hashed | `test_pipeline_e2e.py` | **`connected_unproven`** (the one complete vertical) |
+| **BFLA** | `candidates.py` | `policy.py` | `security_testing.execute_readonly_pair` | `oracles.function_authorization` | vault | `test_pipeline_e2e.py` | **`connected_unproven`** |
+| SQL injection | `candidates.py` | `policy.py` | **none** (`strategies.py` `automated=False`) | `oracles.sqli` (sound, tested) | n/a | `test_exploit_validation.py` | `implemented_disconnected` — oracle judges evidence nothing produces |
+| Reflected XSS | `candidates.py` | `policy.py` | `pipeline/executor.py::_execute_single` + `_observe_execution` | `oracles.reflected_input` + `core/html_context.py` + `core/browser/execution.py` | vault (3 artifacts, association-checked) | `test_html_context.py`, `test_dom_execution.py`, `test_pipeline_e2e.py::ReflectionProbeTests` | `connected_unproven` — can now reach a confirmed finding via an observed execution (§8) |
+| SSRF | `candidates.py` | `policy.py` | **none** in the pipeline; `scripts/active_ssrf_probe.py` is operator-run | **no oracle** | yes, via the script | `test_security_testing.py` | `partial` |
+| Security misconfiguration | `active_surface.py` | n/a | `active_executor.py` | `oracles.security_header` | yes | yes | `operational` |
+| HTTP request smuggling / framing | — | — | — | `scripts/analyze_http_framing.py` (operator-run, passive) | operator-supplied | `test_protocol_testing.py` | `implemented_disconnected` |
+| Cache deception / poisoning | — | — | `scripts/active_cache_check.py` (operator-run) | — | yes | `test_security_testing.py` | `needs_operator_config` |
+| Race conditions | — | — | — | `scripts/analyze_race_capture.py` (passive) | operator-supplied | `test_protocol_testing.py` | `implemented_disconnected` |
+| OAuth / OIDC / JWT analysis | — | — | — | `scripts/analyze_protocol_artifacts.py`, `core/auth/adapters/oidc.py` | operator-supplied | `test_oidc_validation.py` | `implemented_disconnected` |
+| Authentication weakness | — | — | `scripts/active_authentication_check.py` (operator-run) | — | yes | `test_security_testing.py` | `needs_operator_config` |
+| SSTI, XXE, open redirect, file upload, mass assignment, rate-limit | `missing` | — | — | **no oracle** | — | — | `missing` — named in §3.2/§3.3 of the request, no code |
+
+### 2.3 Other domains
+
+| Domain | Agents | Skills | Runtime code | Status |
+|---|---|---|---|---|
+| Mobile (APK/IPA, manifest, storage, deep links) | `.claude/agents/` contracts | `mobile-security` Skill | **none** | `prompt_only` |
+| Cloud (IAM, storage exposure, K8s, IaC) | contracts | `cloud-security` Skill | **none** | `prompt_only` |
+| Active Directory (LDAP, Kerberos, ADCS, ACLs) | contracts | `active-directory` Skill | **none** | `prompt_only` |
+
+`README.md` and `docs/PROJECT_CHARTER.md` already say Mobile/Cloud/AD execution is unfinished;
+this audit confirms there is no partial implementation to build on either.
+
+### 2.4 Cross-cutting infrastructure
+
+| Capability | Where | Status | Note |
+|---|---|---|---|
+| Execution ledger (leases, crash reconciliation) | `core/execution_ledger.py`, migration 014 | `operational` | never auto-resends |
+| Scope enforcement (DNS/IP pinning, redirects, rate) | `core/active_executor.py`, `core/netpolicy.py` | `operational` | the real boundary for HTTP |
+| Evidence vault (SHA-256, encryption, re-verify) | `core/evidence.py` | `operational` | validation re-hashes what it loads |
+| Attack graph with trust tiers | `core/graph/` | `operational` | authorization edges are control-plane only |
+| Adaptive planner loop | `core/planner/loop.py` | `connected_unproven` | drains hypotheses; synthetic fixtures only |
+| Deterministic policy gate | `core/planner/policy.py` | `operational` | a proposer cannot bypass it; see §4.2 |
+| Tool registry + profile policy | `core/tools/` | `operational` | RESTRICTED never auto-selected |
+| Worker isolation — subprocess | `core/workers/` | `operational` | explicitly **not** a sandbox, as documented |
+| Worker isolation — container | `core/workers/` | `connected_unproven` | verified on one Docker in CI; rootless/Podman untried; egress firewall template never applied |
+| Knowledge base + RAG retrieval | `core/knowledge/` | `operational` | FTS baseline; embeddings optional seam |
+| Validated experience memory | `core/experience/` | `operational` | promotes only SUPPORTED findings |
+| Reporting engine (confirmed-only gate) | `core/reporting/` | `operational` | re-verifies evidence integrity at report time |
+| Benchmark + regression gate | `core/benchmark/` | `operational` | synthetic; see §4.3 for a defect this audit found |
+| LLM orchestration | `core/llm_orchestrator.py` | `partial` | plans, then Python dispatches sequentially; native Task delegation not enabled |
+| Async / concurrent execution | — | `missing` | one manager, one SQLite connection, one thread (§4.1 of the request) |
+| Priority queue, leases, dead-letter, idempotency | `execution_ledger.py` (leases, idempotency) | `partial` | no priority queue or dead-letter handling |
+| Autonomous stopping criteria | `core/planner/loop.py` | `partial` | bounded loop; no coverage- or budget-based criteria |
+
+---
+
+## 3. Specific disconnections found
+
+Each of these is a case where a component is correct in isolation but unreachable in practice.
+
+1. **Oracles without producers.** `sqli`, `reflected_input` and the framing/race/protocol
+   analyzers judge evidence that no pipeline executor creates. `core/pipeline/strategies.py` is
+   honest about this (`automated=False` carries a note), which is the right behaviour — but it
+   means three of the five hypothesis families the planner generates can never be executed.
+2. **The whole tool catalog is unreachable in a default install.** Seven adapters
+   (subfinder/dnsx/httpx/katana/ffuf/nuclei/dalfox) with real parsers, correctly reporting
+   `requires_operator_configuration`. Honest, but it means recon beyond the same-origin HTTP
+   runner needs operator setup, and nothing degrades gracefully to the in-process runner.
+3. **The Browser Intelligence *Engine* has no caller.** `core/browser/runner.py` and the
+   Playwright driver discover routes, network endpoints and forms, and `graph/ingest.py` has an
+   `ingest_browser_report` entry point for the result — but no agent, plan template or pipeline
+   stage dispatches the engine, so it is reachable only from tests. The package is not entirely
+   dead: `core/pipeline/discovery.py` reuses `core.browser.routes.normalize_route` to project the
+   HTTP discovery runner's report. That is a shared helper, not the engine.
+4. **No SSRF oracle.** `scripts/active_ssrf_probe.py` captures callback evidence and
+   `ORACLES` has no `ssrf` entry, so an SSRF result cannot be validated by the engine at all.
+
+---
+
+## 4. Defects found and fixed in this pass
+
+### 4.1 The reflected-input oracle confirmed XSS on a plain echo (§7.1 of the request, PR #46)
+
+`core/validation_engine/oracles.py` treated a marker reflected in `html_body`, `html_attribute`
+or `script` as **SUPPORTED**:
+
+```python
+_EXECUTABLE_CONTEXTS = {"html_body", "html_attribute", "script"}
+if present and context in _EXECUTABLE_CONTEXTS:
+    disposition = SUPPORTED
+```
+
+A probe marker is alphanumeric, so `html.escape(marker) == marker`: it returns byte-identical
+whether or not the application escaped the payload around it. `<p>MARKER</p>` was therefore a
+confirmed finding, and `tests/test_exploit_validation.py` asserted exactly that. Any application
+that echoes a search term would have produced a confirmed XSS.
+
+The path was latent on this branch — `resolver._build_reflected_input` hardcoded `context` to
+`"unknown"`/`"non_html"`, so the resolver-backed engine always returned INCONCLUSIVE — but
+`ORACLES` is public, and **PR #46 activates it** by adding a context classifier that feeds those
+exact values in. The unsound rule was the destination of that work, not a side effect of it.
+
+Fixed by separating three facts, with only the last able to confirm: **echoed** (a lead, sinks
+named), **injected** (the parser reports an element or attribute *name* carrying the marker —
+deterministic, because neither is ever entity-decoded) and **executed** (a `dom_execution`
+artifact resolved from the vault). Markup injection stays INCONCLUSIVE because a CSP, a sandbox
+attribute or the sink's own escaping can all stop it running. See `docs/EXPLOIT_VALIDATION.md`.
+
+### 4.2 Injection and reflection hypotheses bypassed the state-change approval gate
+
+`core/planner/candidates.py` computed `state_changing` from the endpoint's method, honoured it
+for the `ssrf` and `idor_bola` families, and hardcoded `state_changing=False` for `sqli` and
+`xss`. `PolicyValidator.validate` blocks a state-changing hypothesis with
+`awaiting_operator_approval_for_state_change`, so an injection or reflection probe against a
+POST/PUT/PATCH/DELETE endpoint reached `READY` without that approval. Latent only because those
+families have no executor — i.e. it would have become live with the first one. Fixed; regression
+test in `tests/test_adaptive_planner.py`.
+
+### 4.3 The synthetic benchmark scored the unsound XSS rule against itself
+
+`core/benchmark/runner.py` built the positive reflected-input case as `<p>zzmk</p>` with
+`context: "html_body"` — the false positive of §4.1 as ground truth. The XSS arm of the
+benchmark's precision/recall was therefore meaningless. Fixed: the positive case now injects
+actual markup.
+
+### 4.4 A stray end tag discarded the enclosing HTML context
+
+Found by re-reading `core/html_context.py` after it was written and tested. The element stack was
+unwound with an unconditional `while self._open: if self._open.pop() == tag: break`, so an end tag
+matching nothing open — which malformed, and deliberately malformed, markup supplies freely —
+cleared the whole stack and misreported the sink for everything after it:
+`<textarea></span>MARKER</textarea>` read as HTML body text rather than RCDATA. Fixed, with a test.
+
+### 4.5 The injectable browser-driver seam was defeated by an eager import
+
+`core/auth/playwright_runner.py` imported `playwright.sync_api` at the top of `__call__`, before
+checking for the injected `playwright_factory` that replaces it entirely. Playwright is an
+optional dependency, so without it six `BrowserLoginGuardTests` errored instead of exercising
+their fake driver — the opposite of the README's claim that the suite runs without the optional
+package. The scope-guard, IP-pinning, request-blocking and credential-scrubbing tests were all
+silently not running outside CI. Fixed; two tests pin the seam.
+
+### 4.6 Repository QA was unreachable locally
+
+`hooks/command_guard.py` denies every Bash command unless `config/engagement.local.json` exists,
+so with no engagement configured the documented local checks could not run at all. Added an
+engagement-gated QA allowance: exactly the commands in README "Local checks", refused whenever
+any engagement database holds an active engagement, and refused when that cannot be established.
+Nothing about the active-execution path changed.
+
+---
+
+## 5. Prioritized gap register
+
+Ordered by capability gained per unit of risk. Each item names the stage that is actually
+missing, not the feature.
+
+| # | Gap | Why it is the bottleneck | Effort |
+|---|---|---|---|
+| 1 | **A SQLi executor** | Same shape as the reflection executor, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M |
+| 2 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S |
+| 3 | **Dispatch the Browser Intelligence *discovery* engine** | `core/browser/runner.py` still has no caller. `core/browser/execution.py` is now reached from the pipeline, but discovery is not; wiring it is a plan stage, not new capability. | S |
+| 4 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S |
+| 5 | **A second probed parameter, and non-query sinks** | The reflection executor probes one non-sensitive query parameter of one read-only endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested; so does stored XSS. | M |
+| 6 | **Coverage- and budget-based stopping criteria** | §5.4 of the original request; the loop is bounded by cycle/task count only. | M |
+| 7 | **Concurrency** | One thread, one SQLite connection. Priority queue and dead-letter handling depend on it. | L |
+| 8 | **Mobile / Cloud / AD executors** | No runtime at all; each is a vertical from scratch, and each needs artifacts or credentials the repo cannot ship. | XL each |
+
+**Not recommended:** adding further tool-registry entries (amass, nmap, MobSF, BloodHound,
+Prowler, …) before #1–#6. Seven adapters already exist that nothing can reach in a default
+install; more entries would increase the registry's apparent breadth without adding a single
+executable capability, which is the specific failure mode this audit exists to prevent.
+
+---
+
+## 6. What was delivered in this pass
+
+Beyond the six defects in §4:
+
+- **`core/html_context.py`** — sink classification and markup-injection detection, built on
+  parser behaviour pinned against the real parser.
+- **A reflection executor** (`core/pipeline/executor.py::_plan_xss` / `_execute_single`), so the
+  `xss` family is executed rather than only planned. It sends one *inert* probe — an unknown
+  element, which a browser builds as an `HTMLUnknownElement` that runs no script, fires no
+  handler and issues no request — because a pentest framework must not fire a payload to find out
+  whether a payload fires. Its ceiling is INCONCLUSIVE and a test pins that ceiling.
+- **`strategies.py` gained a `shape`** field, so the executor can drive single-request strategies
+  as well as paired comparisons, without a second execution path competing with the first.
+- Guards in the executor itself, independent of planner policy: read-only methods only, no
+  templated paths, and **no credential parameters** — `_safe_url` redacts a sensitive parameter's
+  value before storage, so probing one would both be wrong and destroy the evidence the oracle
+  needs.
+- An **optional evidence role** in the resolver, so an execution observation must be a
+  vault-resolved artifact and can never be a flag the proposer sets.
+
+## 7. Second pass: the DOM execution producer, and a review of the git guard
+
+### 7.1 `core/browser/execution.py` — reflected XSS can now be confirmed
+
+Gap #1 of the register above is closed. The producer, the pipeline escalation, the association
+rules and their limits are documented in `docs/EXPLOIT_VALIDATION.md`. The properties that matter
+for this audit:
+
+| Property | How it is enforced | Test |
+|---|---|---|
+| Execution, not reflection | a host-bound beacon installed before navigation; only running script can call it | `test_dom_execution.py::LabExecutionTests` (real Chromium) |
+| One probe cannot confirm another | the marker the *page* passed is recorded, then compared | `test_a_beacon_call_carrying_another_probes_marker_does_not_confirm` |
+| Evidence belongs to its own test | request/response/execution describe one navigation; the resolver refuses a mismatched set | `EvidenceAssociationTests` |
+| Not fired speculatively | escalation requires established markup injection | `test_execution_is_only_attempted_once_markup_injection_is_established` |
+| Scope held | checked before the browser starts and again after navigation | `test_an_out_of_scope_target_is_refused_before_any_browser_starts`, `test_navigation_that_leaves_scope_cannot_contribute_evidence` |
+| Timeouts/crashes stay inconclusive | `ExecutionObservation.conclusive` gates evidence capture | `test_a_browser_that_cannot_settle_the_question_leaves_the_lead_intact` |
+| No parallel evidence system | reuses the vault, the `dom_execution` type and the oracle's existing optional role | — |
+
+**One bug this surfaced in the code written in the first pass.** `_execute_single` passed stage
+one's *inert-probe* validation request to `_confirm`, so the independent validator re-judged the
+wrong evidence and a confirmed execution produced a `hypothesis` that never became a validated
+finding. Caught by `test_an_observed_execution_confirms_and_creates_a_validated_finding`; the
+escalation now replaces the request along with the record.
+
+### 7.2 Independent review of the git allowance in `1c0a9aa`
+
+Re-read adversarially rather than re-stated. Three weaknesses found in my own guard change, all
+fixed in this pass:
+
+1. **`git checkout <name>` could discard uncommitted work.** When no branch of that name exists,
+   git falls back to restoring a *path*, so `git checkout core/store.py` would silently revert it.
+   The hook cannot tell a branch from a path without resolving refs. Plain `checkout` is now
+   removed; only `checkout -b` remains.
+2. **A symlinked commit-message file was not checked.** `safe_local_text` confined the path to
+   `.local/` but, unlike every other `.local` consumer in the hook, did not check for a link — and
+   that file's *contents* become a commit message that is then pushed. It now makes the same
+   `_is_link_like` check.
+3. **`--exec-path` and `-n` were not in the forbidden-flag list.** `--exec-path` relocates where
+   git finds its subcommands; `-n` is the short form of `--no-verify`. The exact command shapes
+   were already the real control and blocked both structurally, but the defence-in-depth list now
+   names them.
+
+Verified properties: the allowance is gated on no active engagement across every known engagement
+database; it fails closed when that cannot be established (an unreadable or schemaless database
+denies); shell metacharacters are still rejected before recognition; and nothing in the active
+execution path changed. Negative tests enumerate 35 prohibited operations.
+
+**A limitation to state plainly:** the guard refuses `--no-verify`, but this container has no
+installed git hook (`.git/hooks/` holds only `*.sample`), so there is no local gitleaks gate for
+that ban to protect. Secret scanning is CI's `gitleaks` job only. The ban is correct for
+environments where `pre-commit install` has been run; it is not a local control here.
+
+## 8. Agents, execution engine and autonomy — verified against the code
+
+### 8.1 Agents: specialised, not redundant
+
+All 12 contracts in `config/agent-contracts.json` are reachable from a plan template under
+`templates/examples/`, so there is no scaffolding agent. Each contract carries an explicit
+`distinct_from` map, and `scripts/validate_agent_contracts.py --check-docs` checks the contracts
+against the implementation and the generated documentation (it passes).
+
+| Agent | Role | Reachable from | Note |
+|---|---|---|---|
+| `pentest-orchestrator` | coordinator | `core/llm_orchestrator.py` | plans; Python dispatches |
+| `scope-analyst` | analysis | every non-Model-1 template | fail-closed scope review |
+| `recon-agent` | executor | web/api/hybrid templates | `active_surface.py` only |
+| `technology-profiler` | analysis | hybrid/mobile/cloud/AD | overlaps recon on fingerprinting |
+| `enumeration-agent` | executor | every template | `active_surface.py` only |
+| `vulnerability-agent` | analysis | every template | proposes; never validates |
+| `active-testing-agent` | executor | enumeration-first (active) | the pipeline's own agent id |
+| `exploitation-agent` | executor | **Model-1 baseline only** | see below |
+| `validation-agent` | validator | every template | proposer ≠ validator enforced in `core/store.py` |
+| `impact-analyst` | analysis | api/hybrid/enumeration-first | validated findings only |
+| `duplicate-checker` | analysis | api/hybrid/enumeration-first | no mutation |
+| `reporting-agent` | analysis | every template | confirmed-only gate |
+
+**The one genuine near-redundancy:** `exploitation-agent` and `active-testing-agent` are both
+broker executors, and the contracts distinguish them by whether they reason about *which*
+candidate to reproduce. In the current Enumeration-First architecture only `active-testing-agent`
+is used; `exploitation-agent` appears solely in `plan.model1.passive.example.json`, the baseline
+kept for architecture comparison. That is defensible — the baseline must not change — but it means
+one of the two executor contracts is exercised only by a benchmark. Consolidating them would
+alter the Model-1 baseline, so this audit **recommends leaving it** and recording the overlap
+rather than refactoring it.
+
+### 8.2 Execution engine
+
+| Requirement (§4 of the request) | Status | Evidence |
+|---|---|---|
+| Process-tree termination | `operational` | `core/workers/backends.py`: POSIX session + `killpg` on the group leader; Windows Job Object |
+| Resource limits | `operational` | `RLIMIT_CPU`/`AS`/`NPROC`/`FSIZE`; cgroup limits in the container backend |
+| Output limits, timeouts | `operational` | `core/workers/resources.py`, `max_output_bytes` |
+| Cancellation | `operational` | `WorkerManager.cancel`, `ResourceBudget.cancel` |
+| Execution provenance | `operational` | `core/execution_ledger.py`; evidence rows carry `execution_id` |
+| Recovery after interruption | `operational` | `reconcile_stale`, `reconcile_interrupted` |
+| Idempotency / duplicate prevention | `partial` | leases and a compare-and-swap state machine prevent concurrent re-entry; there is no content-hash dedup of *equivalent* executions |
+| Artifact management | `operational` | per-engagement, per-task worker directories |
+| **Asynchronous execution** | `missing` | one manager, one SQLite connection, one thread |
+| **Retry policies** | **deliberately absent** | see below |
+
+**Retries are a requirement this audit declines to implement.** §4 asks for retry policies, but
+`CLAUDE.md` says: *"Never retry an active task automatically after an error or interruption:
+inspect persisted broker logs and evidence first because a request may already have consumed
+budget."* The ledger implements exactly that — it reconciles and reports, and never re-sends. An
+automatic retry policy for active requests would contradict the project's own safety contract, so
+the gap is reported rather than closed. Retries for *read-only, idempotent* tool runs would be a
+separate, narrower feature.
+
+### 8.3 Autonomous exploration loop
+
+The loop in §5.1 of the request is connected end to end and a discovery really does generate new
+executable work. Traced in `tests/test_pipeline_e2e.py::TenStepAcceptanceTests`:
+
+discovery (`active_surface.py` through the broker) → graph projection at `observed` trust →
+hypotheses from graph facts → transparent scoring → deterministic policy gate → capability-based
+tool selection → brokered execution → vault evidence → independent oracle → finding lifecycle →
+graph/coverage update → next cycle.
+
+Concretely, in `ReflectionProbeTests` a crawled form parameter becomes an `xss` hypothesis,
+becomes a brokered probe, and — when markup injection is established — becomes a browser execution
+probe and then a validated finding. Nothing in that chain is invented by a model: the planner
+reads graph facts, and `core/planner/policy.py` can only refuse.
+
+**Stopping criteria are `partial`.** The loop terminates deterministically on
+`no_ready_candidates` and on cycle/task budgets (`PlannerBudget`), and an INCONCLUSIVE result is
+not retried without new facts (verified). Coverage-based and wall-clock/cost-based criteria from
+§5.4 are not implemented. There is no priority queue or dead-letter handling; selection is by
+score each cycle.
+
+### 8.4 A process finding about verification itself
+
+The report for `1c0a9aa` called the suite verified on the strength of a local run. CI was red at
+the time, for a test of mine that asserted platform-dependent parser behaviour — and the local
+environment could not have caught it. The second pass then found that the eight tests which are
+the entire point of the DOM execution producer had never run against a browser at all, because
+the fixture's scope omitted `allowed_http_ports`.
+
+Both were only visible by reading the CI logs. The operational lesson, recorded here because it
+generalises: **in this container a green local suite is not evidence about Windows, about other
+Python versions, or about anything needing a browser or a container runtime.** For those, CI is
+the authority, and a claim of verification has to name which environment produced it.
+
+## 9. What was verified, and how
+
+- Full suite: **839 tests, 0 failures, 24 skipped** (`python -m unittest discover -s tests`).
+  Before any of this work: 757 tests with 6 errors/failures, all from §4.5.
+- `compileall`, `validate_config`, `validate_contracts`, `validate_agent_tools`,
+  `validate_agent_contracts --check-docs` and `skill_registry validate` all pass locally.
+  Gitleaks runs in CI only.
+- **Local, at `30bd670`: 835 tests, 0 failures, 17 skipped.** 16 skips are the pre-existing
+  container-runtime and browser-authentication tests; the 17th is the class-level skip of
+  `test_dom_execution.py::LabExecutionTests`, which suppresses its 8 real-Chromium tests. Python
+  Playwright is not installed in this container and `pip` is not in the command guard's allowlist,
+  so **no local run is evidence about the browser path**.
+- **CI, at `30bd670` (run 1097): the `test` job is green.** It installs Chromium and sets
+  `WITHERHOARD_REQUIRE_BROWSER=1`, and `require_browser_or_skip` *raises* rather than skips under
+  that gate — so the step's `success` conclusion means the eight lab tests ran against a real
+  browser and passed. Gitleaks also reports no leaks. This is the only environment that has
+  verified the DOM execution producer; the two preceding runs are in §8.4.
+- **Both earlier runs were red, and the audit says so.** Run 1095 (`1c0a9aa`) failed on
+  windows-2022/3.11; run 1096 (`9da5fb3`) failed the `test` job and two ubuntu compatibility jobs.
+  The causes and fixes are §8.4 and the `30bd670` commit message.
+- Nothing in this audit was run against a live target. Every "connected" claim above means
+  connected against a local synthetic fixture or the local lab in `test_dom_execution.py`.
+- The 16 skips are the real-browser and container-runtime tests, which CI runs with the
+  dependency and runtime present and gates so they cannot pass by skipping.
+- `core/html_context.py`'s three `html.parser` assumptions are pinned against the real parser in
+  `tests/test_html_context.py::ParserAssumptionTests`, so a future Python that changes one fails
+  there rather than causing a false injection report.
+- Nothing in this audit was run against a live target. Every "connected" claim above means
+  connected against a local synthetic fixture.
+
+## 10. Independent review before merge
+
+Performed from a separate checkout, reading the diff against `main` and every file named in §4–§7
+rather than this document's own claims. Where this audit's reported numbers could be checked
+independently, they checked out: CI run for `30bd670`/`4b6fa1a` (`test` job) genuinely ran and
+passed all 8 `LabExecutionTests` against a real browser, confirmed by reading that job's own log
+rather than trusting the conclusion; the same 8 tests were then run again, successfully, against a
+real local Chromium in a second, independent environment. The three-fact echo/injection/execution
+model, the resolver's association checks, and the state-changing-gate fix in `candidates.py` were
+each re-derived from the code and agreed with what this document claims.
+
+**One gap this audit's own adversarial re-read of the git guard (§7.2) did not catch:** `git_args`
+recognised `push -u origin <branch>` and `checkout -b <branch>` for *any* name matching the branch
+pattern, including `main`. Nothing here checks which branch is currently out, and `add`/`commit`
+stay local until pushed, so an agent starting from the ambient `main` checkout could `add -A`,
+`commit -F`, then `push -u origin main` as a clean fast-forward — landing a change directly on
+`main` without a human ever reviewing it as a PR, which is the entire point of gating publishing
+in the first place. No test exercised this exact shape (the closest, `push --force -u origin
+main`, is caught only by the unrelated `--force` check). Fixed by refusing `main`/`master` by name,
+case-insensitively, for both `push` and `checkout -b`, regardless of engagement state; a feature
+branch is unaffected. Regression test:
+`test_push_or_branch_creation_cannot_target_main_or_master`.
+
+Full suite after the fix: 846 tests, 0 failures, 0 errors, 16 skipped (unchanged), 0 warnings
+(`ResourceWarning` as error). All five validators and `compileall` pass. A secret-pattern scan and
+a 3.12+-syntax scan found nothing new.

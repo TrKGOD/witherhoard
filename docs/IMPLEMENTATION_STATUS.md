@@ -61,7 +61,7 @@ multi-version CI jobs defined on this branch have **not yet run**.
 
 | Item | Status | Files | Tests |
 |---|---|---|---|
-| Unified pipeline: observation → hypothesis → policy → tool → broker → evidence → validation → graph/coverage → next cycle | TESTED (two authorization classes) | `core/pipeline/*` | `tests/test_pipeline_e2e.py` (9), `tests/test_pipeline_metrics.py` (4) |
+| Unified pipeline: observation → hypothesis → policy → tool → broker → evidence → validation → graph/coverage → next cycle | TESTED (two authorization classes confirmable; reflection executes but is lead-only) | `core/pipeline/*` | `tests/test_pipeline_e2e.py` (16), `tests/test_pipeline_metrics.py` (4) |
 | Execution ledger, crash reconciliation, evidence↔execution link | TESTED | `core/execution_ledger.py`, migration `014` | `tests/test_execution_ledger.py` (28) |
 | Migration runner: checksums, gaps, staged upgrade, upgrade with historical data | TESTED | `scripts/migrate.py` | `tests/test_migrations.py` (10) |
 | Destination policy, redirects, DNS pinning, multipart framing | TESTED | `core/netpolicy.py`, `core/active_executor.py` | `tests/test_netpolicy.py` (17), `tests/test_broker_hardening.py` (12) |

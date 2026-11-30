@@ -94,6 +94,27 @@ class CandidateGenerationTests(PlannerTestBase):
         cands = [c for c in generate_candidates(self.graph, "eng") if c.target_node_id == bare]
         self.assertEqual(cands, [])
 
+    def test_injection_and_reflection_candidates_inherit_the_endpoint_method(self):
+        """`state_changing` describes the endpoint, not the probe's intent. It was hardcoded False
+        for the sqli and xss families, so a probe against a write endpoint reached READY without
+        the operator approval `PolicyValidator` requires for a state change."""
+        write = self.ing.register_endpoint("POST", ORIGIN, "/api/orders")
+        param = self.graph.upsert_node("parameter", f"POST {ORIGIN}/api/orders?note", label="note",
+                                       trust="observed")
+        self.graph.upsert_edge(write, "ACCEPTS", param, trust="observed")
+        on_write = [c for c in generate_candidates(self.graph, "eng") if c.target_node_id == write]
+        self.assertTrue(on_write)
+        for candidate in on_write:
+            with self.subTest(category=candidate.category):
+                self.assertTrue(candidate.state_changing)
+                self.assertEqual(PolicyValidator(SCOPE, RULES, self.graph).validate(candidate),
+                                 ("BLOCKED", "awaiting_operator_approval_for_state_change"))
+        # A read endpoint with the same parameter shape stays runnable.
+        on_read = [c for c in generate_candidates(self.graph, "eng")
+                   if c.target_node_id == self.e2 and c.category in ("sqli", "xss")]
+        self.assertTrue(on_read)
+        self.assertFalse(any(c.state_changing for c in on_read))
+
 
 class PolicyTests(PlannerTestBase):
     def _policy(self):

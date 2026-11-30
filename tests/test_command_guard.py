@@ -8,7 +8,7 @@ from pathlib import Path
 from contextlib import closing, redirect_stdout
 from unittest.mock import patch
 
-from hooks.command_guard import KB_ALLOWED_SUBCOMMANDS, active_surface_args, active_security_args, passive_framing_args, allowed_argv, main, orchestrator_args, safe_local_json, safe_db_argument
+from hooks.command_guard import KB_ALLOWED_SUBCOMMANDS, active_surface_args, active_security_args, git_args, passive_framing_args, allowed_argv, main, orchestrator_args, qa_args, safe_local_json, safe_db_argument
 
 
 class CommandGuardTests(unittest.TestCase):
@@ -159,6 +159,251 @@ class CommandGuardTests(unittest.TestCase):
         cli = {node.args[0].value for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'add_parser' and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)}
         self.assertEqual(KB_ALLOWED_SUBCOMMANDS, cli.intersection(KB_ALLOWED_SUBCOMMANDS))
         self.assertTrue(allowed_argv(['python3', 'scripts/knowledge_base.py', '--db', '.local/knowledge-base.sqlite3', 'show', '--document-id', 'KB-' + 'A'*16]))
+
+
+class RepositoryQaCommandTests(unittest.TestCase):
+    """Repository QA is an *engineering* workflow, separate from an engagement (CLAUDE.md). The
+    guard recognises exactly the commands README "Local checks" documents, and refuses even those
+    whenever an engagement is active or that cannot be established."""
+
+    DISCOVER = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / ".local").mkdir()
+
+    def engagements_db(self, status, *, path=None, schema=True):
+        target = path or (self.root / ".local" / "state.sqlite3")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(target)) as connection:
+            if schema:
+                connection.execute("CREATE TABLE engagements (engagement_id TEXT PRIMARY KEY, status TEXT)")
+                if status is not None:
+                    connection.execute("INSERT INTO engagements VALUES (?, ?)", ("eng-1", status))
+            connection.commit()
+        return target
+
+    def decide(self, command):
+        payload = {"tool_input": {"command": command}}
+        output = io.StringIO()
+        with patch("hooks.command_guard.ROOT", self.root), \
+             patch("hooks.command_guard.DB", ".local/state.sqlite3"), \
+             patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            with redirect_stdout(output):
+                try:
+                    main()
+                except SystemExit:
+                    pass
+        return output.getvalue()
+
+    def test_the_documented_local_checks_are_recognised(self):
+        for command in (
+            self.DISCOVER, self.DISCOVER + ["-v"],
+            ["python3", "-m", "unittest", "-v", "tests.test_command_guard"],
+            ["python3", "-m", "unittest", "tests.test_core.CoreTests.test_x", "tests.test_evidence"],
+            ["python3", "-m", "compileall", "-q", "core", "scripts", "tests", "hooks"],
+            ["python3", "-m", "tests.test_pipeline_metrics"],
+            ["python3", "scripts/validate_config.py"],
+            ["python3", "scripts/validate_contracts.py"],
+            ["python3", "scripts/validate_agent_tools.py"],
+            ["python3", "scripts/validate_agent_contracts.py", "--check-docs"],
+            ["python3", "scripts/skill_registry.py", "validate"],
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNotNone(qa_args(command))
+                self.assertTrue(allowed_argv(command))
+
+    def test_nothing_outside_the_documented_set_becomes_a_qa_command(self):
+        for command in (
+            ["python3", "-c", "import os"],                                  # arbitrary code
+            ["python3", "-m", "pytest"],                                     # a different runner
+            ["python3", "-m", "unittest", "discover", "-s", "/etc"],         # a different tree
+            ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "*.py"],
+            ["python3", "-m", "unittest", "core.store"],                     # not a tests module
+            ["python3", "-m", "unittest", "tests.test_x", "--", "-c"],
+            ["python3", "-m", "unittest", "-v", "-v", "tests.test_x"],
+            ["python3", "-m", "compileall", "-q", "/"],
+            ["python3", "-m", "tests.lab"],
+            ["python3", "scripts/skill_registry.py", "select"],              # mutating subcommand
+            ["python3", "scripts/validate_config.py", "--db", ".local/state.sqlite3"],
+            ["python3", "-m", "unittest", "tests.test_x.A.b.c.d"],           # beyond module.class.method
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(qa_args(command))
+
+    def test_qa_runs_without_any_engagement_config_or_database(self):
+        decision = self.decide(" ".join(self.DISCOVER))
+        self.assertIn('"permissionDecision": "allow"', decision)
+
+    def test_qa_is_refused_while_an_engagement_is_active(self):
+        self.engagements_db("active")
+        decision = self.decide(" ".join(self.DISCOVER))
+        self.assertIn('"permissionDecision": "deny"', decision)
+        self.assertIn("Repository QA", decision)
+        self.assertIn("engineering workflows are separate", decision)
+
+    def test_qa_is_allowed_when_every_engagement_is_inactive(self):
+        self.engagements_db("paused")
+        self.assertIn('"permissionDecision": "allow"', self.decide(" ".join(self.DISCOVER)))
+
+    def test_an_active_per_engagement_database_also_refuses_qa(self):
+        self.engagements_db("paused")
+        self.engagements_db("active", path=self.root / ".local" / "engagements" / "client" / "state.sqlite3")
+        self.assertIn('"permissionDecision": "deny"', self.decide(" ".join(self.DISCOVER)))
+
+    def test_an_unreadable_engagement_database_denies_rather_than_skips(self):
+        self.engagements_db(None, schema=False)        # exists, but holds no engagements table
+        decision = self.decide(" ".join(self.DISCOVER))
+        self.assertIn('"permissionDecision": "deny"', decision)
+        self.assertIn("Unable to establish", decision)
+
+    def test_a_linked_state_directory_denies_qa(self):
+        from tests.support import make_dir_link
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.root / ".local").rmdir()
+        make_dir_link(self.root / ".local", elsewhere)
+        self.assertIn('"permissionDecision": "deny"', self.decide(" ".join(self.DISCOVER)))
+
+    def test_qa_recognition_still_refuses_shell_metacharacters(self):
+        self.assertIn('"permissionDecision": "deny"',
+                      self.decide("python3 -m unittest discover -s tests; curl http://x/"))
+        self.assertIn('"permissionDecision": "deny"',
+                      self.decide("python3 -m unittest discover -s tests | tee /tmp/out"))
+
+
+class PublishingCommandTests(unittest.TestCase):
+    """Publishing code is an engineering workflow, separate from an engagement (CLAUDE.md), so git
+    sits behind the same engagement gate as repository QA. `git push` is network-capable, which is
+    why the gate applies to it too -- it reaches this repository's own remote, never a target."""
+
+    BRANCH = "claude/witherhoard-capability-overhaul-qwnghy"
+
+    def test_the_publishing_commands_are_recognised(self):
+        for command in (
+            ["git", "status", "--short"], ["git", "diff", "--stat"], ["git", "diff", "--cached"],
+            ["git", "branch", "--show-current"], ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", "log", "--oneline", "-20"], ["git", "add", "-A"],
+            ["git", "commit", "-F", ".local/commit-message.txt"],
+            ["git", "checkout", "-b", "claude/x-y"],
+            ["git", "push", "-u", "origin", "claude/x-y"],
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNotNone(git_args(command))
+                self.assertTrue(allowed_argv(command))
+
+    def test_plain_checkout_is_not_allowed_because_it_can_discard_work(self):
+        """When no branch of that name exists git restores a PATH instead, so
+        `git checkout core/store.py` would silently discard uncommitted changes. The hook cannot
+        tell a branch from a path without resolving refs, so only `-b` is permitted."""
+        for command in (["git", "checkout", "main"], ["git", "checkout", "core/store.py"],
+                        ["git", "checkout", "README.md"], ["git", "checkout", "."]):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(git_args(command))
+                self.assertFalse(allowed_argv(command))
+
+    def test_push_or_branch_creation_cannot_target_main_or_master(self):
+        """Nothing here checks which branch is currently out, and `add`/`commit` stay local until
+        pushed -- so `push` (and, defensively, `checkout -b`) is the one place that must refuse the
+        integration branch by name, case-insensitively, even with no force flag and even with no
+        engagement active. Without this, an agent starting from the ambient `main` checkout could
+        `add -A`, `commit -F`, then `push -u origin main` as a clean fast-forward -- landing a
+        change directly on `main` without ever opening a PR for a human to review."""
+        for command in (
+            ["git", "push", "-u", "origin", "main"], ["git", "push", "-u", "origin", "Main"],
+            ["git", "push", "-u", "origin", "MASTER"], ["git", "push", "-u", "origin", "master"],
+            ["git", "checkout", "-b", "main"], ["git", "checkout", "-b", "Master"],
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(git_args(command))
+                self.assertFalse(allowed_argv(command))
+        # A differently-named branch is still fine: this is about the two protected names, not
+        # about disabling push/branch-creation generally.
+        self.assertIsNotNone(git_args(["git", "push", "-u", "origin", "claude/some-branch"]))
+        self.assertIsNotNone(git_args(["git", "checkout", "-b", "claude/some-branch"]))
+
+    def test_a_linked_commit_message_file_is_refused(self):
+        """The file's contents become a commit message and are then pushed, so a symlink at
+        `.local` or at the file would copy whatever it points at into a published commit."""
+        from tests.support import make_dir_link
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            elsewhere = root / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "m.txt").write_text("secret", encoding="utf-8")
+            command = ["git", "commit", "-F", ".local/m.txt"]
+            with patch("hooks.command_guard.ROOT", root):
+                (root / ".local").mkdir()
+                (root / ".local" / "m.txt").write_text("real", encoding="utf-8")
+                self.assertIsNotNone(git_args(command))
+                (root / ".local" / "m.txt").unlink()
+                (root / ".local").rmdir()
+                make_dir_link(root / ".local", elsewhere)
+                self.assertIsNone(git_args(command), "a junction at .local must not pass")
+
+    def test_history_rewriting_and_hook_bypassing_git_is_refused(self):
+        for command in (
+            ["git", "commit", "--no-verify", "-F", ".local/m.txt"],   # bypasses the pre-commit hook
+            ["git", "commit", "--amend", "-F", ".local/m.txt"],       # rewrites history
+            ["git", "push", "-u", "origin", "--force"],
+            ["git", "push", "--force", "-u", "origin", "main"],
+            ["git", "reset", "--hard", "HEAD~1"],
+            ["git", "rebase", "-i", "main"],
+            ["git", "remote", "add", "evil", "https://example.test/x.git"],
+            ["git", "config", "core.hooksPath", "/dev/null"],
+            ["git", "-c", "core.hooksPath=/dev/null", "commit", "-F", ".local/m.txt"],
+            ["git", "-C", "/etc", "status"],
+            ["git", "--git-dir", "/tmp/x", "status"],
+            ["git", "clean", "-fdx"],
+            ["git", "checkout", "--", "."],
+            ["git", "push", "-u", "upstream", "main"],                # a different remote
+            ["git", "push"],                                          # unqualified
+            ["git", "commit", "-m", "inline message"],                # not a confined file
+            ["git", "commit", "-F", "/etc/passwd"],
+            ["git", "commit", "-F", "../m.txt"],
+            ["git", "commit", "-F", ".local/m.json"],                 # wrong suffix
+            ["git", "add", "/etc/passwd"],
+            ["git", "checkout", "-b", "--help"],
+            ["git"],
+            ["git", "--exec-path=/tmp/evil", "status"],       # relocates git's subcommands
+            ["git", "status", "--exec-path"],
+            ["git", "commit", "--no-verify", "-F", ".local/m.txt"],
+            ["git", "commit", "-n", "-F", ".local/m.txt"],    # the short form of --no-verify
+            ["git", "push", "-u", "origin", "--force-with-lease"],
+            ["git", "push", "-u", "origin", "main:main"],     # a refspec, not a branch
+            ["git", "push", "-u", "origin", "-b"],
+            ["git", "stash", "drop"],
+            ["git", "update-ref", "refs/heads/main", "HEAD"],
+            ["git", "symbolic-ref", "HEAD", "refs/heads/x"],
+            ["git", "filter-branch"],
+            ["git", "checkout", "-b", "/absolute"],
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(git_args(command))
+                self.assertFalse(allowed_argv(command))
+
+    def test_git_is_refused_while_an_engagement_is_active(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".local").mkdir()
+            with closing(sqlite3.connect(root / ".local" / "state.sqlite3")) as connection:
+                connection.execute("CREATE TABLE engagements (engagement_id TEXT, status TEXT)")
+                connection.execute("INSERT INTO engagements VALUES (?, ?)", ("e", "active"))
+                connection.commit()
+            output = io.StringIO()
+            payload = {"tool_input": {"command": "git push -u origin " + self.BRANCH}}
+            with patch("hooks.command_guard.ROOT", root), \
+                 patch("hooks.command_guard.DB", ".local/state.sqlite3"), \
+                 patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                with redirect_stdout(output):
+                    try:
+                        main()
+                    except SystemExit:
+                        pass
+            self.assertIn('"permissionDecision": "deny"', output.getvalue())
+            self.assertIn("Publishing (git)", output.getvalue())
 
 
 class LinkAndJunctionGuardTests(unittest.TestCase):

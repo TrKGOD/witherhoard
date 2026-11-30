@@ -8,10 +8,8 @@ security-header oracles are added here. Every oracle returns
 """
 from __future__ import annotations
 
-import html
-import re
-
 from core.authorization_testing import compare_function_access, compare_object_access
+from core.html_context import analyze
 from core.protocol_testing import analyze_sqli_pair
 from core.validation_engine.records import INCONCLUSIVE, REFUTED, SUPPORTED
 
@@ -119,35 +117,99 @@ def sqli(request: dict) -> dict:
             "evidence_requests": requests}
 
 
-# "unknown" is deliberately NOT executable: a marker found somewhere in a body is not evidence
-# that it can execute, so an unestablished context is inconclusive, never a confirmation.
-_EXECUTABLE_CONTEXTS = {"html_body", "html_attribute", "script"}
-
-
 def reflected_input(request: dict) -> dict:
-    """Reflected XSS: a unique marker must appear UN-encoded in an executable context."""
+    """Reflected XSS: *echoed* is not *injected*, and *injected* is not *executed*.
+
+    The rule this replaces treated a marker reflected in an "executable context" (HTML body, an
+    HTML attribute, or a JavaScript string) as a confirmation. That is unsound, and in the common
+    case trivially so: a probe marker is alphanumeric, so it comes back byte-identical whether the
+    application escaped the payload around it or not. ``<p>MARKER</p>`` was therefore read as
+    confirmed XSS, which almost every application that echoes a search term would have produced.
+
+    What this oracle judges instead, from :mod:`core.html_context`:
+
+    * **SUPPORTED** only when an independent execution observation for this marker was resolved
+      from evidence -- a browser recording the injected script actually running. A response body
+      alone can never reach this disposition, because a Content-Security-Policy, a sandbox or the
+      sink's own escaping can all stop injected markup from executing.
+    * **INCONCLUSIVE, injection established** when the HTML parser saw an element or an attribute
+      that only the probe could have created. Tag names and attribute names are never
+      entity-decoded, so this is a deterministic proof of *markup injection* -- a strong,
+      prioritisable lead, and still not a confirmed finding.
+    * **INCONCLUSIVE, echo only** when the marker came back but produced no structure. The sinks
+      it landed in are named so the next cycle can choose a context-appropriate payload rather
+      than repeat the same probe.
+    * **REFUTED** when the marker did not come back, or every occurrence arrived entity-encoded.
+
+    No component in this release produces an execution observation, so in practice this oracle is
+    lead-generating: it is wired to accept one rather than to pretend it has one.
+    """
     marker = str(request.get("marker", "")).strip()
-    body = str(request.get("response_body", ""))
-    context = str(request.get("context", "unknown"))
     if not marker:
         raise OracleError("reflected_input requires a unique marker")
-    present = marker in body
-    encoded_present = (html.escape(marker) in body) or (re.sub(r"[<>\"'&]", "", marker) in body and not present)
-    comparison = {"marker_present_raw": present, "encoded_form_present": encoded_present, "context": context}
+    try:
+        report = analyze(request.get("response_body", ""), marker)
+    except ValueError as exc:
+        raise OracleError("reflected_input requires a parser-safe marker: " + str(exc)) from exc
+
+    # Resolved from a verified execution-observation artifact; the resolver refuses it inline, so
+    # a proposer cannot assert its own execution.
+    observation = request.get("execution_observation") or {}
+    observed = bool(observation.get("executed")) and observation.get("marker") == marker
+    # Markup injection is only meaningful in a response a browser actually parses as markup. A JSON
+    # or text/plain body that echoes the probe contains no injected *element*, however the HTML
+    # parser reads its bytes, so the structural signal must be gated on the served content type.
+    content_type = str(request.get("content_type") or "").lower()
+    renders_as_html = "html" in content_type or "xml" in content_type
+    comparison = {**report.as_dict(), "execution_observed": observed,
+                  "execution_observation": observation or None,
+                  "content_type": content_type or None, "renders_as_html": renders_as_html,
+                  "structural_injection": report.structural_injection and renders_as_html}
     requests: list = []
-    if present and context in _EXECUTABLE_CONTEXTS:
+
+    if observed:
         disposition = SUPPORTED
-        explanation = f"The marker was reflected unencoded in an executable context ({context})."
-    elif not present and encoded_present:
-        disposition = REFUTED
-        explanation = "The marker was reflected only in an encoded/escaped form; output is sanitized."
-    elif not present:
+        explanation = ("An independent browser observation recorded the injected script executing "
+                       "for this marker" + (" (markup injection also established by the parser)."
+                                            if report.structural_injection else "."))
+    elif report.structural_injection and not renders_as_html:
+        disposition = INCONCLUSIVE
+        explanation = (f"The probe's markup survived in the body, but the response is served as "
+                       f"'{content_type or 'an unspecified type'}', which a browser does not parse "
+                       "as markup, so no element was injected. This matters only if the response's "
+                       "content type can be influenced or a client renders it as HTML.")
+        requests = [evidence_request(
+            "confirm_response_is_rendered_as_html",
+            "the probe survived but the response is not served as HTML",
+            marker=marker, content_type=content_type or None, contexts=list(report.contexts))]
+    elif report.structural_injection:
+        disposition = INCONCLUSIVE
+        injected = ", ".join(sorted(f"{i.kind}:{i.name}" for i in report.injections))
+        explanation = ("Markup injection is established -- the response's parsed structure contains "
+                       f"[{injected}], which only the probe could have created -- but no execution "
+                       "was observed, so this is a prioritised lead and not a confirmed finding.")
+        requests = [evidence_request(
+            "observe_execution_in_browser",
+            "markup injection is proven; execution must be observed before this can be confirmed",
+            marker=marker, injections=[i.kind + ":" + i.name for i in report.injections],
+            contexts=list(report.contexts))]
+    elif not report.reflected:
         disposition = REFUTED
         explanation = "The marker was not reflected in the response."
+    elif report.fully_neutralised:
+        disposition = REFUTED
+        explanation = ("Every reflection of the marker arrived entity-encoded; the output is "
+                       "contextually escaped at each sink observed.")
     else:
         disposition = INCONCLUSIVE
-        explanation = "The marker was reflected but the sink context does not establish execution."
-        requests = [evidence_request("determine_execution_context", explanation, observed_context=context)]
+        explanation = ("The marker was echoed into " + ", ".join(report.contexts) +
+                       " but changed no document structure, so nothing about execution is "
+                       "established; a context-appropriate breakout probe is required.")
+        requests = [evidence_request(
+            "probe_sink_with_context_payload",
+            "the marker is echoed but no markup was injected; the sink needs its own breakout probe",
+            marker=marker, contexts=list(report.contexts),
+            sinks=sorted({o.detail for o in report.occurrences if o.detail}))]
     return {"disposition": disposition, "explanation": explanation, "comparison": comparison,
             "evidence_requests": requests}
 

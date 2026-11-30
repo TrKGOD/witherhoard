@@ -22,22 +22,28 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from core.active_executor import (ActiveExecutionError, ActiveHTTPExecutor, _application_match,
                                   _host_matches, _ip_in_scope)
 from core.authorization_execution import execute_object_access_comparison
+from core.browser.execution import (DomExecutionProber, ExecutionProbeError, build_probe_url,
+                                    capture_execution_evidence, new_execution_probe)
+from core.browser.scope import OriginScope
 from core.errors import classify_exception
+from core.evidence import EvidenceError
 from core.graph.ingest import GraphIngestor, IngestError
+from core.html_context import new_probe
 from core.orchestration import WorkflowError, _scope_assets
 from core.pathsafe import is_link_like
 from core.pipeline.identities import IdentityDirectory
 from core.pipeline.strategies import STRATEGIES
 from core.pipeline.tools import build_pipeline_registry
 from core.planner.hypothesis import HypothesisStore
-from core.redaction import redact
+from core.redaction import is_sensitive_name, redact
 from core.security_testing import execute_readonly_pair
 from core.store import new_id
 from core.tools.profiles import ProfilePolicy
@@ -47,6 +53,8 @@ from core.validation_engine import (EvidenceResolver, ExploitValidationEngine, F
 from core.validation_engine.oracles import evidence_request
 
 _READ_METHODS = ("GET", "HEAD")
+# A parameter name that can be put in a query string without needing its own escaping rules.
+_SAFE_PARAMETER = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
 
 
 class PipelineExecutor:
@@ -55,7 +63,7 @@ class PipelineExecutor:
     VALIDATOR = "exploit-validation-engine"
 
     def __init__(self, workflow, engagement_id: str, graph, identities: IdentityDirectory, *,
-                 registry=None, project_root=None, audit=None):
+                 registry=None, project_root=None, audit=None, execution_driver=None):
         self.workflow = workflow
         self.engagement_id = engagement_id
         self.graph = graph
@@ -63,6 +71,9 @@ class PipelineExecutor:
         self.store = workflow.store
         self.project_root = Path(project_root) if project_root is not None else workflow.project_root
         self.audit = audit or (lambda event, details: None)
+        # Optional. Absent, reflection stops at established markup injection (INCONCLUSIVE) --
+        # which is exactly what it should do, because nothing has observed execution.
+        self.execution_driver = execution_driver
         self.http = ActiveHTTPExecutor(workflow, self.project_root)
         self.vault = self.http.vault
         self.registry = registry or build_pipeline_registry()
@@ -97,6 +108,8 @@ class PipelineExecutor:
         plan = getattr(self, "_plan_" + strategy.category)(hypothesis)
         if "needs" in plan:
             return self._inconclusive(plan["reason"], plan["needs"])
+        if strategy.shape == "single":
+            return self._execute_single(hypothesis, strategy, tool, plan)
         return self._execute_pair(hypothesis, strategy, tool, plan)
 
     # -- results -----------------------------------------------------------------------------
@@ -220,6 +233,58 @@ class PipelineExecutor:
                 "first_identity": baseline, "second_identity": actor, "function_reference": node["key"],
                 "baseline_role": baseline_role, "comparison_role": (actor_roles or ["unprivileged"])[0]}
 
+    def _plan_xss(self, hypothesis) -> dict:
+        """One benign markup probe in one query parameter of one read-only endpoint.
+
+        Deliberately narrow. The probe is inert (an unknown element), the endpoint must be
+        read-only, and the parameter must not be one whose value the evidence pipeline redacts --
+        probing a credential parameter would both be wrong and destroy the evidence the oracle
+        needs, because ``_safe_url`` replaces a sensitive parameter's value before storage.
+        """
+        node = self._endpoint(hypothesis)
+        if node is None:
+            return {"reason": "target_or_identity_missing", "needs": [evidence_request(
+                "select_target_endpoint", "an in-scope endpoint with an origin and path is required")]}
+        attrs = node["attributes"]
+        method = str(attrs.get("method", "GET")).upper()
+        if method not in _READ_METHODS:
+            # Load-bearing in the executor, not only in planner policy: a reflection probe must
+            # never be sent to an endpoint that changes state.
+            return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
+                "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
+        path = str(attrs.get("path", ""))
+        if "{" in path:
+            return {"reason": "templated_path_needs_a_concrete_identifier", "needs": [evidence_request(
+                "declare_object_identifier", "the path template has no concrete value to probe",
+                endpoint=node["key"])]}
+        names = []
+        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
+            parameter = self.graph.get_node_by_id(edge["dst"])
+            if parameter is None or parameter["node_type"] != "parameter":
+                continue
+            name = str(parameter.get("label") or "").strip()
+            if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
+                names.append(name)
+        if not names:
+            return {"reason": "no_probeable_parameter", "needs": [evidence_request(
+                "identify_reflected_parameter",
+                "the endpoint has no observed, non-sensitive parameter that can carry a probe",
+                endpoint=node["key"])]}
+        probe = new_probe()
+        parameter = sorted(names)[0]
+        base = urlsplit(attrs["origin"].rstrip("/") + path)
+        url = urlunsplit((base.scheme, base.netloc, base.path or "/",
+                          urlencode({parameter: probe["payload"]}), ""))
+        # Reflection is meaningful unauthenticated, so a named identity without provisioned
+        # credentials degrades to an anonymous probe rather than blocking. ``identity`` records who
+        # the request was actually sent as -- never who the hypothesis hoped for -- because the
+        # graph projection attributes observed access to it.
+        named = hypothesis.get("required_identity")
+        headers = self.identities.secret_headers(named) if named else None
+        return {"url": url, "method": "GET", "endpoint": node, "marker": probe["marker"],
+                "payload": probe["payload"], "parameter": parameter, "secret_headers": headers or {},
+                "identity": named if headers else None, "requested_identity": named}
+
     # -- execution ---------------------------------------------------------------------------------
     def _scope_subset(self, url: str) -> list:
         host = (urlsplit(url).hostname or "").lower()
@@ -272,6 +337,131 @@ class PipelineExecutor:
             # Never leave the task row 'running': record why the handoff was refused and fail it.
             self.audit("pipeline.handoff_rejected", {"task_id": task_id, "reason": redact(str(exc))[:200]})
             self.store.update_task(task_id, "failed", {"handoff_error": redact(str(exc))[:200]})
+
+    def _execute_single(self, hypothesis, strategy, tool, plan) -> dict:
+        """Send one brokered read-only request and let the oracle judge the response alone."""
+        hid = hypothesis["hypothesis_id"]
+        subset = self._scope_subset(plan["url"])
+        if not subset:
+            return self._inconclusive("target_outside_engagement_assets", [evidence_request(
+                "scope_review", "the target is not covered by an explicit engagement asset")])
+        nonce = uuid.uuid4().hex[:10]
+        manifest = {
+            "request_id": f"pl-{nonce}-r", "method": plan["method"], "url": plan["url"],
+            "purpose": f"Authorized read-only reflection probe for hypothesis {hid[4:16]} "
+                       "(deterministic pipeline; inert marker element, no executing payload)",
+            "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
+            "max_response_bytes": 65536, "follow_redirects": False}
+        try:
+            pinned = [self._pin(manifest)]
+            created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
+                "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
+                "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for reflected markup",
+                "completion_criteria": ["The probe was executed through the broker with evidence"],
+                "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
+                "active_testing": True, "request_files": pinned}]})
+            task_id = created[0]["task_id"]
+            self.workflow.start_task(task_id, model="deterministic-pipeline")
+            HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
+        except (WorkflowError, ActiveExecutionError, OSError) as exc:
+            return self._inconclusive("plan_refused", [evidence_request(
+                "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])
+
+        try:
+            result = self.http.execute_request_file(self.engagement_id, task_id, pinned[0]["path"])
+        except ActiveExecutionError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=[],
+                             summary="Execution was refused: " + redact(str(exc))[:160])
+            return self._inconclusive("execution_refused", [evidence_request(
+                "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))],
+                task_id=task_id)
+
+        refs = list(result.get("evidence_refs") or [])
+        if len(refs) < 2:
+            self._close_task(task_id, subset, ok=False, evidence_refs=refs,
+                             summary="The probe did not produce both request and response evidence.")
+            return self._inconclusive("incomplete_evidence", [evidence_request(
+                "reconcile_partial_execution", "the broker did not record both artifacts; the execution "
+                "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
+                evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+
+        request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
+                   "marker": plan["marker"], "evidence": {"request": refs[0], "response": refs[1]}}
+        try:
+            record = self.engine.validate(request)
+        except ValidationError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=refs, summary="Validation could not run.")
+            return self._inconclusive("validation_error", [evidence_request(
+                "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=refs,
+                execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+
+        # Evidence-led escalation. Only once the parser has established that markup survived is an
+        # *executing* payload justified, and only if a driver was configured. Firing one
+        # speculatively would be the behaviour this framework exists not to have.
+        if (record.comparison.get("structural_injection") and self.execution_driver is not None
+                and strategy.vulnerability_class == "reflected_input"):
+            escalated = self._observe_execution(plan, task_id, hid, strategy)
+            if escalated is not None:
+                # The independent validator must re-judge the evidence that actually supported the
+                # finding, so the request is replaced along with the record -- stage one's inert
+                # probe evidence could never confirm anything, and re-using it here would quietly
+                # leave the finding unvalidated.
+                record = escalated["record"]
+                request = escalated["request"]
+                refs = refs + escalated["evidence_refs"]
+
+        finding_id = finding_status = None
+        if record.disposition == SUPPORTED:
+            finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, refs)
+        self._project(plan, result, None)
+        self._close_task(task_id, subset, ok=True, evidence_refs=refs,
+                         summary=f"Reflection probe validated as {record.disposition}.")
+        self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
+                                                    "disposition": record.disposition, "task_id": task_id})
+        return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": refs,
+                "validation_record_id": record.record_id, "evidence_requests": record.evidence_requests,
+                "execution_id": result.get("execution_id"),
+                "execution_ids": [result.get("execution_id")], "task_id": task_id,
+                "tool_id": tool["tool_id"], "finding_id": finding_id, "finding_status": finding_status}
+
+    def _observe_execution(self, plan, task_id, hypothesis_id, strategy):
+        """Second stage: does the established markup injection actually execute?
+
+        Returns ``None`` when the browser could not settle the question, which leaves the first
+        stage's INCONCLUSIVE in place -- a browser that times out or crashes must never downgrade a
+        proven injection, and must never upgrade anything either. Its own request, response and
+        execution artifacts all describe the same navigation, so the resolver's association check
+        cannot be satisfied by mixing stages.
+        """
+        probe = new_execution_probe()
+        try:
+            url = build_probe_url(plan["endpoint"]["attributes"]["origin"],
+                                  plan["endpoint"]["attributes"].get("path", "/"),
+                                  plan["parameter"], probe.payload)
+        except ExecutionProbeError as exc:
+            self.audit("pipeline.execution_probe_refused", {"reason": redact(str(exc))[:200]})
+            return None
+        prober = DomExecutionProber(self.execution_driver,
+                                    OriginScope(self.scope, self._scope_subset(url)),
+                                    audit=self.audit)
+        observation = prober.probe(url, probe)
+        self.audit("pipeline.execution_observed", {"hypothesis_id": hypothesis_id,
+                                                   "outcome": observation.outcome,
+                                                   "task_id": task_id})
+        if not observation.conclusive:
+            return None
+        try:
+            roles = capture_execution_evidence(
+                self.vault, self.engagement_id, f"dom-{probe.marker}", observation, probe,
+                parameter=plan["parameter"], captured_by=self.AGENT, task_id=task_id)
+            request = {"vulnerability_class": strategy.vulnerability_class,
+                       "hypothesis_id": hypothesis_id, "marker": probe.marker, "evidence": roles}
+            record = self.engine.validate(dict(request))
+        except (ValidationError, EvidenceError, OSError) as exc:
+            self.audit("pipeline.execution_validation_failed", {"error": redact(str(exc))[:200]})
+            return None
+        return {"record": record, "request": request,
+                "evidence_refs": [roles["request"], roles["response"], roles["execution"]]}
 
     def _execute_pair(self, hypothesis, strategy, tool, plan) -> dict:
         hid = hypothesis["hypothesis_id"]
@@ -391,9 +581,19 @@ class PipelineExecutor:
         return finding_id, result["finding_status"]
 
     def _project(self, plan, first_result, second_result):
-        """Fold what was actually observed back into the graph (evidence-linked, observed trust)."""
+        """Fold what was actually observed back into the graph (evidence-linked, observed trust).
+
+        A single-request strategy has one result and may have no identity at all (an anonymous
+        probe), in which case there is no access to attribute to anyone and nothing is projected.
+        """
         node = plan["endpoint"]
-        for identity, result in ((plan["first_identity"], first_result), (plan["second_identity"], second_result)):
+        if "first_identity" in plan:
+            observed = ((plan["first_identity"], first_result), (plan["second_identity"], second_result))
+        else:
+            observed = ((plan.get("identity"), first_result),)
+        for identity, result in observed:
+            if not identity or not result:
+                continue
             status = result.get("status_code")
             if isinstance(status, int) and 200 <= status < 300:
                 try:

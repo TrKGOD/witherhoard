@@ -1,15 +1,25 @@
-"""Optional Playwright-backed browser driver.
+"""Optional Playwright-backed browser drivers.
 
-This is the real-browser implementation of the :class:`~core.browser.runner.BrowserDriver`
-interface. It is deliberately constrained to the engagement scope: every request is
-routed through an origin guard that aborts out-of-scope traffic, downloads and service
-workers are disabled, navigation is headless, and resource/time limits are bounded.
+Two real-browser backends live here, sharing one browser lifecycle:
 
-Playwright is an optional dependency; the import is lazy so the rest of the engine (and
-CI) never requires it. The real-browser path is exercised only by an optional E2E test.
+* :class:`PlaywrightBrowserDriver` implements :class:`~core.browser.runner.BrowserDriver` for
+  discovery -- routes, network endpoints and forms.
+* :class:`PlaywrightExecutionDriver` implements :class:`~core.browser.execution.ExecutionDriver`,
+  which observes whether an injected payload's script *ran*. That is the only evidence that can
+  confirm reflected XSS; see :mod:`core.browser.execution`.
+
+Both are deliberately constrained to the engagement scope: every request is routed through an
+origin guard that aborts out-of-scope traffic, downloads and service workers are disabled,
+navigation is headless, and resource/time limits are bounded.
+
+Playwright is an optional dependency; the import is lazy so the rest of the engine (and CI) never
+requires it. The real-browser paths are exercised by end-to-end tests that CI runs with
+``WITHERHOARD_REQUIRE_BROWSER=1``, so they fail there rather than skipping.
 """
 from __future__ import annotations
 
+from core.browser.execution import (EXECUTED, FAILED, NOT_EXECUTED, TIMED_OUT,
+                                    ExecutionObservation)
 from core.browser.runner import PageObservation
 from core.browser.scope import OriginScope
 
@@ -19,15 +29,11 @@ _DEFAULT_CHALLENGE_SELECTORS = (
 )
 
 
-class PlaywrightBrowserDriver:
-    def __init__(self, origin_scope: OriginScope, *, headless: bool = True,
-                 timeout_ms: int = 15000, session_headers: dict | None = None,
-                 challenge_selectors=_DEFAULT_CHALLENGE_SELECTORS, playwright_factory=None) -> None:
-        self.scope = origin_scope
+class _PlaywrightLifecycle:
+    """Lazy browser start/stop shared by the drivers below, so neither duplicates it."""
+
+    def __init__(self, *, headless: bool = True, playwright_factory=None) -> None:
         self.headless = bool(headless)
-        self.timeout_ms = min(max(int(timeout_ms), 1000), 60000)
-        self.session_headers = dict(session_headers or {})
-        self.challenge_selectors = tuple(challenge_selectors)
         self._playwright_factory = playwright_factory
         self._pw = None
         self._browser = None
@@ -47,6 +53,29 @@ class PlaywrightBrowserDriver:
             factory = sync_playwright
         self._pw = factory().start()
         self._browser = self._pw.chromium.launch(headless=self.headless)
+
+    def close(self) -> None:
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            finally:
+                self._browser = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            finally:
+                self._pw = None
+
+
+class PlaywrightBrowserDriver(_PlaywrightLifecycle):
+    def __init__(self, origin_scope: OriginScope, *, headless: bool = True,
+                 timeout_ms: int = 15000, session_headers: dict | None = None,
+                 challenge_selectors=_DEFAULT_CHALLENGE_SELECTORS, playwright_factory=None) -> None:
+        super().__init__(headless=headless, playwright_factory=playwright_factory)
+        self.scope = origin_scope
+        self.timeout_ms = min(max(int(timeout_ms), 1000), 60000)
+        self.session_headers = dict(session_headers or {})
+        self.challenge_selectors = tuple(challenge_selectors)
 
     def navigate(self, url: str) -> PageObservation:
         allowed, reason = self.scope.check(url)
@@ -105,14 +134,74 @@ class PlaywrightBrowserDriver:
         finally:
             context.close()
 
-    def close(self) -> None:
-        if self._browser is not None:
+
+class PlaywrightExecutionDriver(_PlaywrightLifecycle):
+    """Observes whether an injected payload's script ran, in a real browser.
+
+    The beacon is bound from the host with ``expose_function`` before navigation, so the only way
+    it can be called is for script in the page to run. What the page passed is recorded verbatim;
+    comparing it against the probe's marker is :class:`~core.browser.execution.DomExecutionProber`'s
+    job, not the driver's -- a driver must not be able to assert a match.
+    """
+
+    def __init__(self, origin_scope: OriginScope, *, headless: bool = True,
+                 settle_ms: int = 750, session_headers: dict | None = None,
+                 playwright_factory=None) -> None:
+        super().__init__(headless=headless, playwright_factory=playwright_factory)
+        self.scope = origin_scope
+        self.settle_ms = min(max(int(settle_ms), 50), 10_000)
+        self.session_headers = dict(session_headers or {})
+
+    def observe(self, url: str, *, beacon: str, timeout_ms: int) -> ExecutionObservation:
+        self._ensure_browser()
+        calls: list = []
+        context = self._browser.new_context(accept_downloads=False, service_workers="block",
+                                            ignore_https_errors=False)
+        if self.session_headers:
+            context.set_extra_http_headers(self.session_headers)
+
+        def record(*args):
+            # Whatever the page passed, recorded as a string. Never interpreted as a decision.
+            calls.append("" if not args else str(args[0])[:256])
+
+        def guard(route):
+            if self.scope.allows(route.request.url):
+                route.continue_()
+            else:
+                route.abort()
+
+        try:
+            context.expose_function(beacon, record)
+            context.route("**/*", guard)
+            page = context.new_page()
             try:
-                self._browser.close()
-            finally:
-                self._browser = None
-        if self._pw is not None:
+                response = page.goto(url, wait_until="load", timeout=timeout_ms)
+            except Exception as exc:  # noqa: BLE001 - distinguish a timeout from a real failure
+                name = type(exc).__name__
+                outcome = TIMED_OUT if "Timeout" in name else FAILED
+                return ExecutionObservation(requested_url=url, outcome=outcome,
+                                            detail=f"navigation_{outcome}: {name}")
+            # An inline handler runs during parse, but give an async one a bounded moment.
+            deadline = self.settle_ms
+            while not calls and deadline > 0:
+                page.wait_for_timeout(50)
+                deadline -= 50
             try:
-                self._pw.stop()
-            finally:
-                self._pw = None
+                html = page.content()
+            except Exception as exc:  # noqa: BLE001 - a crashed page still has an outcome
+                return ExecutionObservation(
+                    requested_url=url, outcome=EXECUTED if calls else FAILED,
+                    final_url=page.url if calls else "", reported_marker=calls[0] if calls else "",
+                    beacon_calls=tuple(calls), detail="content_unavailable: " + type(exc).__name__)
+            return ExecutionObservation(
+                requested_url=url, outcome=EXECUTED if calls else NOT_EXECUTED,
+                final_url=page.url, reported_marker=calls[0] if calls else "",
+                beacon_calls=tuple(calls), status=response.status if response is not None else None,
+                html=html, content_type=(response.header_value("content-type") or "")
+                if response is not None else "",
+                detail="beacon called" if calls else "the beacon was never called")
+        finally:
+            try:
+                context.close()
+            except Exception:                 # noqa: BLE001 - closing a crashed context may fail
+                pass

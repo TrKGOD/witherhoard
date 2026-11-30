@@ -20,6 +20,7 @@ from :mod:`core.validation_engine.facts`, not from the request.
 from __future__ import annotations
 
 import json
+from urllib.parse import unquote
 
 from core.authorization_testing import response_fingerprint
 from core.evidence import EvidenceError
@@ -27,8 +28,13 @@ from core.validation_engine.errors import EvidenceResolutionError, ValidationErr
 
 RESPONSE = "http_response"
 REQUEST = "http_request"
+# A browser's record that an injected script actually ran. It is the only thing that can carry a
+# reflected-input hypothesis to SUPPORTED, so it must be an artifact in the vault like any other
+# evidence -- never a flag the proposer sets on the request.
+DOM_EXECUTION = "dom_execution"
 
-# vulnerability class -> evidence roles, raw inline inputs that are refused, caller context keys
+# vulnerability class -> required evidence roles, optional roles, raw inline inputs that are
+# refused, and caller context keys
 SPECS = {
     "object_authorization": {
         "roles": {"owner_response": RESPONSE, "other_response": RESPONSE},
@@ -44,7 +50,8 @@ SPECS = {
         "context": ()},
     "reflected_input": {
         "roles": {"request": REQUEST, "response": RESPONSE},
-        "inline": ("response_body", "response_headers", "context"),
+        "optional": {"execution": DOM_EXECUTION},
+        "inline": ("response_body", "response_headers", "context", "execution_observation"),
         "context": ("marker",)},
     "security_header": {
         "roles": {"response": RESPONSE},
@@ -99,6 +106,18 @@ class EvidenceResolver:
         return {"method": payload.get("method"), "url": payload.get("url"), "body": payload.get("body"),
                 "evidence_refs": [evidence_id]}, descriptor
 
+    def observation(self, evidence_id, role: str):
+        """A browser's execution record. ``executed`` is read from the artifact, never asserted."""
+        payload, descriptor = self._load(evidence_id, role, DOM_EXECUTION)
+        return {"executed": payload.get("executed") is True, "marker": payload.get("marker"),
+                "detail": payload.get("detail"), "observed_by": payload.get("observed_by"),
+                "outcome": payload.get("outcome"), "request_url": payload.get("request_url"),
+                "payload": payload.get("payload"), "evidence_refs": [evidence_id]}, descriptor
+
+    def _loader(self, evidence_type: str):
+        return {RESPONSE: self.response, REQUEST: self.request,
+                DOM_EXECUTION: self.observation}[evidence_type]
+
     # -- building oracle input ---------------------------------------------------------------
     def materialize(self, vulnerability_class: str, request: dict, facts=None):
         """Return ``(oracle_request, descriptors)`` built only from verified evidence."""
@@ -113,19 +132,23 @@ class EvidenceResolver:
         references = request.get("evidence")
         if not isinstance(references, dict):
             raise ValidationError("Validation requires an 'evidence' mapping of role -> evidence id")
-        unknown_roles = set(references) - set(spec["roles"])
+        optional = spec.get("optional", {})
+        unknown_roles = set(references) - set(spec["roles"]) - set(optional)
         missing_roles = set(spec["roles"]) - set(references)
         if unknown_roles or missing_roles:
+            allowed = sorted(spec["roles"]) + [role + " (optional)" for role in sorted(optional)]
             raise ValidationError(
-                f"Evidence roles for {vulnerability_class} must be exactly {sorted(spec['roles'])}"
+                f"Evidence roles for {vulnerability_class} must be exactly {allowed}"
                 + (f" (missing: {sorted(missing_roles)})" if missing_roles else ""))
-        if len({references[role] for role in spec["roles"]}) != len(spec["roles"]):
+        present = [role for role in list(spec["roles"]) + list(optional) if role in references]
+        if len({references[role] for role in present}) != len(present):
             raise ValidationError("Each evidence role must reference a distinct artifact")
 
         loaded, descriptors = {}, []
-        for role, evidence_type in spec["roles"].items():
-            loader = self.response if evidence_type == RESPONSE else self.request
-            loaded[role], descriptor = loader(references[role], role)
+        for role, evidence_type in list(spec["roles"].items()) + list(optional.items()):
+            if role not in references:
+                continue
+            loaded[role], descriptor = self._loader(evidence_type)(references[role], role)
             descriptors.append(descriptor)
         context = {key: request[key] for key in spec["context"] if key in request}
         builder = getattr(self, "_build_" + vulnerability_class)
@@ -158,15 +181,33 @@ class EvidenceResolver:
     def _build_reflected_input(self, loaded, context, facts):
         marker = str(context.get("marker", "")).strip()
         sent = f"{loaded['request'].get('url') or ''} {loaded['request'].get('body') or ''}"
-        if not marker or marker not in sent:
+        if not marker or (marker not in sent and marker not in unquote(sent)):
+            # A probe carrying markup characters is percent-encoded in a correctly built URL, so
+            # the raw comparison alone would reject every real probe.
             raise ValidationError("The marker was not part of the executed request recorded as evidence")
         content_type = next((str(v) for k, v in loaded["response"]["response_headers"].items()
                              if str(k).lower() == "content-type"), "")
-        is_html = "html" in content_type.lower()
-        return {"marker": marker, "response_body": loaded["response"]["response_excerpt"] or "",
-                # The execution context cannot be proven from a response body alone, so the engine
-                # never asserts one: HTML reflection stays inconclusive until it is established.
-                "context": "unknown" if is_html else "non_html"}
+        built = {"marker": marker, "response_body": loaded["response"]["response_excerpt"] or "",
+                 "content_type": content_type}
+        # Only a resolved artifact can carry an execution observation. Absent one the oracle cannot
+        # reach SUPPORTED, which is the point: a response body never proves execution.
+        if "execution" in loaded:
+            observation = loaded["execution"]
+            # The three artifacts must describe the SAME navigation, or one test's execution record
+            # could confirm another test's response. Compare the URL the execution record names
+            # against the request that was actually executed, and the marker against this request's.
+            executed_url = str(loaded["request"].get("url") or "")
+            observed_url = str(observation.get("request_url") or "")
+            if observed_url and executed_url and observed_url != executed_url:
+                raise ValidationError(
+                    "The execution observation describes a different request than the one supplied "
+                    "as evidence; execution evidence must belong to the test it is validating")
+            if observation.get("marker") and observation["marker"] != marker:
+                raise ValidationError(
+                    "The execution observation carries a different marker than the request; "
+                    "one probe's execution cannot validate another's")
+            built["execution_observation"] = observation
+        return built
 
     def _build_security_header(self, loaded, context, facts):
         return {**context, "response_headers": loaded["response"]["response_headers"]}

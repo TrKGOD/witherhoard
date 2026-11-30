@@ -106,11 +106,14 @@ class _MeasuredScenario:
         self.assertEqual(metrics["duplicate_requests_while_testing"], 0, metrics)
         self.assertEqual(metrics["requests_in_a_cycle_with_nothing_new"], 0, metrics)
         self.assertEqual(metrics["repeat_stop_reason"], "no_ready_candidates")
-        # Honest coverage: the discovered search form produced an injection hypothesis that was never
-        # executed, and the metric says so instead of counting it as tested.
+        # Honest coverage: the discovered search form produced a SQL-injection hypothesis that was
+        # never executed, and the metric says so instead of counting it as tested. The reflection
+        # hypothesis on the same form IS executed now, but reaches only INCONCLUSIVE -- so it adds
+        # to `hypotheses_executed` and to neither the true nor the false positives.
         self.assertGreaterEqual(metrics["hypotheses_without_automated_executor"], 1, metrics)
-        self.assertEqual(metrics["hypotheses_executed"], 2, metrics)
+        self.assertEqual(metrics["hypotheses_executed"], 3, metrics)
         self.assertIn("sqli", metrics["categories_not_executed"], metrics)
+        self.assertNotIn("xss", metrics["categories_not_executed"], metrics)
 
 
 class PermissiveFixtureMetrics(_MeasuredScenario, PipelineBase):
