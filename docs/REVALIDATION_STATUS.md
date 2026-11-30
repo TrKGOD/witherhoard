@@ -34,7 +34,7 @@ Environment: Windows 11, Python 3.13 only. No container runtime, no WSL, no gitl
 | only object-level defect | 1 | 0 | 0 | 1 | 1 / 1 | 0 | 0 | 2 of 4 |
 | no defect | 0 | 0 | 0 | 2 | — | 0 | 0 | 2 of 4 |
 
-Four target requests and ≈0.8 s per run. The two hypotheses never executed in every run are `sqli` and `xss` (no automated executor): they are reported as not executed, not as clean. Perfect scores on a self-made fixture show the pipeline agrees with its ground truth there; nothing more.
+Four target requests and ≈0.8 s per run. The two hypotheses never executed in every run were `sqli` and `xss` (no automated executor at the time of this PR #42 baseline): they were reported as not executed, not as clean. Perfect scores on a self-made fixture show the pipeline agrees with its ground truth there; nothing more. **This table predates reflection, sqli and ssrf automation** (see §7 item 1 and `CHANGELOG.md`); re-running it today executes all four hypotheses, not two.
 * `evaluate_benchmark.py` on `predictions.example.json` needs `--allow-missing`: the example covers 4 of 32 cases. It is an evaluator fixture, not an agent run.
 
 ## 2. Maturity assessment
@@ -51,7 +51,7 @@ Four target requests and ≈0.8 s per run. The two hypotheses never executed in 
 | Container backend **isolation** | `lab_verified` on one real runtime (Docker 28.0.4, cgroup v2, GitHub-hosted Ubuntu 24.04) | `test_container_integration` (14 tests, CI); rootless and other runtimes untested |
 | Egress allow-list firewall | `documented` | rendered ruleset, never applied |
 | CI changes | `lab_verified` for `test`, `container-isolation`, the Linux `compatibility` jobs and the advisory audit; Windows matrix pending | first run on PR #42 |
-| SQLi / XSS / SSRF testing in the pipeline | not implemented | see §5 |
+| SQLi / XSS / SSRF testing in the pipeline | `lab_verified`, each deliberately narrow (see §5): object/function authorization and reflection reach a confirmed finding; sqli and ssrf execute but are bounded to REFUTED/SUPPORTED or an honest INCONCLUSIVE | `test_pipeline_e2e`, `test_exploit_validation`, `test_validation_evidence_chain` |
 
 ## 3. Baseline failures (17) — classified, none skipped
 
@@ -83,14 +83,16 @@ Four target requests and ≈0.8 s per run. The two hypotheses never executed in 
 
 ## 5. Deliberately not implemented
 
-After a safety stop during this work I did **not** build exploit-oriented probe or payload machinery: no SSRF callback/canary listener, no XSS breakout probe or context classifier, no intentionally vulnerable multi-class lab. SQLi/XSS/SSRF hypotheses are generated and recorded `INCONCLUSIVE` with a structured request for specialist testing, and counted as *not executed*. The pre-existing SQLi and reflected-XSS oracles judge evidence they are handed; the pre-existing `scripts/active_ssrf_probe.py` analyzer is operator-driven and not wired into the pipeline.
+After a safety stop during this work I did **not** build exploit-oriented probe or payload machinery: no SSRF callback/canary listener, no XSS breakout probe or context classifier, no intentionally vulnerable multi-class lab. At the time, SQLi/XSS/SSRF hypotheses were generated and recorded `INCONCLUSIVE` with a structured request for specialist testing, and counted as *not executed*.
+
+**Since then** (explicit, scoped authorization; see `CHANGELOG.md`), the pipeline executors were built with the same restraint: reflection sends one benign, non-executing markup probe and escalates to a real browser execution observation only once injection is already established; sqli sends one well-known, non-destructive boolean pair and declines to trust the oracle when the endpoint simply echoes the payload back; ssrf orchestrates an operator-run, already-configured callback (`core/security_testing.load_marker_matched_callback_events`) and never stands up or hosts a listener itself. None of them invent a payload class, a listener, or a vulnerable lab that did not already exist. See `core/pipeline/strategies.py` for the exact bounds of each and item 1 in §7.
 
 ## 6. Remaining limitations and risks
 
 * Container isolation is verified on one runtime only (Docker 28.0.4, cgroup v2, GitHub-hosted Ubuntu 24.04); rootless Docker, Podman and cgroup v1 hosts are untested, and a host that ignores cgroup limits would be caught by the same tests. The egress firewall template has never been applied to a host.
 * The subprocess backend is not a sandbox. `RLIMIT_AS` can stop Go tools from starting; the process limit is relative to the user's current task count and approximate.
 * `cryptography` is held to the 50.x line (`>=50.0.0,<51.0.0`): the floor clears four advisories reported by the audit (see §1), and the cap keeps the next major version out until CI has tested it. The audit is advisory and does not block merges.
-* Only the two authorization classes have automated executors that can reach a *confirmed* finding. Reflection has an automated executor whose ceiling is `INCONCLUSIVE` by design: it establishes whether injected markup survived, which is not proof that it executes (see `docs/EXPLOIT_VALIDATION.md`). SQL injection and SSRF still have no executor. Legacy validation records written before the evidence chain are never reported as vault-verified.
+* Only the two authorization classes have automated executors that can reach a *confirmed* finding unconditionally. Reflection has an automated executor whose ceiling is `INCONCLUSIVE` on its own: it establishes whether injected markup survived, which is not proof that it executes, and only a resolved browser execution observation can carry it further (see `docs/EXPLOIT_VALIDATION.md`). SQL injection (one boolean pair, declined when the endpoint echoes the payload) and SSRF (an operator-run callback, never REFUTED on absence) also have automated executors now, each deliberately narrower than "test this endpoint" -- see `core/pipeline/strategies.py`. Legacy validation records written before the evidence chain are never reported as vault-verified.
 * Tool binaries are not version-probed. GitHub Actions are pinned to commit SHAs, the CI container test image to a digest, and the tools CI installs by name to exact versions (`pip-audit==2.10.1`; `@anthropic-ai/claude-code@2.1.326`, the release the registry tagged `stable` when it was pinned); `tests/test_ci_pins.py` fails on any floating reference. **Nothing is hash-locked:** an exact version fixes the tool, not the packages it pulls in, and the Python dependencies are pinned by version or range, not by hash. The checker recognises `pip install` and `npm install` only — not `npx`, `pipx`, `apt-get` (the OS packages added by `playwright install --with-deps` come from the runner's mirror) or `curl | sh`. Pins do not update themselves — refresh them deliberately; Dependabot is not enabled, and its `github-actions` ecosystem would not see an inline `run:` pin anyway.
 * The `agent-benchmark` job is gated (repository variable plus API-key secret) and has not been run in CI. The recent `@anthropic-ai/claude-code` releases (2.1.199 – 2.1.332) all declare `engines.node >= 22.0.0`, while the job sets up Node 20, whose scheduled end of life was April 2026. npm warns about an engines mismatch by default rather than failing, but this is **unverified**: the Node version was left unchanged because the job cannot be exercised without the secret.
 * The control plane (scope, authorization, window, object ownership) is the operator's attestation. A manager and its SQLite connection belong to one thread.
@@ -99,7 +101,7 @@ After a safety stop during this work I did **not** build exploit-oriented probe 
 
 ## 7. To resume
 
-1. Decide separately whether, and how, to automate SQLi/XSS/SSRF checks (needs an explicit design and authorization review).
+1. ~~Decide separately whether, and how, to automate SQLi/XSS/SSRF checks (needs an explicit design and authorization review).~~ Done: reflection shipped first (browser-execution confirmation, see above); sqli (boolean-pair, reflection-confound check) and ssrf (operator-callback orchestration) followed, each scoped through an explicit operator authorization decision before any code was written. See `CHANGELOG.md` and `core/pipeline/strategies.py`.
 2. Try the container isolation tests on rootless Docker or Podman, and apply the egress ruleset on a host.
 3. Decide whether to enable Dependabot for the pinned actions and whether hash-locking the CI tools is worth the upkeep; run the gated agent-benchmark job once and reconcile its Node version with the package's `engines`.
 4. Commit and open PRs only when asked (no AI attribution lines, per the project's convention).

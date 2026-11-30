@@ -258,6 +258,7 @@ class AdaptivePlanner:
                 break
             selected = ready[:self.budget.select_per_cycle]
             deferred = ready[self.budget.select_per_cycle:self.budget.select_per_cycle + 5]
+            attempted_this_cycle = []
             for hyp_row in selected:
                 if tasks_used >= self.max_tasks:
                     stop_reason = "task_budget_exhausted"
@@ -297,12 +298,17 @@ class AdaptivePlanner:
                     self.hyp.mark_executed(hyp_row["hypothesis_id"])
                     self._mark_targeted(hyp_row)
                 self._record_outcome(hyp_row, disposition, result)
-                # Re-record the context *after* the attempt: whatever the executor itself wrote to the
-                # graph while testing (observed accesses, evidence) must not look like new information.
-                self.hyp.record_attempt(hyp_row["hypothesis_id"], fingerprint(self.graph, hyp_row))
+                attempted_this_cycle.append(hyp_row)
                 self._record_decision(cycle, self.hyp.get(hyp_row["hypothesis_id"]), selected=True,
                                       rationale=rationale, result=result)
                 tasks_used += 1
+            # Re-record each attempted hypothesis's context only once the whole cycle's batch has run,
+            # not immediately after its own attempt: a sibling hypothesis sharing the same target (e.g.
+            # sqli and xss on one parameter) writes its own OBSERVED_ACCESS edge later in this same loop,
+            # and recording the fingerprint mid-loop would make an earlier hypothesis look stale because
+            # of a sibling's attempt rather than any real new fact -- and retry it next cycle for nothing.
+            for hyp_row in attempted_this_cycle:
+                self.hyp.record_attempt(hyp_row["hypothesis_id"], fingerprint(self.graph, hyp_row))
             if stop_reason == "task_budget_exhausted":
                 break
         else:

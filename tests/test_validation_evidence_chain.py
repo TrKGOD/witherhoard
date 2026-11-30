@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 from core.authorization_testing import response_fingerprint
-from core.benchmark.synthetic import (bola_request, capture_dom_execution, capture_http_request,
-                                      capture_http_response)
+from core.benchmark.synthetic import (bola_request, capture_callback_log, capture_dom_execution,
+                                      capture_http_request, capture_http_response)
 from core.evidence import EvidenceVault
 from core.graph import AttackGraph, GraphIngestor
 from core.protocol_testing import analyze_sqli_pair
@@ -290,6 +290,50 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         with self.assertRaisesRegex(ValidationError, "marker"):
             self.engine().validate({"vulnerability_class": "reflected_input", "marker": "wh-probe-9z",
                                     "evidence": {"request": sent, "response": html}})
+
+    def test_ssrf_with_no_callback_log_role_is_judged_by_reflection_alone(self):
+        """``callback_log`` is optional: absent entirely when no callback log was ever configured
+        for the engagement, not an empty/missing role that fails resolution."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        no_reflection = self.response("ssrf-r1", 200, "<p>queued</p>")
+        record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
+                                         "evidence": {"response": no_reflection}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+        self.assertEqual(record.evidence_requests[0]["kind"], "extend_observation_window")
+        reflecting = self.response("ssrf-r2", 200, "<p>fetching " + marker + "</p>")
+        record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
+                                         "evidence": {"response": reflecting}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+        self.assertEqual(record.evidence_requests[0]["kind"], "confirm_outbound_fetch")
+
+    def test_ssrf_with_a_matched_callback_log_confirms(self):
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        response = self.response("ssrf-match-r", 200, "<p>queued</p>")
+        callback_log = capture_callback_log(self.vault, "eng", "ssrf-match-cb",
+                                            events=[{"marker": marker, "source_ip": "203.0.113.9"}])
+        record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
+                                         "evidence": {"response": response, "callback_log": callback_log}})
+        self.assertEqual(record.disposition, SUPPORTED)
+        self.assertIn("other", [d["evidence_type"] for d in record.evidence_hashes])
+
+    def test_ssrf_callback_match_is_recomputed_from_the_vaulted_bytes_not_trusted(self):
+        """A present ``callback_log`` whose events do not actually contain the marker must not
+        confirm -- the resolver re-checks the match itself rather than trusting a caller's claim."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        response = self.response("ssrf-nomatch-r", 200, "<p>queued</p>")
+        callback_log = capture_callback_log(self.vault, "eng", "ssrf-nomatch-cb",
+                                            events=[{"marker": "a-different-marker"}])
+        record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
+                                         "evidence": {"response": response, "callback_log": callback_log}})
+        self.assertEqual(record.disposition, INCONCLUSIVE)
+
+    def test_the_callback_log_role_must_carry_the_other_evidence_type(self):
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        response = self.response("ssrf-ty-r", 200, "<p>queued</p>")
+        not_a_callback_log = self.response("ssrf-ty-wrong", 200, "x")
+        with self.assertRaisesRegex(EvidenceResolutionError, "other"):
+            self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
+                                    "evidence": {"response": response, "callback_log": not_a_callback_log}})
 
 
 class LifecycleGateTests(ChainBase):

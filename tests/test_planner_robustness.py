@@ -3,6 +3,7 @@ import unittest
 
 from core.planner import AdaptivePlanner, PlannerBudget
 from core.planner.context import fingerprint
+from core.planner.hypothesis import HypothesisStore
 from tests.test_adaptive_planner import PlannerTestBase
 
 
@@ -122,6 +123,31 @@ class JustifiedRetryTests(PlannerTestBase):
         report = planner(self, executor, budget=PlannerBudget(max_cycles=6, max_tasks=50, select_per_cycle=10)).run()
         self.assertEqual(executor.count("idor_bola"), 1, "the planner retried because of its own TARGETS edges")
         self.assertEqual(report["stop_reason"], "no_ready_candidates")
+
+    def test_a_siblings_own_attempt_does_not_make_this_one_look_retestable(self):
+        """``/api/fetch``'s ``url`` parameter (``e3``, which starts with no OBSERVED_ACCESS edge)
+        yields both a sqli and an xss hypothesis, processed in that order within a cycle. Like a
+        real reflection-confound result, ``sqli``'s own attempt here reaches INCONCLUSIVE without
+        observing any access; ``xss``'s attempt, processed right after it in the same cycle, does
+        (``PipelineExecutor._project`` on a 2xx response). If sqli's retry-fingerprint were captured
+        before xss's later observation of their SHARED target landed, sqli would look like new
+        information had arrived and would be retried next cycle for nothing -- even though nothing
+        about sqli itself changed."""
+        def quiet():
+            return {"disposition": "INCONCLUSIVE", "reason": "no_new_fact", "evidence_refs": [], "executed": True}
+
+        def loud():
+            self.ing.observe_access("alice", self.e3, evidence_refs=["ev"])
+            return {"disposition": "INCONCLUSIVE", "reason": "probe_sent", "evidence_refs": [], "executed": True}
+
+        executor = Scripted({"sqli": quiet, "xss": loud, "ssrf": quiet})
+        planner(self, executor, budget=PlannerBudget(max_cycles=4, max_tasks=50, select_per_cycle=10)).run()
+        hs = HypothesisStore(self.store.connection, "eng")
+        on_e3 = {h["category"]: h["hypothesis_id"] for h in hs.list() if h["target_node_id"] == self.e3}
+        for category in ("sqli", "xss"):
+            attempts = sum(1 for c, hid in executor.calls if hid == on_e3[category])
+            self.assertEqual(attempts, 1,
+                             f"{category} on e3 was retried solely because its sibling observed the same target")
 
     def test_outstanding_evidence_requests_are_reported_for_the_operator(self):
         executor = Scripted({"idor_bola": self.INCONCLUSIVE})

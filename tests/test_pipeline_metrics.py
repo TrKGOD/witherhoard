@@ -7,12 +7,17 @@ the same run measures true positives AND false positives instead of assuming eit
 * evidence completeness: every confirmed finding rests on a validation record whose evidence was
   resolved from the vault and still verifies by SHA-256;
 * redundancy: requests repeated within a run, and requests sent when a further cycle has nothing new;
-* coverage honesty: hypotheses with no automated executor are counted as not executed;
+* coverage honesty: hypotheses with no automated executor are counted as not executed; the sqli and
+  xss hypotheses the discovered search form produces here have one, but this fixture has no sqli/xss
+  ground-truth switch, so they can only ever land on INCONCLUSIVE, never a true/false positive;
 * cost: target requests, ledger executions and wall-clock time.
 
 These are properties of a four-scenario synthetic fixture covering two authorization classes. They show
 the pipeline agrees with its ground truth there; they are NOT an estimate of detection quality on real
-applications and say nothing about injection, XSS or SSRF testing, which have no automated executor.
+applications and say nothing about injection, XSS or SSRF detection quality -- only that the sqli and
+xss probes this fixture triggers run and are honestly judged as inconclusive rather than skipped.
+SSRF has no automated path to even an inconclusive result here: no endpoint's parameter name matches
+the url-fetch hints that gate the ssrf hypothesis.
 
 Run ``python -m tests.test_pipeline_metrics`` to print the measured table.
 """
@@ -106,13 +111,14 @@ class _MeasuredScenario:
         self.assertEqual(metrics["duplicate_requests_while_testing"], 0, metrics)
         self.assertEqual(metrics["requests_in_a_cycle_with_nothing_new"], 0, metrics)
         self.assertEqual(metrics["repeat_stop_reason"], "no_ready_candidates")
-        # Honest coverage: the discovered search form produced a SQL-injection hypothesis that was
-        # never executed, and the metric says so instead of counting it as tested. The reflection
-        # hypothesis on the same form IS executed now, but reaches only INCONCLUSIVE -- so it adds
-        # to `hypotheses_executed` and to neither the true nor the false positives.
-        self.assertGreaterEqual(metrics["hypotheses_without_automated_executor"], 1, metrics)
-        self.assertEqual(metrics["hypotheses_executed"], 3, metrics)
-        self.assertIn("sqli", metrics["categories_not_executed"], metrics)
+        # Honest coverage: both the sqli and the reflection hypothesis the discovered search form
+        # produces are executed now -- the fixture's own echo makes both reach only INCONCLUSIVE
+        # (sqli via the reflection-confound check, xss because surviving markup is not proof it
+        # executes), so they add to `hypotheses_executed` and to neither the true nor the false
+        # positives, and neither is left as an untested gap.
+        self.assertEqual(metrics["hypotheses_without_automated_executor"], 0, metrics)
+        self.assertEqual(metrics["hypotheses_executed"], 4, metrics)
+        self.assertNotIn("sqli", metrics["categories_not_executed"], metrics)
         self.assertNotIn("xss", metrics["categories_not_executed"], metrics)
 
 

@@ -15,6 +15,8 @@ from core.workers.tools import ToolSpec
 
 BROKER_AUTHZ_COMPARE = "broker-authz-compare"
 BROKER_REFLECTION_PROBE = "broker-reflection-probe"
+BROKER_SQLI_PROBE = "broker-sqli-probe"
+BROKER_SSRF_PROBE = "broker-ssrf-probe"
 
 
 def _broker_spec(tool_id, name, description):
@@ -46,7 +48,31 @@ def broker_tool_definitions() -> list[ToolDefinition]:
         network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
         status="lab_tested", requires=("http_broker",),
         description="Sends an inert marker element, never an executing payload; the oracle judges whether "
-                    "markup survived. Cannot confirm execution.")]
+                    "markup survived. Cannot confirm execution."
+    ), ToolDefinition(
+        tool_id=BROKER_SQLI_PROBE, name="Brokered SQLi boolean-pair probe", category="validation",
+        version="1", capabilities=("injection_testing",),
+        spec=_broker_spec(BROKER_SQLI_PROBE, "Brokered SQLi boolean-pair probe",
+                          "A baseline and a true/false boolean-pair of read-only requests through "
+                          "the scope-enforcing HTTP broker"),
+        vulnerability_classes=("sqli",),
+        execution_profile="active_controlled", state_changing=False, risk="medium",
+        network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
+        status="lab_tested", requires=("http_broker",),
+        description="One quote-delimited boolean-pair technique against the endpoint's first query "
+                    "parameter; the oracle judges the response differential."
+    ), ToolDefinition(
+        tool_id=BROKER_SSRF_PROBE, name="Brokered SSRF callback probe", category="validation",
+        version="1", capabilities=("outbound_request_testing",),
+        spec=_broker_spec(BROKER_SSRF_PROBE, "Brokered SSRF callback probe",
+                          "One read-only request embedding a unique marker in an operator-configured "
+                          "callback URL, through the scope-enforcing HTTP broker"),
+        vulnerability_classes=("ssrf",),
+        execution_profile="active_controlled", state_changing=False, risk="medium",
+        network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
+        status="lab_tested", requires=("http_broker",),
+        description="Orchestrates an operator-run callback listener already configured for the "
+                    "engagement; never stands up a listener itself.")]
 
 
 def build_pipeline_registry(*, include_catalog: bool = True) -> ToolRegistry:

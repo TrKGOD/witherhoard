@@ -6,7 +6,9 @@ opens sockets, sends raw HTTP, performs concurrent requests or bypasses scope.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -220,6 +222,37 @@ def analyze_ssrf_probe(response: dict, *, marker: str, callback_events: list[dic
             "Absence of a callback does not disprove SSRF when the feature is asynchronous or egress-filtered.",
         ],
     }
+
+
+def load_marker_matched_callback_events(events_path: str, project_root: Path, marker: str) -> list[dict]:
+    """Load an operator-maintained SSRF callback log, confined to ``.local/`` under project_root.
+
+    Returns only the events whose ``marker`` matches exactly -- a log shared across multiple
+    engagements or probes must not let one probe's callback confirm another's.
+    """
+    event_path = Path(events_path)
+    if event_path.is_absolute() or ".." in event_path.parts or event_path.parts[:1] != (".local",):
+        raise ActiveExecutionError("Callback evidence must be confined to .local/")
+    root = Path(project_root)
+    local_root = root / ".local"
+    event_candidate = root / event_path
+    if is_link_like(local_root) or is_link_like(event_candidate):
+        raise ActiveExecutionError("Callback evidence path must not use symlinks")
+    event_resolved = event_candidate.resolve(strict=True)
+    if not event_resolved.is_file() or not event_resolved.is_relative_to(local_root.resolve(strict=True)):
+        raise ActiveExecutionError("Callback evidence must be a regular file inside .local/")
+    if event_resolved.stat().st_size > 65536:
+        raise ActiveExecutionError("Callback evidence file exceeds 64 KiB")
+    supplied = json.loads(event_resolved.read_text(encoding="utf-8"))
+    if not isinstance(supplied, list) or len(supplied) > 100:
+        raise ActiveExecutionError("Callback evidence must be a JSON array of at most 100 events")
+    return [item for item in supplied if isinstance(item, dict) and item.get("marker") == marker]
+
+
+def redact_callback_events(events: list[dict]) -> list[dict]:
+    """Keep only the non-sensitive fields a callback log entry may carry."""
+    return [{key: event.get(key) for key in ("marker", "timestamp", "source_ip", "method", "path")
+             if key in event} for event in events]
 
 
 def validate_scoped_callback_url(callback_url: str, scope: dict) -> str:
