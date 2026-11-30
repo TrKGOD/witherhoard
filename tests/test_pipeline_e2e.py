@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from core.browser.execution import EXECUTED, NOT_EXECUTED, ExecutionObservation
 from core.execution_ledger import ExecutionLedger
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory, build_pipeline_registry
@@ -95,6 +96,42 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
         pass
 
 
+class _RecordingExecutionDriver:
+    """Stands in for a real browser at the pipeline seam.
+
+    What it decides is only *whether the beacon was called* -- the one thing a browser reports and
+    the pipeline cannot know by itself. Everything the pipeline does with that answer (scope, marker
+    association, evidence capture, validation, lifecycle) is the real implementation.
+    ``tests/test_dom_execution.py::LabExecutionTests`` is what proves the browser answers correctly.
+    """
+
+    def __init__(self, *, executes: bool = False, raises: BaseException | None = None):
+        self.executes = executes
+        self.raises = raises
+        self.calls: list = []
+
+    def observe(self, url, *, beacon, timeout_ms):
+        from urllib.parse import parse_qs, urlsplit
+        self.calls.append(url)
+        if self.raises is not None:
+            raise self.raises
+        payload = parse_qs(urlsplit(url).query).get("q", [""])[0]
+        marker = ""
+        if self.executes:
+            # Mimic the browser: the marker comes from the payload the page received, so a
+            # mismatched association is still caught by the real code path.
+            start = payload.find("('")
+            marker = payload[start + 2:payload.find("')", start)] if start != -1 else ""
+        return ExecutionObservation(
+            requested_url=url, outcome=EXECUTED if self.executes else NOT_EXECUTED,
+            final_url=url, reported_marker=marker, beacon_calls=(marker,) if marker else (),
+            status=200, html=f"<html><body><p>{payload}</p></body></html>",
+            content_type="text/html")
+
+    def close(self):
+        return None
+
+
 class PipelineBase(unittest.TestCase):
     enforce_ownership = False
     protect_admin = False
@@ -122,10 +159,10 @@ class PipelineBase(unittest.TestCase):
     def rules(self):
         return {}
 
-    def pipeline(self, *, identities=None, registry=None, budget=None):
+    def pipeline(self, *, identities=None, registry=None, budget=None, execution_driver=None):
         return AssessmentPipeline(
             self.lab.workflow, self.lab.engagement_id, IdentityDirectory(identities or IDENTITIES),
-            registry=registry, project_root=self.lab.root,
+            registry=registry, project_root=self.lab.root, execution_driver=execution_driver,
             budget=budget or PlannerBudget(max_cycles=4, max_tasks=30, select_per_cycle=10))
 
     def endpoint_id(self, path):
@@ -409,6 +446,46 @@ class ReflectionProbeTests(PipelineBase):
         self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
         self.assertEqual(hypothesis["status_reason"], "no_probeable_parameter")
         self.assertEqual(self.probe_requests(), [])
+
+    def test_execution_is_only_attempted_once_markup_injection_is_established(self):
+        """Evidence-led escalation: an *executing* payload is justified only after the parser has
+        proven markup survived. On an escaped sink the driver must never be reached."""
+        AccessPolicyFixture.reflect = "escaped"
+        self.seed_search()
+        driver = _RecordingExecutionDriver()
+        self.pipeline(execution_driver=driver).run()
+        self.assertEqual(self.hypothesis(category="xss")["status"], "REFUTED")
+        self.assertEqual(driver.calls, [],
+                         "no executing payload may be sent to a sink that escapes output")
+
+    def test_an_observed_execution_confirms_and_creates_a_validated_finding(self):
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        driver = _RecordingExecutionDriver(executes=True)
+        self.pipeline(execution_driver=driver).run()
+        hypothesis = self.hypothesis(category="xss")
+        self.assertEqual(hypothesis["status"], "SUPPORTED")
+        self.assertEqual(len(driver.calls), 1, "exactly one execution probe")
+        records = ValidationRecordStore(self.connection, self.lab.engagement_id).for_hypothesis(
+            hypothesis["hypothesis_id"])
+        confirmed = [r for r in records if r["disposition"] == "SUPPORTED"]
+        self.assertTrue(confirmed, "an execution observation must produce a SUPPORTED record")
+        self.assertTrue(confirmed[0]["evidence_verified"])
+        finding = self.connection.execute(
+            "SELECT * FROM findings WHERE status='validated'").fetchone()
+        self.assertIsNotNone(finding, "a confirmed execution must reach a validated finding")
+        self.assertNotEqual(finding["proposed_by"], finding["validated_by"])
+
+    def test_a_browser_that_cannot_settle_the_question_leaves_the_lead_intact(self):
+        """A timeout or crash must neither confirm nor refute an already-proven injection."""
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        driver = _RecordingExecutionDriver(raises=RuntimeError("browser crashed"))
+        self.pipeline(execution_driver=driver).run()
+        hypothesis = self.hypothesis(category="xss")
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(len(driver.calls), 1)
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) c FROM findings").fetchone()["c"], 0)
 
     def test_an_inconclusive_probe_is_not_repeated_on_the_next_cycle(self):
         AccessPolicyFixture.reflect = "raw"

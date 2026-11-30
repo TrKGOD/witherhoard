@@ -287,12 +287,41 @@ class PublishingCommandTests(unittest.TestCase):
             ["git", "branch", "--show-current"], ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             ["git", "log", "--oneline", "-20"], ["git", "add", "-A"],
             ["git", "commit", "-F", ".local/commit-message.txt"],
-            ["git", "checkout", "-b", BRANCH := "claude/x-y"], ["git", "checkout", BRANCH],
-            ["git", "push", "-u", "origin", BRANCH],
+            ["git", "checkout", "-b", "claude/x-y"],
+            ["git", "push", "-u", "origin", "claude/x-y"],
         ):
             with self.subTest(command=" ".join(command)):
                 self.assertIsNotNone(git_args(command))
                 self.assertTrue(allowed_argv(command))
+
+    def test_plain_checkout_is_not_allowed_because_it_can_discard_work(self):
+        """When no branch of that name exists git restores a PATH instead, so
+        `git checkout core/store.py` would silently discard uncommitted changes. The hook cannot
+        tell a branch from a path without resolving refs, so only `-b` is permitted."""
+        for command in (["git", "checkout", "main"], ["git", "checkout", "core/store.py"],
+                        ["git", "checkout", "README.md"], ["git", "checkout", "."]):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(git_args(command))
+                self.assertFalse(allowed_argv(command))
+
+    def test_a_linked_commit_message_file_is_refused(self):
+        """The file's contents become a commit message and are then pushed, so a symlink at
+        `.local` or at the file would copy whatever it points at into a published commit."""
+        from tests.support import make_dir_link
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            elsewhere = root / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "m.txt").write_text("secret", encoding="utf-8")
+            command = ["git", "commit", "-F", ".local/m.txt"]
+            with patch("hooks.command_guard.ROOT", root):
+                (root / ".local").mkdir()
+                (root / ".local" / "m.txt").write_text("real", encoding="utf-8")
+                self.assertIsNotNone(git_args(command))
+                (root / ".local" / "m.txt").unlink()
+                (root / ".local").rmdir()
+                make_dir_link(root / ".local", elsewhere)
+                self.assertIsNone(git_args(command), "a junction at .local must not pass")
 
     def test_history_rewriting_and_hook_bypassing_git_is_refused(self):
         for command in (
@@ -318,6 +347,18 @@ class PublishingCommandTests(unittest.TestCase):
             ["git", "add", "/etc/passwd"],
             ["git", "checkout", "-b", "--help"],
             ["git"],
+            ["git", "--exec-path=/tmp/evil", "status"],       # relocates git's subcommands
+            ["git", "status", "--exec-path"],
+            ["git", "commit", "--no-verify", "-F", ".local/m.txt"],
+            ["git", "commit", "-n", "-F", ".local/m.txt"],    # the short form of --no-verify
+            ["git", "push", "-u", "origin", "--force-with-lease"],
+            ["git", "push", "-u", "origin", "main:main"],     # a refspec, not a branch
+            ["git", "push", "-u", "origin", "-b"],
+            ["git", "stash", "drop"],
+            ["git", "update-ref", "refs/heads/main", "HEAD"],
+            ["git", "symbolic-ref", "HEAD", "refs/heads/x"],
+            ["git", "filter-branch"],
+            ["git", "checkout", "-b", "/absolute"],
         ):
             with self.subTest(command=" ".join(command)):
                 self.assertIsNone(git_args(command))

@@ -74,7 +74,7 @@ capability; a named file means it does.
 | **BOLA / IDOR** | `planner/candidates.py` | `planner/policy.py` | `authorization_execution.py` | `oracles.object_authorization` | vault, re-hashed | `test_pipeline_e2e.py` | **`connected_unproven`** (the one complete vertical) |
 | **BFLA** | `candidates.py` | `policy.py` | `security_testing.execute_readonly_pair` | `oracles.function_authorization` | vault | `test_pipeline_e2e.py` | **`connected_unproven`** |
 | SQL injection | `candidates.py` | `policy.py` | **none** (`strategies.py` `automated=False`) | `oracles.sqli` (sound, tested) | n/a | `test_exploit_validation.py` | `implemented_disconnected` — oracle judges evidence nothing produces |
-| Reflected XSS | `candidates.py` | `policy.py` | `pipeline/executor.py::_execute_single` | `oracles.reflected_input` + `core/html_context.py` | vault | `test_html_context.py`, `test_pipeline_e2e.py::ReflectionProbeTests` | `connected_unproven`, **lead-only** — establishes markup injection; cannot confirm execution (§4.1) |
+| Reflected XSS | `candidates.py` | `policy.py` | `pipeline/executor.py::_execute_single` + `_observe_execution` | `oracles.reflected_input` + `core/html_context.py` + `core/browser/execution.py` | vault (3 artifacts, association-checked) | `test_html_context.py`, `test_dom_execution.py`, `test_pipeline_e2e.py::ReflectionProbeTests` | `connected_unproven` — can now reach a confirmed finding via an observed execution (§8) |
 | SSRF | `candidates.py` | `policy.py` | **none** in the pipeline; `scripts/active_ssrf_probe.py` is operator-run | **no oracle** | yes, via the script | `test_security_testing.py` | `partial` |
 | Security misconfiguration | `active_surface.py` | n/a | `active_executor.py` | `oracles.security_header` | yes | yes | `operational` |
 | HTTP request smuggling / framing | — | — | — | `scripts/analyze_http_framing.py` (operator-run, passive) | operator-supplied | `test_protocol_testing.py` | `implemented_disconnected` |
@@ -222,15 +222,14 @@ missing, not the feature.
 
 | # | Gap | Why it is the bottleneck | Effort |
 |---|---|---|---|
-| 1 | **A `dom_execution` producer in `core/browser/`** | Turns reflected-input from lead-generating into confirmable, and is the only sound route to a confirmed XSS. The oracle, resolver role, evidence type and executor now exist and are tested; nothing produces the artifact. | M |
-| 2 | **A SQLi executor** | Same shape as the reflection executor delivered in this pass, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M |
-| 3 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S |
-| 4 | **Dispatch the Browser Intelligence Engine** | A complete, tested subsystem with no caller; wiring it is a plan stage, not new capability. Also the natural home for #1. | S |
-| 5 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S |
-| 6 | **A second probed parameter, and non-query sinks** | The reflection executor probes one query parameter of one endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested. | M |
-| 7 | **Coverage- and budget-based stopping criteria** | §5.4 of the request; the loop is bounded by count only. | M |
-| 8 | **Concurrency** | One thread, one SQLite connection. Priority queue and dead-letter handling depend on it. | L |
-| 9 | **Mobile / Cloud / AD executors** | No runtime at all; each is a vertical from scratch, and each needs artifacts or credentials the repo cannot ship. | XL each |
+| 1 | **A SQLi executor** | Same shape as the reflection executor, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M |
+| 2 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S |
+| 3 | **Dispatch the Browser Intelligence *discovery* engine** | `core/browser/runner.py` still has no caller. `core/browser/execution.py` is now reached from the pipeline, but discovery is not; wiring it is a plan stage, not new capability. | S |
+| 4 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S |
+| 5 | **A second probed parameter, and non-query sinks** | The reflection executor probes one non-sensitive query parameter of one read-only endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested; so does stored XSS. | M |
+| 6 | **Coverage- and budget-based stopping criteria** | §5.4 of the original request; the loop is bounded by cycle/task count only. | M |
+| 7 | **Concurrency** | One thread, one SQLite connection. Priority queue and dead-letter handling depend on it. | L |
+| 8 | **Mobile / Cloud / AD executors** | No runtime at all; each is a vertical from scratch, and each needs artifacts or credentials the repo cannot ship. | XL each |
 
 **Not recommended:** adding further tool-registry entries (amass, nmap, MobSF, BloodHound,
 Prowler, …) before #1–#6. Seven adapters already exist that nothing can reach in a default
@@ -259,13 +258,76 @@ Beyond the six defects in §4:
 - An **optional evidence role** in the resolver, so an execution observation must be a
   vault-resolved artifact and can never be a flag the proposer sets.
 
-## 7. What was verified, and how
+## 7. Second pass: the DOM execution producer, and a review of the git guard
 
-- Full suite: **806 tests, 0 failures, 16 skipped** (`python -m unittest discover -s tests`).
-  Before this pass: 757 tests with 6 errors/failures, all from §4.5.
+### 7.1 `core/browser/execution.py` — reflected XSS can now be confirmed
+
+Gap #1 of the register above is closed. The producer, the pipeline escalation, the association
+rules and their limits are documented in `docs/EXPLOIT_VALIDATION.md`. The properties that matter
+for this audit:
+
+| Property | How it is enforced | Test |
+|---|---|---|
+| Execution, not reflection | a host-bound beacon installed before navigation; only running script can call it | `test_dom_execution.py::LabExecutionTests` (real Chromium) |
+| One probe cannot confirm another | the marker the *page* passed is recorded, then compared | `test_a_beacon_call_carrying_another_probes_marker_does_not_confirm` |
+| Evidence belongs to its own test | request/response/execution describe one navigation; the resolver refuses a mismatched set | `EvidenceAssociationTests` |
+| Not fired speculatively | escalation requires established markup injection | `test_execution_is_only_attempted_once_markup_injection_is_established` |
+| Scope held | checked before the browser starts and again after navigation | `test_an_out_of_scope_target_is_refused_before_any_browser_starts`, `test_navigation_that_leaves_scope_cannot_contribute_evidence` |
+| Timeouts/crashes stay inconclusive | `ExecutionObservation.conclusive` gates evidence capture | `test_a_browser_that_cannot_settle_the_question_leaves_the_lead_intact` |
+| No parallel evidence system | reuses the vault, the `dom_execution` type and the oracle's existing optional role | — |
+
+**One bug this surfaced in the code written in the first pass.** `_execute_single` passed stage
+one's *inert-probe* validation request to `_confirm`, so the independent validator re-judged the
+wrong evidence and a confirmed execution produced a `hypothesis` that never became a validated
+finding. Caught by `test_an_observed_execution_confirms_and_creates_a_validated_finding`; the
+escalation now replaces the request along with the record.
+
+### 7.2 Independent review of the git allowance in `1c0a9aa`
+
+Re-read adversarially rather than re-stated. Three weaknesses found in my own guard change, all
+fixed in this pass:
+
+1. **`git checkout <name>` could discard uncommitted work.** When no branch of that name exists,
+   git falls back to restoring a *path*, so `git checkout core/store.py` would silently revert it.
+   The hook cannot tell a branch from a path without resolving refs. Plain `checkout` is now
+   removed; only `checkout -b` remains.
+2. **A symlinked commit-message file was not checked.** `safe_local_text` confined the path to
+   `.local/` but, unlike every other `.local` consumer in the hook, did not check for a link — and
+   that file's *contents* become a commit message that is then pushed. It now makes the same
+   `_is_link_like` check.
+3. **`--exec-path` and `-n` were not in the forbidden-flag list.** `--exec-path` relocates where
+   git finds its subcommands; `-n` is the short form of `--no-verify`. The exact command shapes
+   were already the real control and blocked both structurally, but the defence-in-depth list now
+   names them.
+
+Verified properties: the allowance is gated on no active engagement across every known engagement
+database; it fails closed when that cannot be established (an unreadable or schemaless database
+denies); shell metacharacters are still rejected before recognition; and nothing in the active
+execution path changed. Negative tests enumerate 35 prohibited operations.
+
+**A limitation to state plainly:** the guard refuses `--no-verify`, but this container has no
+installed git hook (`.git/hooks/` holds only `*.sample`), so there is no local gitleaks gate for
+that ban to protect. Secret scanning is CI's `gitleaks` job only. The ban is correct for
+environments where `pre-commit install` has been run; it is not a local control here.
+
+## 8. What was verified, and how
+
+- Full suite: **839 tests, 0 failures, 24 skipped** (`python -m unittest discover -s tests`).
+  Before any of this work: 757 tests with 6 errors/failures, all from §4.5.
 - `compileall`, `validate_config`, `validate_contracts`, `validate_agent_tools`,
   `validate_agent_contracts --check-docs` and `skill_registry validate` all pass locally.
   Gitleaks runs in CI only.
+- **The 24 skips, and what that costs.** 16 are the pre-existing container-runtime and
+  browser-authentication tests. The other 8 are
+  `test_dom_execution.py::LabExecutionTests` — the real-Chromium tests, and the *only* ones that
+  answer "does execution detection actually work". Python Playwright is not installed in this
+  container and `pip` is not in the command guard's allowlist, so they cannot run here and **their
+  result is not claimed from this environment**. They are gated
+  `skipUnless(playwright_available() or WITHERHOARD_REQUIRE_BROWSER)`, and CI's `test` job sets
+  that variable *and* installs Chromium, so there they must run and cannot pass by skipping. CI is
+  the authority for those eight; this file records their CI outcome, not a local one.
+- Nothing in this audit was run against a live target. Every "connected" claim above means
+  connected against a local synthetic fixture or the local lab in `test_dom_execution.py`.
 - The 16 skips are the real-browser and container-runtime tests, which CI runs with the
   dependency and runtime present and gates so they cannot pass by skipping.
 - `core/html_context.py`'s three `html.parser` assumptions are pinned against the real parser in

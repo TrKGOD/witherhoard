@@ -250,16 +250,30 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         self.assertEqual(record.disposition, SUPPORTED)
         self.assertIn("dom_execution", [d["evidence_type"] for d in record.evidence_hashes])
 
-    def test_an_observation_for_another_probe_does_not_confirm(self):
+    def test_an_observation_for_another_probe_is_refused_outright(self):
+        """Fail closed rather than silently inconclusive: an observation whose marker does not
+        match the request is a mis-assembled validation, not a weak result."""
         marker = "wh-probe-7f3a"
         sent = capture_http_request(self.vault, "eng", "mm-req", url="https://app.local/s?q=" + marker)
         html = self.response("mm-html", 200, "<p>a <" + marker + "-x></p>",
                              headers={"Content-Type": "text/html"})
         observation = capture_dom_execution(self.vault, "eng", "mm-exec", marker="a-different-probe")
-        record = self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
-                                         "evidence": {"request": sent, "response": html,
-                                                      "execution": observation}})
-        self.assertEqual(record.disposition, INCONCLUSIVE)
+        with self.assertRaisesRegex(ValidationError, "different marker"):
+            self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                    "evidence": {"request": sent, "response": html,
+                                                 "execution": observation}})
+
+    def test_an_observation_for_another_request_url_is_refused_outright(self):
+        marker = "wh-probe-7f3a"
+        sent = capture_http_request(self.vault, "eng", "url-req", url="https://app.local/s?q=" + marker)
+        html = self.response("url-html", 200, "<p>" + marker + "</p>",
+                             headers={"Content-Type": "text/html"})
+        observation = capture_dom_execution(self.vault, "eng", "url-exec", marker=marker,
+                                            request_url="https://app.local/elsewhere?q=" + marker)
+        with self.assertRaisesRegex(ValidationError, "different request"):
+            self.engine().validate({"vulnerability_class": "reflected_input", "marker": marker,
+                                    "evidence": {"request": sent, "response": html,
+                                                 "execution": observation}})
 
     def test_the_execution_role_must_carry_the_execution_evidence_type(self):
         marker = "wh-probe-7f3a"

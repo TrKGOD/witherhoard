@@ -30,7 +30,11 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from core.active_executor import (ActiveExecutionError, ActiveHTTPExecutor, _application_match,
                                   _host_matches, _ip_in_scope)
 from core.authorization_execution import execute_object_access_comparison
+from core.browser.execution import (DomExecutionProber, ExecutionProbeError, build_probe_url,
+                                    capture_execution_evidence, new_execution_probe)
+from core.browser.scope import OriginScope
 from core.errors import classify_exception
+from core.evidence import EvidenceError
 from core.graph.ingest import GraphIngestor, IngestError
 from core.html_context import new_probe
 from core.orchestration import WorkflowError, _scope_assets
@@ -59,7 +63,7 @@ class PipelineExecutor:
     VALIDATOR = "exploit-validation-engine"
 
     def __init__(self, workflow, engagement_id: str, graph, identities: IdentityDirectory, *,
-                 registry=None, project_root=None, audit=None):
+                 registry=None, project_root=None, audit=None, execution_driver=None):
         self.workflow = workflow
         self.engagement_id = engagement_id
         self.graph = graph
@@ -67,6 +71,9 @@ class PipelineExecutor:
         self.store = workflow.store
         self.project_root = Path(project_root) if project_root is not None else workflow.project_root
         self.audit = audit or (lambda event, details: None)
+        # Optional. Absent, reflection stops at established markup injection (INCONCLUSIVE) --
+        # which is exactly what it should do, because nothing has observed execution.
+        self.execution_driver = execution_driver
         self.http = ActiveHTTPExecutor(workflow, self.project_root)
         self.vault = self.http.vault
         self.registry = registry or build_pipeline_registry()
@@ -388,11 +395,23 @@ class PipelineExecutor:
                 "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=refs,
                 execution_id=result.get("execution_id"), task_id=task_id, executed=True)
 
+        # Evidence-led escalation. Only once the parser has established that markup survived is an
+        # *executing* payload justified, and only if a driver was configured. Firing one
+        # speculatively would be the behaviour this framework exists not to have.
+        if (record.comparison.get("structural_injection") and self.execution_driver is not None
+                and strategy.vulnerability_class == "reflected_input"):
+            escalated = self._observe_execution(plan, task_id, hid, strategy)
+            if escalated is not None:
+                # The independent validator must re-judge the evidence that actually supported the
+                # finding, so the request is replaced along with the record -- stage one's inert
+                # probe evidence could never confirm anything, and re-using it here would quietly
+                # leave the finding unvalidated.
+                record = escalated["record"]
+                request = escalated["request"]
+                refs = refs + escalated["evidence_refs"]
+
         finding_id = finding_status = None
         if record.disposition == SUPPORTED:
-            # Unreachable until something produces a `dom_execution` artifact: the oracle cannot
-            # reach SUPPORTED from a response body. Wired so the lifecycle is correct the moment a
-            # producer exists, rather than left to be remembered later.
             finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, refs)
         self._project(plan, result, None)
         self._close_task(task_id, subset, ok=True, evidence_refs=refs,
@@ -404,6 +423,45 @@ class PipelineExecutor:
                 "execution_id": result.get("execution_id"),
                 "execution_ids": [result.get("execution_id")], "task_id": task_id,
                 "tool_id": tool["tool_id"], "finding_id": finding_id, "finding_status": finding_status}
+
+    def _observe_execution(self, plan, task_id, hypothesis_id, strategy):
+        """Second stage: does the established markup injection actually execute?
+
+        Returns ``None`` when the browser could not settle the question, which leaves the first
+        stage's INCONCLUSIVE in place -- a browser that times out or crashes must never downgrade a
+        proven injection, and must never upgrade anything either. Its own request, response and
+        execution artifacts all describe the same navigation, so the resolver's association check
+        cannot be satisfied by mixing stages.
+        """
+        probe = new_execution_probe()
+        try:
+            url = build_probe_url(plan["endpoint"]["attributes"]["origin"],
+                                  plan["endpoint"]["attributes"].get("path", "/"),
+                                  plan["parameter"], probe.payload)
+        except ExecutionProbeError as exc:
+            self.audit("pipeline.execution_probe_refused", {"reason": redact(str(exc))[:200]})
+            return None
+        prober = DomExecutionProber(self.execution_driver,
+                                    OriginScope(self.scope, self._scope_subset(url)),
+                                    audit=self.audit)
+        observation = prober.probe(url, probe)
+        self.audit("pipeline.execution_observed", {"hypothesis_id": hypothesis_id,
+                                                   "outcome": observation.outcome,
+                                                   "task_id": task_id})
+        if not observation.conclusive:
+            return None
+        try:
+            roles = capture_execution_evidence(
+                self.vault, self.engagement_id, f"dom-{probe.marker}", observation, probe,
+                parameter=plan["parameter"], captured_by=self.AGENT, task_id=task_id)
+            request = {"vulnerability_class": strategy.vulnerability_class,
+                       "hypothesis_id": hypothesis_id, "marker": probe.marker, "evidence": roles}
+            record = self.engine.validate(dict(request))
+        except (ValidationError, EvidenceError, OSError) as exc:
+            self.audit("pipeline.execution_validation_failed", {"error": redact(str(exc))[:200]})
+            return None
+        return {"record": record, "request": request,
+                "evidence_refs": [roles["request"], roles["response"], roles["execution"]]}
 
     def _execute_pair(self, hypothesis, strategy, tool, plan) -> dict:
         hid = hypothesis["hypothesis_id"]

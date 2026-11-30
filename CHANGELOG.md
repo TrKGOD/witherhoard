@@ -1,6 +1,49 @@
 # Changelog
 
 ## Unreleased
+- **DOM execution producer: reflected XSS can now be confirmed** (`core/browser/execution.py`,
+  `PlaywrightExecutionDriver`). This closes the gap the previous entry left open: the oracle could
+  accept an execution observation but nothing produced one.
+  - A **beacon** — a uniquely named function bound from the host into the page with
+    `expose_function` — is installed before navigation, and the probe payload's only effect is to
+    call it with the probe's marker (`"><svg onload="<beacon>('<marker>')">`; `svg`/`onload` fires
+    on parse, so detection does not depend on a network request succeeding or failing). Only
+    running script can call a host binding, which is what makes this execution rather than
+    reflection. The payload does nothing else: no navigation, no storage, no outbound request, no
+    state change, and a test enumerates what it must not contain.
+  - **The marker the page actually passed is recorded, never the one requested**, so a page that
+    calls the beacon with something else cannot confirm this probe.
+  - **Evidence association is enforced, and fails closed.** The browser's request, response and
+    execution record are three artifacts describing one navigation; the resolver now *raises* if
+    the execution record names a different `request_url` or carries a different marker than the
+    request, rather than returning a weak result. One probe's execution can never confirm
+    another's.
+  - **Escalation is evidence-led.** `core/pipeline/executor.py` sends an executing payload only
+    once the parser has established that markup survived; on a sink that escapes output the driver
+    is never reached. Timeouts, browser crashes, and navigation that leaves scope all leave the
+    established-injection INCONCLUSIVE in place — a browser that cannot settle the question must
+    neither confirm nor refute.
+  - Scope is checked before a browser starts and again on the post-navigation URL, and the
+    `_PlaywrightLifecycle` base consolidates browser start/stop rather than duplicating it.
+  - *Fixed a bug in the executor added earlier in this changelog entry's predecessor:*
+    `_execute_single` handed stage one's inert-probe request to `_confirm`, so the independent
+    validator re-judged the wrong evidence and a confirmed execution never became a validated
+    finding.
+  - Verified against a **real Chromium** and a local lab application with a vulnerable sink, an
+    escaped sink, a quoted-attribute sink, a JavaScript-string sink and a JSON response
+    (`tests/test_dom_execution.py::LabExecutionTests`). Those eight tests skip where Playwright is
+    absent and run — unskippably — in CI, which sets `WITHERHOARD_REQUIRE_BROWSER=1`.
+- **Hardened the git allowance added in `1c0a9aa`** after an adversarial re-read of it:
+  - plain `git checkout <name>` is removed. With no branch of that name git falls back to
+    restoring a *path*, so `git checkout core/store.py` would silently discard uncommitted work,
+    and the hook cannot tell a branch from a path without resolving refs. Only `checkout -b`
+    remains.
+  - `safe_local_text` now makes the same `_is_link_like` check as every other `.local` consumer in
+    the hook. A commit-message file's *contents* become a pushed commit message, so a symlink
+    there would have copied whatever it pointed at into the repository.
+  - `--exec-path` (relocates git's subcommands) and `-n` (short `--no-verify`) are named in the
+    forbidden-flag list; the exact command shapes already blocked both structurally.
+  - Negative tests now enumerate 35 prohibited operations.
 - **Reflected-input soundness, and a reflection executor** (full inventory in
   `docs/CAPABILITY_AUDIT.md`).
   - *Fixed a false-positive oracle.* `oracles.reflected_input` treated a marker reflected in an

@@ -49,10 +49,13 @@ _GIT_READ_ONLY = frozenset({
 })
 # A branch name: no option-looking value, no refspec punctuation, no traversal.
 _GIT_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
-# Flags that would defeat a hook, a signature, a path restriction or the working tree.
-_GIT_FORBIDDEN = ("--no-verify", "--force", "-f", "--hard", "--exec", "--upload-pack",
+# Flags that would defeat a hook, a signature, a path restriction or the working tree. The exact
+# command shapes above are the real control -- nothing outside them is recognised at all -- so this
+# is defence in depth against a shape that looks right with a hostile flag inside it.
+_GIT_FORBIDDEN = ("--no-verify", "-n", "--force", "-f", "--hard", "--exec", "--upload-pack",
                   "--receive-pack", "-c", "--config-env", "-C", "--git-dir", "--work-tree",
-                  "--amend", "--allow-empty")
+                  "--amend", "--allow-empty", "--exec-path", "--namespace", "--bare",
+                  "--no-index", "--literal-pathspecs")
 
 
 def _is_link_like(path):
@@ -327,8 +330,10 @@ def git_args(argv):
     if rest[:2] == ("commit", "-F") and len(rest) == 3 and safe_local_text(rest[2]):
         # The message is a file under .local/ so it never has to survive shell quoting.
         return {"kind": "commit"}
-    if rest[:1] == ("checkout",) and len(rest) == 2 and _GIT_BRANCH.fullmatch(rest[1]):
-        return {"kind": "checkout"}
+    # Only branch CREATION. Plain `git checkout <name>` is deliberately absent: when no branch of
+    # that name exists git falls back to restoring a *path*, so `git checkout core/store.py` would
+    # silently discard uncommitted work, and the hook cannot tell the two apart without resolving
+    # refs itself.
     if rest[:2] == ("checkout", "-b") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]):
         return {"kind": "checkout"}
     if rest[:1] == ("push",) and rest[1:3] == ("-u", "origin") and len(rest) == 4 \
@@ -338,13 +343,18 @@ def git_args(argv):
 
 
 def safe_local_text(path):
+    """A commit-message file confined to ``.local/``, reached without a link.
+
+    The link check matters here specifically: the file's *contents* become a commit message, so a
+    symlink at ``.local`` or at the file itself would copy whatever it points at into a commit and
+    then push it. Every other ``.local`` consumer in this hook makes the same check.
+    """
     candidate = Path(path)
-    return (
-        not candidate.is_absolute()
-        and ".." not in candidate.parts
-        and candidate.parts[:1] == (".local",)
-        and candidate.suffix.lower() in {".txt", ".msg"}
-    )
+    if (candidate.is_absolute() or ".." in candidate.parts
+            or candidate.parts[:1] != (".local",)
+            or candidate.suffix.lower() not in {".txt", ".msg"}):
+        return False
+    return not (_is_link_like(ROOT / ".local") or _is_link_like(ROOT / candidate))
 
 
 def _any_engagement_active():

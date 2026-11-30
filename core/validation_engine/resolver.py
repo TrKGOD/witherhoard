@@ -111,7 +111,8 @@ class EvidenceResolver:
         payload, descriptor = self._load(evidence_id, role, DOM_EXECUTION)
         return {"executed": payload.get("executed") is True, "marker": payload.get("marker"),
                 "detail": payload.get("detail"), "observed_by": payload.get("observed_by"),
-                "evidence_refs": [evidence_id]}, descriptor
+                "outcome": payload.get("outcome"), "request_url": payload.get("request_url"),
+                "payload": payload.get("payload"), "evidence_refs": [evidence_id]}, descriptor
 
     def _loader(self, evidence_type: str):
         return {RESPONSE: self.response, REQUEST: self.request,
@@ -191,7 +192,21 @@ class EvidenceResolver:
         # Only a resolved artifact can carry an execution observation. Absent one the oracle cannot
         # reach SUPPORTED, which is the point: a response body never proves execution.
         if "execution" in loaded:
-            built["execution_observation"] = loaded["execution"]
+            observation = loaded["execution"]
+            # The three artifacts must describe the SAME navigation, or one test's execution record
+            # could confirm another test's response. Compare the URL the execution record names
+            # against the request that was actually executed, and the marker against this request's.
+            executed_url = str(loaded["request"].get("url") or "")
+            observed_url = str(observation.get("request_url") or "")
+            if observed_url and executed_url and observed_url != executed_url:
+                raise ValidationError(
+                    "The execution observation describes a different request than the one supplied "
+                    "as evidence; execution evidence must belong to the test it is validating")
+            if observation.get("marker") and observation["marker"] != marker:
+                raise ValidationError(
+                    "The execution observation carries a different marker than the request; "
+                    "one probe's execution cannot validate another's")
+            built["execution_observation"] = observation
         return built
 
     def _build_security_header(self, loaded, context, facts):
