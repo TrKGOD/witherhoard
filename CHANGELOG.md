@@ -1,6 +1,61 @@
 # Changelog
 
 ## Unreleased
+- **SQL injection and SSRF: automated executors, each deliberately narrower than "test this
+  endpoint"** (`core/pipeline/executor.py`, `core/validation_engine/oracles.py`,
+  `core/validation_engine/resolver.py`, `core/security_testing.py`). Closes the remaining gap the
+  reflection work below left open: sqli and ssrf hypotheses were generated and recorded
+  `INCONCLUSIVE` with a request for specialist testing, but nothing in the pipeline sent a
+  probe for either.
+  - **sqli** sends one well-known, non-destructive technique — a quote-delimited boolean pair —
+    against the endpoint's first query (or GET-form) parameter, judged by the pre-existing
+    differential oracle (`protocol_testing.analyze_sqli_pair`, unchanged). Only GET/HEAD; no
+    numeric-context, UNION, stacked, time-based or error-extraction technique; no form POST body,
+    JSON body, header or second parameter.
+  - *A reflection-confound check guards the oracle.* An endpoint that simply echoes the payload
+    back (raw or HTML-escaped) fingerprints its true/false samples differently for reasons having
+    nothing to do with SQL, and the differential oracle alone cannot tell the two apart. Before
+    trusting it, the executor checks whether the raw or escaped payload appears verbatim in the
+    true_case/false_case bodies and declines to call the oracle at all when it does, reaching
+    `INCONCLUSIVE` with `reason="reflection_confound"` instead.
+  - **ssrf** orchestrates an operator-run, scope-validated callback already configured as
+    `rules_of_engagement.ssrf_callback_url` — this framework never stands up or hosts a listener
+    itself. Only targets a parameter whose name matches a URL-fetch hint (the same hints the
+    planner uses to propose the hypothesis). The marker embedded in the probe is derived
+    deterministically from the hypothesis id, not randomised per attempt: an out-of-band callback
+    is inherently asynchronous and may be logged well after the probe's own request/response has
+    completed, so a fresh marker each attempt would make a later-arriving callback unmatchable
+    against any future recheck of the same hypothesis.
+  - *The new `ssrf` oracle has no REFUTED outcome at all.* One check that observed neither a
+    callback nor a reflection does not rule out blind or asynchronous SSRF, so it can only ever be
+    SUPPORTED (a vaulted, marker-matched callback-log artifact) or INCONCLUSIVE. The resolver gained
+    a genuine optional-evidence-role mechanism (`EvidenceResolver`'s `optional` spec key) so the
+    `callback_log` role can be omitted entirely when no callback log was ever configured, rather
+    than forcing an empty placeholder artifact just to satisfy the schema.
+  - `core/security_testing.load_marker_matched_callback_events` / `redact_callback_events` are new,
+    shared helpers behind both the pipeline executor and the pre-existing, now-refactored
+    `scripts/active_ssrf_probe.py` (which duplicated this path-confinement and redaction logic
+    inline before); `core/pipeline/tools.py` gained matching `BROKER_SQLI_PROBE` /
+    `BROKER_SSRF_PROBE` tool definitions.
+  - *Fixed a latent planner-loop bug this surfaced.* Two automated hypotheses that happen to share
+    a target node (sqli and xss both target the same parameter) each write an `OBSERVED_ACCESS`
+    graph edge on a successful probe. The loop recorded each hypothesis's retry-eligibility
+    fingerprint immediately after its own attempt, so a sibling's *later* attempt in the same cycle
+    made the first one look like new information had arrived, and it was pointlessly retried next
+    cycle — wasting a real request against the target for no reason. Fingerprints are now recorded
+    for the whole cycle's attempted batch only once that batch has finished
+    (`tests/test_planner_robustness.py::JustifiedRetryTests::test_a_siblings_own_attempt_does_not_make_this_one_look_retestable`,
+    written to fail without the fix).
+  - Covered end to end: `tests/test_pipeline_e2e.py` (`SqliProbeTests`, `SsrfProbeTests`,
+    `SsrfWithoutConfiguredCallbackTests`) against a local synthetic fixture with a real (naive,
+    concatenated-query-shaped) boolean differential and a real marker-matched callback log; the
+    oracle and resolver layers directly in `tests/test_exploit_validation.py` and
+    `tests/test_validation_evidence_chain.py`; the shared callback-log helpers, including path
+    confinement and the junction/symlink guard, in `tests/test_security_testing.py`.
+  - This was built to the narrowest of three explicitly authorized options for sqli, xss and ssrf
+    automation; the xss option chosen (and already shipped, see the DOM execution entry below) was
+    superseded by an independently-developed, more rigorous browser-execution design reviewed and
+    merged separately.
 - **DOM execution producer: reflected XSS can now be confirmed** (`core/browser/execution.py`,
   `PlaywrightExecutionDriver`). This closes the gap the previous entry left open: the oracle could
   accept an execution observation but nothing produced one.

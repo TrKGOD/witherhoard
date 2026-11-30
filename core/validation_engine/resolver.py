@@ -32,6 +32,9 @@ REQUEST = "http_request"
 # reflected-input hypothesis to SUPPORTED, so it must be an artifact in the vault like any other
 # evidence -- never a flag the proposer sets on the request.
 DOM_EXECUTION = "dom_execution"
+# An operator-maintained out-of-band callback log (SSRF). Non-HTTP, so it gets its own type rather
+# than being squeezed into RESPONSE/REQUEST.
+OTHER = "other"
 
 # vulnerability class -> required evidence roles, optional roles, raw inline inputs that are
 # refused, and caller context keys
@@ -52,6 +55,11 @@ SPECS = {
         "roles": {"request": REQUEST, "response": RESPONSE},
         "optional": {"execution": DOM_EXECUTION},
         "inline": ("response_body", "response_headers", "context", "execution_observation"),
+        "context": ("marker",)},
+    "ssrf": {
+        "roles": {"response": RESPONSE},
+        "optional": {"callback_log": OTHER},
+        "inline": ("marker_reflected", "callback_matched", "callback_events"),
         "context": ("marker",)},
     "security_header": {
         "roles": {"response": RESPONSE},
@@ -114,9 +122,15 @@ class EvidenceResolver:
                 "outcome": payload.get("outcome"), "request_url": payload.get("request_url"),
                 "payload": payload.get("payload"), "evidence_refs": [evidence_id]}, descriptor
 
+    def other(self, evidence_id, role: str):
+        """A non-HTTP JSON artifact. Only its ``events`` array is read by any current builder."""
+        payload, descriptor = self._load(evidence_id, role, OTHER)
+        events = payload.get("events")
+        return {"events": events if isinstance(events, list) else [], "evidence_refs": [evidence_id]}, descriptor
+
     def _loader(self, evidence_type: str):
         return {RESPONSE: self.response, REQUEST: self.request,
-                DOM_EXECUTION: self.observation}[evidence_type]
+                DOM_EXECUTION: self.observation, OTHER: self.other}[evidence_type]
 
     # -- building oracle input ---------------------------------------------------------------
     def materialize(self, vulnerability_class: str, request: dict, facts=None):
@@ -208,6 +222,16 @@ class EvidenceResolver:
                     "one probe's execution cannot validate another's")
             built["execution_observation"] = observation
         return built
+
+    def _build_ssrf(self, loaded, context, facts):
+        marker = str(context.get("marker", "")).strip()
+        body = loaded["response"]["response_excerpt"] or ""
+        # Absent entirely when no callback log was ever configured for this engagement; present
+        # (possibly empty) once one is. Either way, re-checked here from the verified artifact's
+        # own bytes, rather than trusting that whoever captured it already filtered it correctly.
+        events = loaded["callback_log"]["events"] if "callback_log" in loaded else []
+        matched = any(isinstance(event, dict) and event.get("marker") == marker for event in events)
+        return {"marker": marker, "marker_reflected": marker in body, "callback_matched": matched}
 
     def _build_security_header(self, loaded, context, facts):
         return {**context, "response_headers": loaded["response"]["response_headers"]}

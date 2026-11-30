@@ -6,16 +6,31 @@ The honest state of this release:
   broker-mediated executor and a deterministic oracle working on vault-resolved evidence. They
   can reach a confirmed finding.
 * **Reflection** has an automated executor that sends one benign, non-executing markup probe and
-  a sound oracle, but it can only reach INCONCLUSIVE: establishing that markup survived is not
-  proof that it executes, and nothing in this release observes execution. It produces prioritised
-  leads, which is what it claims to produce.
-* **Injection and outbound-request** families still need specialist-built, operator-pinned
-  request manifests. The pipeline does not pretend to test them; it returns an explicit,
-  actionable evidence request instead of a fabricated result, so the gap is visible in the report
-  and never silent.
+  a sound oracle. On its own it can only reach INCONCLUSIVE: establishing that markup survived is
+  not proof that it executes. It escalates to a real browser execution observation — never
+  speculatively, only once markup injection is already established, and only when the pipeline was
+  given an ``execution_driver`` — which is the one thing that can carry it to a confirmed finding.
+* **SQL injection** has an automated executor that sends one well-known, non-destructive
+  technique — a quote-delimited boolean pair — against the endpoint's first query (or GET-form)
+  parameter, judged by the existing differential oracle. A reflection-confound check declines to
+  trust the differential when the endpoint simply echoes the payload back (raw or HTML-escaped),
+  which the oracle alone cannot tell apart from a genuine SQL-logic difference.
+* **Server-side request forgery** has an automated executor that orchestrates an operator-run
+  callback listener (``rules_of_engagement.ssrf_callback_url``, scope-validated) already running
+  outside this framework — it never stands up or hosts one itself. Absence of a callback never
+  reaches REFUTED: it does not rule out blind or asynchronous SSRF.
+
+Each of the three above is deliberately narrower than "test this endpoint": only the first
+(alphabetically) query-string or GET-form parameter, GET/HEAD only, and the exact techniques
+named above. Form POST bodies, JSON bodies, headers and a second query parameter on the same
+endpoint are not probed.
 
 ``shape`` says how the executor drives a strategy: ``pair`` sends the same request as two
-identities and compares, ``single`` sends one request and judges the response on its own.
+identities and compares; ``single`` sends one request and judges the response on its own
+(reflection, escalating to a browser as above); ``single_response`` sends one request and judges
+it with no escalation and no "was this request itself echoed" check (SSRF, which judges an
+out-of-band callback log instead); ``triple`` sends three requests (a baseline and a true/false
+boolean pair) and compares them (SQL injection).
 """
 from __future__ import annotations
 
@@ -31,7 +46,7 @@ class Strategy:
     automated: bool               # True only when an executor + oracle exist and are tested
     title: str
     note: str = ""
-    shape: str = "pair"           # "pair" (two identities, compared) or "single" (one request)
+    shape: str = "pair"           # "pair" | "single" | "single_response" | "triple" -- see above
 
 
 STRATEGIES = {
@@ -44,14 +59,23 @@ STRATEGIES = {
         "Broken function-level authorization",
         "Paired read-only requests to a role-restricted function as a privileged and an unprivileged identity."),
     "sqli": Strategy(
-        "sqli", "injection_testing", "sqli", "active_controlled", False, "SQL injection",
-        "Requires specialist-built, operator-pinned request manifests; no automated executor in this release."),
+        "sqli", "injection_testing", "sqli", "active_controlled", True, "SQL injection",
+        "One quote-delimited boolean pair against the endpoint's first query parameter, GET-only; "
+        "no numeric-context, UNION, stacked, time-based or error-extraction technique. A "
+        "reflection-confound check declines to trust the differential when the endpoint simply "
+        "echoes the payload back.", shape="triple"),
     "xss": Strategy(
         "xss", "reflection_testing", "reflected_input", "active_controlled", True, "Reflected input",
         "One benign, non-executing markup probe in a single non-sensitive query parameter of a "
-        "read-only endpoint. Establishes whether markup survives; cannot confirm execution, so it "
-        "reaches INCONCLUSIVE at best and never a confirmed finding.", shape="single"),
+        "read-only endpoint. Establishes whether markup survives, and escalates to a real browser "
+        "execution observation -- never speculatively -- only once that is established and only "
+        "when an execution_driver was configured; otherwise it reaches INCONCLUSIVE at best.",
+        shape="single"),
     "ssrf": Strategy(
-        "ssrf", "outbound_request_testing", "ssrf", "active_controlled", False, "Server-side request forgery",
-        "Requires explicitly authorized callback infrastructure; no automated executor or oracle in this release."),
+        "ssrf", "outbound_request_testing", "ssrf", "active_controlled", True,
+        "Server-side request forgery",
+        "Requires an operator-run, scope-listed callback already configured as "
+        "rules_of_engagement.ssrf_callback_url; this framework never hosts the listener itself. "
+        "Only targets a query parameter whose name matches a URL-fetch hint. Absence of a "
+        "callback never reaches REFUTED.", shape="single_response"),
 }

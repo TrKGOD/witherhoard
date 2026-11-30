@@ -10,6 +10,7 @@ Everything below the fixture is the real stack: the scope-enforcing HTTP broker,
 vault, the execution ledger, the validation engine, the finding lifecycle, the attack graph and
 the adaptive planner. The only test double is the fixture target itself.
 """
+import hashlib
 import json
 import os
 import unittest
@@ -22,6 +23,7 @@ from core.browser.execution import EXECUTED, NOT_EXECUTED, ExecutionObservation
 from core.execution_ledger import ExecutionLedger
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory, build_pipeline_registry
+from core.pipeline.executor import _SQLI_BASELINE_VALUE, _SQLI_FALSE_VALUE, _SQLI_TRUE_VALUE
 from core.planner import PlannerBudget
 from core.validation_engine import ValidationRecordStore
 from tests.lab import LabEngagement
@@ -43,6 +45,13 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
     # survives), "escaped" contextually escapes it, "echo" returns it as plain text in a non-HTML
     # body. Gives the reflection executor a real positive, negative and ambiguous case.
     reflect = "escaped"
+    # /items simulates a naive, concatenated `WHERE id = '<value>'` query when True, and an exact
+    # (parameterized-equivalent) key lookup when False -- a real boolean differential vs. none.
+    sqli_vulnerable = False
+    items = {"1": {"id": 1, "name": "synthetic widget"}, "2": {"id": 2, "name": "synthetic gadget"}}
+    # Whether /fetch echoes the url-fetch parameter back in its body (to exercise the oracle's
+    # reflection-only INCONCLUSIVE path, distinct from a matched out-of-band callback).
+    ssrf_reflect = False
     hits: list = []
 
     def _send(self, status, body, content_type="application/json"):
@@ -56,7 +65,10 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         who = self.tokens.get(self.headers.get("Authorization", ""))
-        type(self).hits.append((path, who))
+        # The full raw path, query string included: several deliberately different-valued probes
+        # (e.g. the sqli baseline/true/false triple) hit the same route and must not look like the
+        # same request to duplicate-detection just because their query values aren't compared.
+        type(self).hits.append((self.path, who))
         if path == "/":
             self._send(200, b'<html><body><a href="/api/orders/7">order</a> <a href="/api/admin/users">users</a>'
                             b'<form action="/search" method="get"><input name="q"></form></body></html>',
@@ -89,6 +101,24 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
                            "text/html")
             else:
                 self._send(200, {"query": query})
+        elif path == "/items":
+            value = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+            if type(self).sqli_vulnerable and "'1'='1" in value:
+                rows = list(type(self).items.values())
+            elif type(self).sqli_vulnerable and "'1'='2" in value:
+                rows = [v for k, v in type(self).items.items() if k == "1"]
+            else:
+                rows = [v for k, v in type(self).items.items() if k == value]
+            self._send(200, {"items": rows})
+        elif path == "/fetch":
+            # Never actually fetches anything -- a real target's own outbound request, if any,
+            # happens out-of-band and is never observed here. The fixture only models whether the
+            # feature's own response happens to echo the url parameter back.
+            url = parse_qs(urlsplit(self.path).query).get("url", [""])[0]
+            if type(self).ssrf_reflect:
+                self._send(200, f"<html><body>fetching {url}</body></html>".encode(), "text/html")
+            else:
+                self._send(200, {"status": "queued"})
         else:
             self._send(404, {"error": "not found"})
 
@@ -137,15 +167,20 @@ class PipelineBase(unittest.TestCase):
     protect_admin = False
 
     reflect = "escaped"
+    sqli_vulnerable = False
+    ssrf_reflect = False
 
     def setUp(self):
         AccessPolicyFixture.hits = []
         AccessPolicyFixture.enforce_ownership = self.enforce_ownership
         AccessPolicyFixture.protect_admin = self.protect_admin
         AccessPolicyFixture.reflect = self.reflect
+        AccessPolicyFixture.sqli_vulnerable = self.sqli_vulnerable
+        AccessPolicyFixture.ssrf_reflect = self.ssrf_reflect
         self.env = patch.dict(os.environ, ENV)
         self.env.start()
-        self.lab = LabEngagement(AccessPolicyFixture, allowed_classes=CLASSES, extra_rules=self.rules()).open()
+        self.lab = LabEngagement(AccessPolicyFixture, allowed_classes=CLASSES, extra_rules=self.rules(),
+                                 extra_scope=self.extra_scope()).open()
         self.connection = self.lab.workflow.store.connection
         self.graph = AttackGraph(self.connection, self.lab.engagement_id)
         self.ingest = GraphIngestor(self.graph)
@@ -157,6 +192,9 @@ class PipelineBase(unittest.TestCase):
         self.env.stop()
 
     def rules(self):
+        return {}
+
+    def extra_scope(self):
         return {}
 
     def pipeline(self, *, identities=None, registry=None, budget=None, execution_driver=None):
@@ -202,6 +240,21 @@ class PipelineBase(unittest.TestCase):
     def target_requests(self, path_prefix):
         return [h for h in AccessPolicyFixture.hits if h[0].startswith(path_prefix)]
 
+    def seed_parameterized_endpoint(self, path, *, parameter):
+        node = self.ingest.register_endpoint("GET", self.origin, path, trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node("parameter", f"GET {self.origin}{path}?{parameter}",
+                                       label=parameter, trust="observed",
+                                       provenance=[{"source": "discovery"}], confidence=0.5)
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        self.ingest.register_identity("alice")
+        self.ingest.authorize_access("alice", node)
+        return node
+
+    def seed_search(self, *, parameter="q"):
+        return self.seed_parameterized_endpoint("/search", parameter=parameter)
+
 
 class TenStepAcceptanceTests(PipelineBase):
     """The mission's ten acceptance steps, in order, on one engagement."""
@@ -230,16 +283,20 @@ class TenStepAcceptanceTests(PipelineBase):
         self.assertGreater(categories["idor_bola"]["score"], 0)            # scored, transparently
         self.assertIn("impact", json.loads(categories["idor_bola"]["score_breakdown_json"])["factors"])
 
-        # Nothing was sent for the hypotheses that could not be justified yet: object ownership is
-        # undeclared, and injection testing has no automated executor.
+        # Nothing was sent for idor_bola: object ownership is undeclared, so the executor never had
+        # a cross-identity object to compare against.
         self.assertEqual(self.target_requests("/api/orders/7"), [])
         idor = self.hypothesis(category="idor_bola")
         self.assertEqual(idor["status"], "INCONCLUSIVE")
         self.assertEqual(json.loads(idor["evidence_requests_json"])[0]["kind"], "confirm_object_ownership")
         self.assertEqual(idor["executed"], 0)                                # an unexecuted attempt is not coverage
+        # sqli DOES have an automated executor and the probe is sent, but this fixture echoes the
+        # query parameter back (the discovered /search form), so the reflection-confound check
+        # declines to trust the differential rather than call the oracle on reflected-input noise.
         sqli = self.hypothesis(category="sqli")
-        self.assertEqual(sqli["status_reason"], "no_automated_executor:sqli")
-        self.assertEqual(json.loads(sqli["evidence_requests_json"])[0]["kind"], "specialist_testing_required")
+        self.assertEqual(sqli["status_reason"], "reflection_confound")
+        self.assertEqual(json.loads(sqli["evidence_requests_json"])[0]["kind"], "possible_reflection_confound")
+        self.assertEqual(sqli["executed"], 1)                                # a sent, judged probe IS coverage
         # ...while the BFLA hypothesis, whose role restriction the operator DID declare, ran this cycle.
         self.assertEqual(self.hypothesis(category="bfla")["status"], "SUPPORTED")
         self.assertEqual({who for _, who in self.target_requests("/api/admin/users") if who}, {"admin", "alice"})
@@ -296,7 +353,10 @@ class TenStepAcceptanceTests(PipelineBase):
         idor_class = second["coverage"]["by_test_class"]["web-authorization-idor"]
         self.assertEqual((idor_class["attempted"], idor_class["SUPPORTED"]), (1, 1))
         sqli_class = second["coverage"]["by_test_class"]["web-sqli"]
-        self.assertEqual((sqli_class["hypotheses"], sqli_class["attempted"]), (1, 0))   # generated, never really tested
+        # Generated AND attempted now, but the fixture's own echo makes the differential untrustworthy,
+        # so it stays INCONCLUSIVE rather than reaching a disposition the oracle cannot actually support.
+        self.assertEqual((sqli_class["hypotheses"], sqli_class["attempted"]), (1, 1))
+        self.assertEqual(sqli_class.get("SUPPORTED", 0), 0)
         # Reflection now has an executor, so /search is probed rather than listed as a gap -- but
         # it can only reach INCONCLUSIVE: markup surviving is not proof that it executes.
         xss_class = second["coverage"]["by_test_class"]["web-xss"]
@@ -349,24 +409,12 @@ class ReflectionProbeTests(PipelineBase):
     INCONCLUSIVE, and these tests pin that ceiling as hard as they pin the detection.
     """
 
-    def seed_search(self, *, parameter="q"):
-        node = self.ingest.register_endpoint("GET", self.origin, "/search", trust="observed",
-                                             provenance="discovery")
-        param = self.graph.upsert_node("parameter", f"GET {self.origin}/search?{parameter}",
-                                       label=parameter, trust="observed",
-                                       provenance=[{"source": "discovery"}], confidence=0.5)
-        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
-                               provenance=[{"source": "discovery"}])
-        self.ingest.register_identity("alice")
-        self.ingest.authorize_access("alice", node)
-        return node
-
     def run_probe(self):
         self.pipeline().run()
         return self.hypothesis(category="xss")
 
     def probe_requests(self):
-        return [h for h in AccessPolicyFixture.hits if h[0] == "/search"]
+        return [h for h in AccessPolicyFixture.hits if h[0].startswith("/search")]
 
     def record(self, hypothesis):
         return ValidationRecordStore(self.connection, self.lab.engagement_id).for_hypothesis(
@@ -385,7 +433,10 @@ class ReflectionProbeTests(PipelineBase):
         self.assertEqual(record["evidence_requests"][0]["kind"], "observe_execution_in_browser")
         self.assertEqual(self.connection.execute("SELECT COUNT(*) c FROM findings").fetchone()["c"], 0,
                          "markup injection alone must not create a finding")
-        self.assertEqual(len(self.probe_requests()), 1, "exactly one probe request")
+        # The same parameter also carries a sqli hypothesis now; filter to this probe's own marker
+        # so the sibling hypothesis sharing the endpoint doesn't count towards this assertion.
+        marker = record["comparison"]["marker"]
+        self.assertEqual(sum(1 for h in self.probe_requests() if marker in h[0]), 1, "exactly one probe request")
 
     def test_contextual_escaping_is_refuted(self):
         AccessPolicyFixture.reflect = "escaped"
@@ -414,8 +465,11 @@ class ReflectionProbeTests(PipelineBase):
         self.seed_search()
         hypothesis = self.run_probe()
         marker = self.record(hypothesis)["comparison"]["marker"]
-        sent = json.loads((self.lab.root / ".local" / "requests").glob("*.json").__next__()
-                          .read_text(encoding="utf-8"))
+        # The same parameter also carries a sqli hypothesis, pinning its own manifests alongside
+        # this one's; find the one this probe actually sent by its marker, not just the first file.
+        manifests = [json.loads(p.read_text(encoding="utf-8"))
+                    for p in (self.lab.root / ".local" / "requests").glob("*.json")]
+        sent = next(m for m in manifests if marker in m["url"])
         self.assertIn(marker, sent["url"])
         for forbidden in ("<script", "javascript:", "onerror", "onload", "alert(", "fetch("):
             self.assertNotIn(forbidden, sent["url"].lower(), "the probe must not carry a live payload")
@@ -496,6 +550,232 @@ class ReflectionProbeTests(PipelineBase):
         pipeline.run()
         self.assertEqual(len(self.probe_requests()), before,
                          "an inconclusive result must not be retried without new facts")
+
+
+class SqliProbeTests(PipelineBase):
+    """The sqli executor sends a baseline and a quote-delimited true/false boolean pair.
+
+    A genuine boolean differential confirms; no differential refutes; an endpoint that simply
+    echoes the payload back is declined before the oracle ever sees it -- the oracle alone
+    cannot tell reflected-input noise apart from a real SQL-logic difference.
+    """
+
+    def seed_items(self, *, parameter="id"):
+        return self.seed_parameterized_endpoint("/items", parameter=parameter)
+
+    def run_probe(self):
+        self.pipeline().run()
+        return self.hypothesis(category="sqli")
+
+    def sqli_requests(self):
+        """Just this probe's own baseline/true/false triple -- ``/items`` with a plain ``id``
+        parameter also carries an xss hypothesis, which sends its own, differently-valued probe."""
+        values = {_SQLI_BASELINE_VALUE, _SQLI_TRUE_VALUE, _SQLI_FALSE_VALUE}
+        return [h for h in self.target_requests("/items")
+               if parse_qs(urlsplit(h[0]).query).get("id", [""])[0] in values]
+
+    def test_a_genuine_boolean_differential_is_supported(self):
+        AccessPolicyFixture.sqli_vulnerable = True
+        self.seed_items()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "SUPPORTED")
+        self.assertEqual(len(self.sqli_requests()), 3, "baseline + true + false, exactly once")
+        record = ValidationRecordStore(self.connection, self.lab.engagement_id).for_hypothesis(
+            hypothesis["hypothesis_id"])[0]
+        self.assertTrue(record["evidence_verified"])
+        finding = self.connection.execute("SELECT * FROM findings WHERE status='validated'").fetchone()
+        self.assertIsNotNone(finding, "a confirmed boolean differential must reach a validated finding")
+        self.assertNotEqual(finding["proposed_by"], finding["validated_by"])
+
+    def test_no_differential_is_refuted(self):
+        AccessPolicyFixture.sqli_vulnerable = False
+        self.seed_items()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "REFUTED")
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) c FROM findings").fetchone()["c"], 0)
+
+    def test_an_endpoint_that_echoes_the_payload_is_declined_not_misread(self):
+        """A /search-style endpoint that reflects the query parameter would otherwise fingerprint
+        true_case and false_case as different for reasons having nothing to do with SQL."""
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "reflection_confound")
+        self.assertEqual(json.loads(hypothesis["evidence_requests_json"])[0]["kind"],
+                         "possible_reflection_confound")
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) c FROM findings").fetchone()["c"], 0)
+
+    def test_a_credential_parameter_is_never_probed(self):
+        AccessPolicyFixture.sqli_vulnerable = True
+        self.seed_items(parameter="session_token")
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "no_probeable_parameter")
+        self.assertEqual(self.target_requests("/items"), [])
+
+    def test_a_state_changing_endpoint_is_refused_by_the_executor(self):
+        """Refused in the executor, not only by planner policy: the two guards are independent."""
+        node = self.ingest.register_endpoint("POST", self.origin, "/items", trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node("parameter", f"POST {self.origin}/items?id", label="id",
+                                       trust="observed", provenance=[{"source": "discovery"}])
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        self.ingest.register_identity("alice")
+        self.ingest.authorize_access("alice", node)
+        self.pipeline().run()
+        hypothesis = self.hypothesis(category="sqli")
+        self.assertIn(hypothesis["status"], ("BLOCKED", "INCONCLUSIVE"))
+        self.assertEqual(self.target_requests("/items"), [])
+
+    def test_an_inconclusive_probe_is_not_repeated_on_the_next_cycle(self):
+        AccessPolicyFixture.reflect = "raw"
+        self.seed_search()
+        pipeline = self.pipeline()
+        pipeline.run()
+        before = len(self.target_requests("/search"))
+        pipeline.run()
+        self.assertEqual(len(self.target_requests("/search")), before,
+                         "an inconclusive result must not be retried without new facts")
+
+
+class SsrfProbeTests(PipelineBase):
+    """The ssrf executor orchestrates an operator-run callback already configured for the
+    engagement; it never stands up or hosts a listener itself, and absence of a callback never
+    reaches REFUTED -- it does not rule out blind or asynchronous SSRF.
+    """
+    CALLBACK_HOST = "callback.example.test"
+    CALLBACK_URL = "https://callback.example.test/hook"
+    EVENTS_PATH = ".local/ssrf-events.json"
+
+    def rules(self):
+        return {"ssrf_callback_url": self.CALLBACK_URL, "ssrf_callback_events_path": self.EVENTS_PATH}
+
+    def extra_scope(self):
+        return {"allowed_domains": [self.CALLBACK_HOST]}
+
+    def seed_fetch(self, *, parameter="url"):
+        return self.seed_parameterized_endpoint("/fetch", parameter=parameter)
+
+    def run_probe(self):
+        self.pipeline().run()
+        return self.hypothesis(category="ssrf")
+
+    def callback_requests(self):
+        return [h for h in AccessPolicyFixture.hits if self.CALLBACK_HOST in h[0]]
+
+    def write_events(self, events):
+        path = self.lab.root / self.EVENTS_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(events), encoding="utf-8")
+
+    def reset_for_retry(self, hypothesis_id):
+        """Simulate an operator asking the pipeline to recheck a hypothesis once a callback they
+        are watching for has arrived -- nothing about the graph changes just because time passed,
+        so a fresh cycle on its own would not consider it eligible again."""
+        self.connection.execute(
+            "UPDATE planner_hypotheses SET status='READY', attempts=0 WHERE hypothesis_id=?",
+            (hypothesis_id,))
+        self.connection.commit()
+
+    def test_a_matched_callback_confirms_and_creates_a_validated_finding(self):
+        self.write_events([])
+        self.seed_fetch()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(len(self.callback_requests()), 1)
+        # The marker is derived from the hypothesis id (not randomised per attempt), precisely so
+        # that a callback the operator logs after this attempt can still be matched on a recheck.
+        marker = hashlib.sha256(hypothesis["hypothesis_id"].encode()).hexdigest()[:20]
+        self.write_events([{"marker": marker, "source_ip": "203.0.113.9"}])
+        self.reset_for_retry(hypothesis["hypothesis_id"])
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "SUPPORTED")
+        # The recheck legitimately re-sends the probe (same stable marker, same read-only request);
+        # what matters is that both attempts targeted the identical, marker-matching URL.
+        self.assertEqual(len(self.callback_requests()), 2)
+        self.assertEqual(len({h[0] for h in self.callback_requests()}), 1,
+                         "both attempts must embed the exact same marker")
+        record = ValidationRecordStore(self.connection, self.lab.engagement_id).for_hypothesis(
+            hypothesis["hypothesis_id"])[0]
+        self.assertTrue(record["evidence_verified"])
+        finding = self.connection.execute("SELECT * FROM findings WHERE status='validated'").fetchone()
+        self.assertIsNotNone(finding, "a matched callback must reach a validated finding")
+        self.assertNotEqual(finding["proposed_by"], finding["validated_by"])
+
+    def test_an_unmatched_or_absent_callback_log_is_inconclusive_never_refuted(self):
+        self.write_events([])
+        self.seed_fetch()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertNotEqual(hypothesis["status"], "REFUTED")
+
+    def test_an_unreadable_callback_log_is_inconclusive_not_crashed(self):
+        """``ssrf_callback_events_path`` is configured but the file does not exist: a misconfigured
+        or not-yet-created log must be reported honestly, never mistaken for a settled REFUTED."""
+        self.seed_fetch()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "callback_log_unreadable")
+
+    def test_a_reflection_without_a_callback_is_inconclusive_with_its_own_reason(self):
+        AccessPolicyFixture.ssrf_reflect = True
+        self.write_events([])
+        self.seed_fetch()
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(json.loads(hypothesis["evidence_requests_json"])[0]["kind"], "confirm_outbound_fetch")
+
+    def test_only_a_url_fetch_hinted_parameter_is_probed(self):
+        self.seed_fetch(parameter="webhook_token")    # matches an SSRF hint, but is also sensitive
+        hypothesis = self.run_probe()
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "no_probeable_parameter")
+        self.assertEqual(self.callback_requests(), [])
+
+    def test_a_state_changing_endpoint_is_refused_by_the_executor(self):
+        node = self.ingest.register_endpoint("POST", self.origin, "/fetch", trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node("parameter", f"POST {self.origin}/fetch?url", label="url",
+                                       trust="observed", provenance=[{"source": "discovery"}])
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        self.ingest.register_identity("alice")
+        self.ingest.authorize_access("alice", node)
+        self.pipeline().run()
+        hypothesis = self.hypothesis(category="ssrf")
+        self.assertIn(hypothesis["status"], ("BLOCKED", "INCONCLUSIVE"))
+        self.assertEqual(self.callback_requests(), [])
+
+
+class SsrfWithoutConfiguredCallbackTests(PipelineBase):
+    """No ``ssrf_callback_url`` at all: this framework never hosts a listener itself, so without
+    one already configured by the operator, nothing is sent."""
+
+    def test_nothing_is_sent_without_an_operator_configured_callback(self):
+        # A plain "url" parameter also carries sqli/xss hypotheses, which DO execute (and send
+        # their own, unrelated probes to /fetch) -- the point here is only that ssrf's own planning
+        # never gets far enough to build or send anything.
+        self.seed_parameterized_endpoint("/fetch", parameter="url")
+        self.pipeline().run()
+        hypothesis = self.hypothesis(category="ssrf")
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "ssrf_callback_not_configured")
+        self.assertEqual(hypothesis["executed"], 0)
+
+    def test_an_out_of_scope_callback_host_is_refused(self):
+        self.lab.workflow.store.connection.execute(
+            "UPDATE engagements SET rules_json=? WHERE engagement_id=?",
+            (json.dumps({**json.loads(self.connection.execute(
+                "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.lab.engagement_id,)).fetchone()["rules_json"]),
+                "ssrf_callback_url": "https://outside.test/hook"}), self.lab.engagement_id))
+        self.connection.commit()
+        self.seed_parameterized_endpoint("/fetch", parameter="url")
+        self.pipeline().run()
+        hypothesis = self.hypothesis(category="ssrf")
+        self.assertEqual(hypothesis["status"], "INCONCLUSIVE")
+        self.assertEqual(hypothesis["status_reason"], "ssrf_callback_out_of_scope")
 
 
 class PolicyAndSelectionTests(PipelineBase):

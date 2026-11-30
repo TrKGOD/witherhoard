@@ -20,6 +20,7 @@ planning cycle) what is missing — it is never converted into a confirmation or
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -42,9 +43,11 @@ from core.pathsafe import is_link_like
 from core.pipeline.identities import IdentityDirectory
 from core.pipeline.strategies import STRATEGIES
 from core.pipeline.tools import build_pipeline_registry
+from core.planner.candidates import _SSRF_HINTS
 from core.planner.hypothesis import HypothesisStore
 from core.redaction import is_sensitive_name, redact
-from core.security_testing import execute_readonly_pair
+from core.security_testing import (execute_readonly_pair, load_marker_matched_callback_events,
+                                   redact_callback_events, validate_scoped_callback_url)
 from core.store import new_id
 from core.tools.profiles import ProfilePolicy
 from core.tools.selection import CapabilityRequest, ToolSelector
@@ -55,6 +58,11 @@ from core.validation_engine.oracles import evidence_request
 _READ_METHODS = ("GET", "HEAD")
 # A parameter name that can be put in a query string without needing its own escaping rules.
 _SAFE_PARAMETER = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
+# One well-known, non-destructive boolean-pair technique -- see core.pipeline.strategies for what
+# this executor can and cannot establish with it.
+_SQLI_BASELINE_VALUE = "1"
+_SQLI_TRUE_VALUE = "1' OR '1'='1"
+_SQLI_FALSE_VALUE = "1' OR '1'='2"
 
 
 class PipelineExecutor:
@@ -83,7 +91,8 @@ class PipelineExecutor:
         if row is None:
             raise ValueError("Unknown engagement: " + str(engagement_id))
         self.scope = json.loads(row["scope_json"])
-        self.selector = ToolSelector(self.registry, ProfilePolicy(json.loads(row["rules_json"])))
+        self.rules = json.loads(row["rules_json"])
+        self.selector = ToolSelector(self.registry, ProfilePolicy(self.rules))
         self.facts = GraphFacts(graph)
         self.ingestor = GraphIngestor(graph)
         self.engine = ExploitValidationEngine(
@@ -110,6 +119,10 @@ class PipelineExecutor:
             return self._inconclusive(plan["reason"], plan["needs"])
         if strategy.shape == "single":
             return self._execute_single(hypothesis, strategy, tool, plan)
+        if strategy.shape == "single_response":
+            return self._execute_ssrf(hypothesis, strategy, tool, plan)
+        if strategy.shape == "triple":
+            return self._execute_sqli(hypothesis, strategy, tool, plan)
         return self._execute_pair(hypothesis, strategy, tool, plan)
 
     # -- results -----------------------------------------------------------------------------
@@ -284,6 +297,121 @@ class PipelineExecutor:
         return {"url": url, "method": "GET", "endpoint": node, "marker": probe["marker"],
                 "payload": probe["payload"], "parameter": parameter, "secret_headers": headers or {},
                 "identity": named if headers else None, "requested_identity": named}
+
+    def _plan_sqli(self, hypothesis) -> dict:
+        """A baseline and a quote-delimited true/false boolean pair against one query parameter.
+
+        As narrow as ``_plan_xss``: read-only endpoints only, no templated path, and only the
+        first alphabetical, non-sensitive, safely-named parameter. The baseline uses an ordinary
+        value so the executor can later tell a genuine boolean differential apart from a
+        parameter whose value always changes the response for reasons having nothing to do with
+        SQL (see the reflection-confound check in ``_execute_sqli``).
+        """
+        node = self._endpoint(hypothesis)
+        if node is None:
+            return {"reason": "target_or_identity_missing", "needs": [evidence_request(
+                "select_target_endpoint", "an in-scope endpoint with an origin and path is required")]}
+        attrs = node["attributes"]
+        method = str(attrs.get("method", "GET")).upper()
+        if method not in _READ_METHODS:
+            return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
+                "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
+        path = str(attrs.get("path", ""))
+        if "{" in path:
+            return {"reason": "templated_path_needs_a_concrete_identifier", "needs": [evidence_request(
+                "declare_object_identifier", "the path template has no concrete value to probe",
+                endpoint=node["key"])]}
+        names = []
+        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
+            parameter = self.graph.get_node_by_id(edge["dst"])
+            if parameter is None or parameter["node_type"] != "parameter":
+                continue
+            name = str(parameter.get("label") or "").strip()
+            if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
+                names.append(name)
+        if not names:
+            return {"reason": "no_probeable_parameter", "needs": [evidence_request(
+                "identify_injectable_parameter",
+                "the endpoint has no observed, non-sensitive parameter that can carry a probe",
+                endpoint=node["key"])]}
+        parameter = sorted(names)[0]
+        base = urlsplit(attrs["origin"].rstrip("/") + path)
+
+        def url_for(value):
+            return urlunsplit((base.scheme, base.netloc, base.path or "/",
+                               urlencode({parameter: value}), ""))
+
+        named = hypothesis.get("required_identity")
+        headers = self.identities.secret_headers(named) if named else None
+        return {"urls": {"baseline": url_for(_SQLI_BASELINE_VALUE), "true_case": url_for(_SQLI_TRUE_VALUE),
+                         "false_case": url_for(_SQLI_FALSE_VALUE)},
+                "payloads": {"true_case": _SQLI_TRUE_VALUE, "false_case": _SQLI_FALSE_VALUE},
+                "method": "GET", "endpoint": node, "parameter": parameter, "secret_headers": headers or {},
+                "identity": named if headers else None, "requested_identity": named}
+
+    def _plan_ssrf(self, hypothesis) -> dict:
+        """One request carrying a unique marker in an operator-configured callback URL.
+
+        Requires ``rules_of_engagement.ssrf_callback_url`` to already be configured and scoped --
+        this framework never stands up or hosts a listener itself. Only targets a parameter whose
+        name matches the same URL-fetch hints the planner uses to propose the hypothesis
+        (``core.planner.candidates._SSRF_HINTS``), so the executor never probes a parameter the
+        operator has not already seen evidence for.
+        """
+        node = self._endpoint(hypothesis)
+        if node is None:
+            return {"reason": "target_or_identity_missing", "needs": [evidence_request(
+                "select_target_endpoint", "an in-scope endpoint with an origin and path is required")]}
+        attrs = node["attributes"]
+        method = str(attrs.get("method", "GET")).upper()
+        if method not in _READ_METHODS:
+            return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
+                "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
+        path = str(attrs.get("path", ""))
+        if "{" in path:
+            return {"reason": "templated_path_needs_a_concrete_identifier", "needs": [evidence_request(
+                "declare_object_identifier", "the path template has no concrete value to probe",
+                endpoint=node["key"])]}
+        callback_url = self.rules.get("ssrf_callback_url")
+        if not callback_url:
+            return {"reason": "ssrf_callback_not_configured", "needs": [evidence_request(
+                "configure_ssrf_callback", "rules_of_engagement.ssrf_callback_url must name an operator-run, "
+                "scope-listed callback before this pipeline can test for SSRF")]}
+        try:
+            validate_scoped_callback_url(callback_url, self.scope)
+        except ActiveExecutionError as exc:
+            return {"reason": "ssrf_callback_out_of_scope", "needs": [evidence_request(
+                "configure_ssrf_callback", redact(str(exc))[:200])]}
+        names = []
+        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
+            parameter = self.graph.get_node_by_id(edge["dst"])
+            if parameter is None or parameter["node_type"] != "parameter":
+                continue
+            name = str(parameter.get("label") or "").strip()
+            if (name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name)
+                    and any(hint in name.lower() for hint in _SSRF_HINTS)):
+                names.append(name)
+        if not names:
+            return {"reason": "no_probeable_parameter", "needs": [evidence_request(
+                "identify_url_fetch_parameter",
+                "the endpoint has no observed, non-sensitive parameter whose name suggests a URL fetch",
+                endpoint=node["key"])]}
+        parameter = sorted(names)[0]
+        # Derived from the hypothesis, not randomised per attempt: an out-of-band callback is
+        # inherently asynchronous and may be logged well after this attempt's request/response has
+        # already completed. A fresh marker each attempt would make an operator's later-arriving
+        # callback unmatchable against any future recheck of this same hypothesis.
+        marker = hashlib.sha256(hypothesis["hypothesis_id"].encode()).hexdigest()[:20]
+        probe_url = f"{callback_url}{'&' if '?' in callback_url else '?'}wh={marker}"
+        base = urlsplit(attrs["origin"].rstrip("/") + path)
+        url = urlunsplit((base.scheme, base.netloc, base.path or "/",
+                          urlencode({parameter: probe_url}), ""))
+        named = hypothesis.get("required_identity")
+        headers = self.identities.secret_headers(named) if named else None
+        return {"url": url, "method": "GET", "endpoint": node, "marker": marker, "parameter": parameter,
+                "callback_events_path": self.rules.get("ssrf_callback_events_path"),
+                "secret_headers": headers or {}, "identity": named if headers else None,
+                "requested_identity": named}
 
     # -- execution ---------------------------------------------------------------------------------
     def _scope_subset(self, url: str) -> list:
@@ -550,6 +678,203 @@ class PipelineExecutor:
                 "execution_ids": [first_result.get("execution_id"), second_result.get("execution_id")],
                 "task_id": task_id, "tool_id": tool["tool_id"], "finding_id": finding_id,
                 "finding_status": finding_status}
+
+    def _execute_sqli(self, hypothesis, strategy, tool, plan) -> dict:
+        """Send a baseline and a quote-delimited true/false boolean pair, then compare responses.
+
+        Before trusting the oracle's differential, check whether the endpoint simply echoes the
+        raw or HTML-escaped payload back: an endpoint that reflects input differs between
+        true_case and false_case for reasons having nothing to do with SQL, and the oracle alone
+        cannot tell the two apart from a genuine logic difference.
+        """
+        hid = hypothesis["hypothesis_id"]
+        subset = self._scope_subset(plan["urls"]["baseline"])
+        if not subset:
+            return self._inconclusive("target_outside_engagement_assets", [evidence_request(
+                "scope_review", "the target is not covered by an explicit engagement asset")])
+        nonce = uuid.uuid4().hex[:10]
+        roles = ("baseline", "true_case", "false_case")
+        tags = {"baseline": "b", "true_case": "t", "false_case": "f"}
+        manifests = {role: {
+            "request_id": f"pl-{nonce}-{tags[role]}", "method": "GET", "url": plan["urls"][role],
+            "purpose": f"Authorized read-only SQL-injection boolean probe for hypothesis {hid[4:16]} "
+                       "(deterministic pipeline; non-destructive quote-delimited technique)",
+            "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
+            "max_response_bytes": 65536, "follow_redirects": False} for role in roles}
+        try:
+            pinned = {role: self._pin(manifests[role]) for role in roles}
+            created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
+                "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
+                "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for SQL injection",
+                "completion_criteria": ["The baseline and boolean pair were executed through the broker with evidence"],
+                "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
+                "active_testing": True, "request_files": [pinned[role] for role in roles]}]})
+            task_id = created[0]["task_id"]
+            self.workflow.start_task(task_id, model="deterministic-pipeline")
+            HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
+        except (WorkflowError, ActiveExecutionError, OSError) as exc:
+            return self._inconclusive("plan_refused", [evidence_request(
+                "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])
+
+        results, all_refs = {}, []
+        try:
+            for role in roles:
+                results[role] = self.http.execute_request_file(self.engagement_id, task_id, pinned[role]["path"])
+                all_refs.extend(results[role].get("evidence_refs") or [])
+        except ActiveExecutionError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=all_refs,
+                             summary="Execution was refused: " + redact(str(exc))[:160])
+            return self._inconclusive("execution_refused", [evidence_request(
+                "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))],
+                evidence_refs=all_refs, task_id=task_id)
+
+        if any(len(results[role].get("evidence_refs") or []) < 2 for role in roles):
+            self._close_task(task_id, subset, ok=False, evidence_refs=all_refs,
+                             summary="The boolean pair did not produce both request and response evidence.")
+            return self._inconclusive("incomplete_evidence", [evidence_request(
+                "reconcile_partial_execution", "the broker did not record both artifacts for every probe; "
+                "the execution ledger shows its state and an operator must decide whether to re-plan",
+                task_id=task_id)], evidence_refs=all_refs, task_id=task_id, executed=True)
+
+        def reflects(role):
+            body = str(results[role].get("response_excerpt") or "")
+            payload = plan["payloads"][role]
+            return payload in body or html.escape(payload) in body
+
+        if reflects("true_case") or reflects("false_case"):
+            self._close_task(task_id, subset, ok=True, evidence_refs=all_refs,
+                             summary="Declined: the endpoint echoes the injected payload, which the "
+                                     "differential oracle cannot distinguish from a genuine SQL-logic difference.")
+            self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
+                                                        "disposition": "INCONCLUSIVE", "task_id": task_id})
+            return self._inconclusive("reflection_confound", [evidence_request(
+                "possible_reflection_confound", "the endpoint reflects the injected payload back in its "
+                "response; a response differential here would not establish a SQL-logic difference",
+                parameter=plan["parameter"])], evidence_refs=all_refs, task_id=task_id, executed=True)
+
+        request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
+                   "evidence": {role: results[role]["evidence_refs"][1] for role in roles}}
+        try:
+            record = self.engine.validate(request)
+        except ValidationError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=all_refs, summary="Validation could not run.")
+            return self._inconclusive("validation_error", [evidence_request(
+                "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=all_refs,
+                task_id=task_id, executed=True)
+
+        finding_id = finding_status = None
+        if record.disposition == SUPPORTED:
+            finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, all_refs)
+        self._project(plan, results["baseline"], None)
+        self._close_task(task_id, subset, ok=True, evidence_refs=all_refs,
+                         summary=f"SQL-injection boolean pair validated as {record.disposition}.")
+        self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
+                                                    "disposition": record.disposition, "task_id": task_id})
+        return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": all_refs,
+                "validation_record_id": record.record_id, "evidence_requests": record.evidence_requests,
+                "execution_id": results["false_case"].get("execution_id"),
+                "execution_ids": [results[role].get("execution_id") for role in roles], "task_id": task_id,
+                "tool_id": tool["tool_id"], "finding_id": finding_id, "finding_status": finding_status}
+
+    def _execute_ssrf(self, hypothesis, strategy, tool, plan) -> dict:
+        """Send one request embedding the marker in the configured callback URL.
+
+        Judged only by an operator-observed out-of-band callback, never by a response
+        reflection alone -- the oracle (``core.validation_engine.oracles.ssrf``) treats a
+        reflection-only result as INCONCLUSIVE, not SUPPORTED.
+        """
+        hid = hypothesis["hypothesis_id"]
+        subset = self._scope_subset(plan["url"])
+        if not subset:
+            return self._inconclusive("target_outside_engagement_assets", [evidence_request(
+                "scope_review", "the target is not covered by an explicit engagement asset")])
+        nonce = uuid.uuid4().hex[:10]
+        manifest = {
+            "request_id": f"pl-{nonce}-r", "method": plan["method"], "url": plan["url"],
+            "purpose": f"Authorized read-only SSRF callback probe for hypothesis {hid[4:16]} "
+                       "(deterministic pipeline; orchestrates an operator-run callback already "
+                       "configured for this engagement)",
+            "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
+            "max_response_bytes": 65536, "follow_redirects": False}
+        try:
+            pinned = [self._pin(manifest)]
+            created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
+                "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
+                "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for SSRF",
+                "completion_criteria": ["The probe was executed through the broker with evidence"],
+                "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
+                "active_testing": True, "request_files": pinned}]})
+            task_id = created[0]["task_id"]
+            self.workflow.start_task(task_id, model="deterministic-pipeline")
+            HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
+        except (WorkflowError, ActiveExecutionError, OSError) as exc:
+            return self._inconclusive("plan_refused", [evidence_request(
+                "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])
+
+        try:
+            result = self.http.execute_request_file(self.engagement_id, task_id, pinned[0]["path"])
+        except ActiveExecutionError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=[],
+                             summary="Execution was refused: " + redact(str(exc))[:160])
+            return self._inconclusive("execution_refused", [evidence_request(
+                "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))],
+                task_id=task_id)
+
+        refs = list(result.get("evidence_refs") or [])
+        if len(refs) < 2:
+            self._close_task(task_id, subset, ok=False, evidence_refs=refs,
+                             summary="The probe did not produce both request and response evidence.")
+            return self._inconclusive("incomplete_evidence", [evidence_request(
+                "reconcile_partial_execution", "the broker did not record both artifacts; the execution "
+                "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
+                evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+
+        evidence = {"response": refs[1]}
+        events_path = plan.get("callback_events_path")
+        if events_path:
+            callback_ref = None
+            try:
+                events = load_marker_matched_callback_events(events_path, self.project_root, plan["marker"])
+                if events:
+                    artifact = self.vault.capture(
+                        self.engagement_id, "other",
+                        "ssrf-callback-" + hashlib.sha256(plan["marker"].encode()).hexdigest()[:16] + ".json",
+                        json.dumps({"events": redact_callback_events(events)}, ensure_ascii=False).encode(),
+                        self.AGENT, redacted=True, execution_id=result.get("execution_id"), task_id=task_id)
+                    callback_ref = artifact["evidence_id"]
+            except (ActiveExecutionError, OSError, ValueError, EvidenceError) as exc:
+                self._close_task(task_id, subset, ok=False, evidence_refs=refs,
+                                 summary="The configured callback log could not be read.")
+                return self._inconclusive("callback_log_unreadable", [evidence_request(
+                    "reconcile_callback_log", redact(str(exc))[:200])], evidence_refs=refs,
+                    execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+            if callback_ref:
+                evidence["callback_log"] = callback_ref
+                refs = refs + [callback_ref]
+
+        request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
+                   "marker": plan["marker"], "evidence": evidence}
+        try:
+            record = self.engine.validate(request)
+        except ValidationError as exc:
+            self._close_task(task_id, subset, ok=False, evidence_refs=refs, summary="Validation could not run.")
+            return self._inconclusive("validation_error", [evidence_request(
+                "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=refs,
+                execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+
+        finding_id = finding_status = None
+        if record.disposition == SUPPORTED:
+            finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, refs)
+        self._project(plan, result, None)
+        self._close_task(task_id, subset, ok=True, evidence_refs=refs,
+                         summary=f"SSRF callback probe validated as {record.disposition}.")
+        self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
+                                                    "disposition": record.disposition, "task_id": task_id})
+        return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": refs,
+                "validation_record_id": record.record_id, "evidence_requests": record.evidence_requests,
+                "execution_id": result.get("execution_id"),
+                "execution_ids": [result.get("execution_id")], "task_id": task_id,
+                "tool_id": tool["tool_id"], "finding_id": finding_id, "finding_status": finding_status}
 
     # -- lifecycle and graph ---------------------------------------------------------------------------
     def _confirm(self, hypothesis, strategy, plan, record, request, evidence_refs):

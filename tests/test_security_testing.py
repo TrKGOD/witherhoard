@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,8 +9,9 @@ from core.active_executor import ActiveExecutionError
 from core.security_testing import (
     _validate_readonly_pair, analyze_authentication_pair, analyze_cache_pair,
     analyze_http_framing, analyze_race_capture, analyze_ssrf_probe, execute_readonly_pair,
-    validate_scoped_callback_url,
+    load_marker_matched_callback_events, redact_callback_events, validate_scoped_callback_url,
 )
+from tests.support import make_dir_link
 
 
 class SecurityAnalysisTests(unittest.TestCase):
@@ -198,6 +200,95 @@ class SecurityAnalysisTests(unittest.TestCase):
             "evidence_refs": []}, marker="marker-unique-1234")
         self.assertEqual(result["status"], "observation")
         self.assertEqual(result["classification"], "ssrf_inconclusive")
+
+
+class CallbackLogTests(unittest.TestCase):
+    """``load_marker_matched_callback_events`` / ``redact_callback_events``: the shared helpers
+    behind both ``scripts/active_ssrf_probe.py`` and the pipeline's ``_execute_ssrf``."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / ".local").mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, relative, payload):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        return relative
+
+    def test_only_marker_matched_events_are_returned(self):
+        events = [{"marker": "wh1", "source_ip": "203.0.113.1"}, {"marker": "wh2"}, "not-a-dict"]
+        self._write(".local/cb.json", json.dumps(events))
+        result = load_marker_matched_callback_events(".local/cb.json", self.root, "wh1")
+        self.assertEqual(result, [{"marker": "wh1", "source_ip": "203.0.113.1"}])
+
+    def test_path_must_be_confined_to_local(self):
+        self._write(".local/cb.json", "[]")
+        for bad in ("../cb.json", "other/cb.json"):
+            with self.subTest(path=bad):
+                with self.assertRaisesRegex(ActiveExecutionError, "confined"):
+                    load_marker_matched_callback_events(bad, self.root, "wh1")
+
+    def test_an_absolute_path_is_rejected_even_under_local(self):
+        target = self._write(".local/cb.json", "[]")
+        with self.assertRaisesRegex(ActiveExecutionError, "confined"):
+            load_marker_matched_callback_events(str(self.root / target), self.root, "wh1")
+
+    def test_a_missing_file_is_an_os_error(self):
+        with self.assertRaises(OSError):
+            load_marker_matched_callback_events(".local/missing.json", self.root, "wh1")
+
+    def test_a_directory_is_not_a_regular_file(self):
+        (self.root / ".local" / "adir").mkdir()
+        with self.assertRaisesRegex(ActiveExecutionError, "regular file"):
+            load_marker_matched_callback_events(".local/adir", self.root, "wh1")
+
+    def test_an_oversized_file_is_rejected(self):
+        self._write(".local/big.json", "x" * 70000)
+        with self.assertRaisesRegex(ActiveExecutionError, "64 KiB"):
+            load_marker_matched_callback_events(".local/big.json", self.root, "wh1")
+
+    def test_a_non_list_payload_is_rejected(self):
+        self._write(".local/obj.json", json.dumps({"marker": "wh1"}))
+        with self.assertRaisesRegex(ActiveExecutionError, "JSON array"):
+            load_marker_matched_callback_events(".local/obj.json", self.root, "wh1")
+
+    def test_more_than_100_events_is_rejected(self):
+        self._write(".local/many.json", json.dumps([{"marker": "wh1"}] * 101))
+        with self.assertRaisesRegex(ActiveExecutionError, "100 events"):
+            load_marker_matched_callback_events(".local/many.json", self.root, "wh1")
+
+    def test_the_local_directory_itself_must_not_be_a_symlink_or_junction(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (real / "cb.json").write_text(json.dumps([{"marker": "wh1"}]), encoding="utf-8")
+        (self.root / ".local").rmdir()
+        link = self.root / ".local"
+        make_dir_link(link, real)
+        try:
+            with self.assertRaisesRegex(ActiveExecutionError, "symlink"):
+                load_marker_matched_callback_events(".local/cb.json", self.root, "wh1")
+        finally:
+            # Remove the redirect itself before tearDown's TemporaryDirectory cleanup runs (an
+            # ``addCleanup`` callback would run too late, AFTER tearDown): that cleanup must never
+            # be allowed to recurse through the junction into ``real``. A directory-type reparse
+            # point is removed with rmdir, not unlink; a real symlink is the reverse, so fall back
+            # to whichever this platform actually created.
+            try:
+                os.rmdir(link)
+            except OSError:
+                link.unlink()
+
+    def test_redact_callback_events_keeps_only_the_allowed_fields(self):
+        events = [{"marker": "wh1", "timestamp": "t", "source_ip": "1.2.3.4", "method": "GET",
+                  "path": "/hook", "secret": "should-not-survive", "extra": 1}]
+        self.assertEqual(redact_callback_events(events),
+                         [{"marker": "wh1", "timestamp": "t", "source_ip": "1.2.3.4",
+                           "method": "GET", "path": "/hook"}])
 
 
 if __name__ == "__main__":

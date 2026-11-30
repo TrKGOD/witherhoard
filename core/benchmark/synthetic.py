@@ -54,6 +54,17 @@ def capture_http_request(vault, engagement_id: str, name: str, *, url: str, meth
     return stored["evidence_id"]
 
 
+def capture_callback_log(vault, engagement_id: str, name: str, *, events: list,
+                         captured_by: str = "synthetic-fixture") -> str:
+    """An operator-maintained out-of-band callback log -- the only evidence that can carry an
+    ssrf hypothesis to SUPPORTED. Non-HTTP, so it is captured as evidence type ``other``.
+    """
+    artifact = {"events": events, "note": "synthetic benchmark/test fixture"}
+    stored = vault.capture(engagement_id, "other", name + "-callback.json",
+                           json.dumps(artifact, sort_keys=True).encode(), captured_by, redacted=True)
+    return stored["evidence_id"]
+
+
 def bola_request(vault, engagement_id: str, tag: str, *, other: str = "same") -> dict:
     """An object-authorization validation request whose evidence lives in ``vault``."""
     owner_status, owner_body = _BODIES["same"]
