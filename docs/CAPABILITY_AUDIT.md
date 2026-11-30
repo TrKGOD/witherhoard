@@ -429,3 +429,30 @@ the authority, and a claim of verification has to name which environment produce
   there rather than causing a false injection report.
 - Nothing in this audit was run against a live target. Every "connected" claim above means
   connected against a local synthetic fixture.
+
+## 10. Independent review before merge
+
+Performed from a separate checkout, reading the diff against `main` and every file named in §4–§7
+rather than this document's own claims. Where this audit's reported numbers could be checked
+independently, they checked out: CI run for `30bd670`/`4b6fa1a` (`test` job) genuinely ran and
+passed all 8 `LabExecutionTests` against a real browser, confirmed by reading that job's own log
+rather than trusting the conclusion; the same 8 tests were then run again, successfully, against a
+real local Chromium in a second, independent environment. The three-fact echo/injection/execution
+model, the resolver's association checks, and the state-changing-gate fix in `candidates.py` were
+each re-derived from the code and agreed with what this document claims.
+
+**One gap this audit's own adversarial re-read of the git guard (§7.2) did not catch:** `git_args`
+recognised `push -u origin <branch>` and `checkout -b <branch>` for *any* name matching the branch
+pattern, including `main`. Nothing here checks which branch is currently out, and `add`/`commit`
+stay local until pushed, so an agent starting from the ambient `main` checkout could `add -A`,
+`commit -F`, then `push -u origin main` as a clean fast-forward — landing a change directly on
+`main` without a human ever reviewing it as a PR, which is the entire point of gating publishing
+in the first place. No test exercised this exact shape (the closest, `push --force -u origin
+main`, is caught only by the unrelated `--force` check). Fixed by refusing `main`/`master` by name,
+case-insensitively, for both `push` and `checkout -b`, regardless of engagement state; a feature
+branch is unaffected. Regression test:
+`test_push_or_branch_creation_cannot_target_main_or_master`.
+
+Full suite after the fix: 846 tests, 0 failures, 0 errors, 16 skipped (unchanged), 0 warnings
+(`ResourceWarning` as error). All five validators and `compileall` pass. A secret-pattern scan and
+a 3.12+-syntax scan found nothing new.
