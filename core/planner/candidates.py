@@ -14,6 +14,8 @@ from __future__ import annotations
 from core.graph.paths import propose_attack_paths
 from core.graph.store import AttackGraph
 from core.planner.hypothesis import Hypothesis
+from core.probes import choose_probe_parameter
+from core.redaction import is_sensitive_name
 
 FAMILIES = {
     "idor_bola": {"test_class": "web-authorization-idor", "skill": "web-authorization-idor", "risk": "high"},
@@ -21,6 +23,9 @@ FAMILIES = {
     "sqli": {"test_class": "web-sqli", "skill": "web-sqli", "risk": "high"},
     "xss": {"test_class": "web-xss", "skill": "web-xss", "risk": "medium"},
     "ssrf": {"test_class": "web-ssrf", "skill": "web-ssrf", "risk": "high"},
+    "open_redirect": {"test_class": "web-open-redirect", "skill": "web-remaining-classes", "risk": "medium"},
+    "ssti": {"test_class": "web-ssti", "skill": "web-injection-csrf", "risk": "high"},
+    "path_traversal": {"test_class": "web-path-traversal", "skill": "web-remaining-classes", "risk": "high"},
 }
 
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -121,7 +126,8 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                 supporting=[f"endpoint accepts parameters: {names}"],
                 state_changing=state_changing, confidence=0.2))
             for param in params:
-                name = str(param.get("label") or param["key"]).lower()
+                label = str(param.get("label") or param["key"])
+                name = label.lower()
                 if any(hint in name for hint in _SSRF_HINTS):
                     candidates.append(_hyp(
                         engagement_id, "ssrf", endpoint, required_identity=identity,
@@ -129,6 +135,39 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                         expected="Server issues a request to an operator-controlled destination.",
                         supporting=[f"url-like parameter: {param.get('label')}"],
                         state_changing=state_changing, confidence=0.3))
+
+            # -- parameter-shaped classes. One hypothesis per (class, endpoint): the hypothesis id
+            # deduplicates on (category, target, identity), so a candidate per parameter would
+            # collapse anyway and leave the probed parameter decided by upsert order. The shared
+            # chooser in core.probes picks it deterministically, and the executor applies the same
+            # rule, so the hypothesis and the request agree without persisting a new column.
+            labels = [str(p.get("label") or p["key"]) for p in params]
+            for category, test, expectation in (
+                ("open_redirect",
+                 "Send a reserved .invalid destination in '{param}' of {endpoint} without "
+                 "following redirects, then compare the response's Location hostname.",
+                 "The Location hostname becomes the probe's host."),
+                ("path_traversal",
+                 "Send one canonical ../ traversal in '{param}' of {endpoint} and look for the "
+                 "target file's content signature.",
+                 "The response carries the target file's content signature."),
+                ("ssti",
+                 "Ask the server to evaluate arithmetic supplied in '{param}' of {endpoint}, "
+                 "fenced per template-engine family.",
+                 "The product replaces the expression in the response."),
+            ):
+                chosen = choose_probe_parameter(
+                    [label for label in labels if not is_sensitive_name(label)], category)
+                if chosen is None:
+                    continue
+                param, hint = chosen
+                candidates.append(_hyp(
+                    engagement_id, category, endpoint, required_identity=identity,
+                    proposed_test=test.format(param=param, endpoint=endpoint["key"]),
+                    expected=expectation,
+                    supporting=[f"parameter '{param}' selected for {category} (matched '{hint}')"],
+                    state_changing=state_changing,
+                    confidence=0.3 if category != "ssti" else 0.2))
 
         references_object = bool(graph.edges("REFERENCES", src_id=eid))
         if references_object or "{id}" in path_text:

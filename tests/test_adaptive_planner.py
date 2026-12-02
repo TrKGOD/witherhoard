@@ -19,7 +19,9 @@ from core.planner import (AdaptivePlanner, Hypothesis, HypothesisStore, PlannerB
 SCOPE = {"allowed_domains": ["app.local"], "allowed_http_ports": [443, 80],
          "allowed_applications": [], "allowed_ips": [], "allowed_cidrs": [], "excluded_assets": []}
 RULES = {"execution_enabled": True, "authorization_verified": True,
-         "allowed_test_classes": ["web-authorization-idor", "web-sqli", "web-xss", "web-ssrf", "web-authorization-bac"],
+         "allowed_test_classes": ["web-authorization-idor", "web-sqli", "web-xss", "web-ssrf",
+                                  "web-authorization-bac", "web-open-redirect", "web-ssti",
+                                  "web-path-traversal"],
          "prohibited_test_classes": ["denial-of-service", "destructive-testing"],
          "human_approval_required_for_state_changes": True, "max_requests_per_engagement": 20}
 ORIGIN = "https://app.local:443"

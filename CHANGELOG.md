@@ -1,6 +1,47 @@
 # Changelog
 
 ## Unreleased
+- **Three new vulnerability classes with complete execution paths, and a benchmark that measures
+  them** (`docs/DISCOVERY_BENCHMARK.md`). Each is one brokered read-only probe judged by a
+  deterministic oracle, and each oracle is built around the specific false positive its class
+  attracts rather than around its happy path:
+  - **Open redirect** — the probe names a reserved `.invalid` host and the request does not follow
+    redirects. Confirmed only when the response's `Location` **hostname** becomes that host. The
+    rejected false positive is the common one: the supplied URL echoed *inside* a same-origin
+    `Location`, where the payload is in the header, the status is a redirect, and the browser never
+    leaves the origin. A substring check confirms it; parsing the header does not.
+  - **Server-side template injection** — the probe asks the server to multiply two caller-chosen
+    primes, one expression per engine family, each fenced by its own marker. Confirmed only when
+    the product replaces the expression *between its fences*; the product appearing elsewhere in
+    the page is not a confirmation, and an echoed expression is an explicit refutation. Reflected
+    sinks only: blind SSTI is named as uncovered rather than silently missed.
+  - **Path traversal** — confirmed only by the target file's **content signature**, never by a
+    status code or by the path being echoed back, so an application that reports the path it
+    refused is refuted. The record keeps the signature's name, never the file's content.
+  - Added `core/probes.py` (payloads plus the shared, deterministic parameter chooser both the
+    planner and the executor use, so the request probes the parameter the hypothesis was proposed
+    about without persisting a new column), three oracles, three resolver specs that refuse inline
+    response data and re-check that the probe really was in the executed request, three registry
+    tools, and discovery signals in `core/planner/candidates.py` keyed on parameter names.
+  - `core/pipeline/executor.py`'s single-request path is now generic: `_plan_xss` became
+    `_plan_parameter_probe`, shared by every `single` strategy, so adding a class is a declaration
+    in `strategies.py` plus a probe and an oracle rather than a new executor. The existing
+    read-only, concrete-path and no-credential-parameter guards apply to all of them.
+- **A vulnerability-discovery benchmark that actually executes** (`core/benchmark/discovery.py`,
+  `core/benchmark/vulnerable_lab.py`, `scripts/run_discovery_benchmark.py`). The full pipeline runs
+  against a purpose-built vulnerable application over loopback — Juice Shop, DVWA, crAPI and
+  WebGoat all need a container runtime this environment does not have — with `GROUND_TRUTH`
+  declaring the correct conclusion for each of twelve routes. Four of those are traps shaped
+  exactly like a finding, which is what makes the precision number mean anything.
+  - Measured: **precision 1.000, recall 1.000, zero false positives** for each of the three new
+    classes; overall precision 1.000, recall 0.750, F1 0.857, route coverage 12/12, three validated
+    findings, 30 requests, ~6 s. All four trap routes were refuted.
+  - `xss` recall stays 0.000 here *by design*: confirming reflected XSS needs an observed
+    execution, the Playwright driver is absent in this environment, and the benchmark is
+    deliberately not given a test double to score with.
+  - Reports the inconclusive rate separately, distinguishes a real vulnerability *refuted* from one
+    left *undecided*, and prints `-` for an undefined metric instead of a flattering `0.0`/`1.0`.
+    `--compare` marks per-class regressions; `--fail-on-false-positive` gates CI.
 - **DOM execution producer: reflected XSS can now be confirmed** (`core/browser/execution.py`,
   `PlaywrightExecutionDriver`). This closes the gap the previous entry left open: the oracle could
   accept an execution observation but nothing produced one.

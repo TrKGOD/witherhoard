@@ -19,10 +19,16 @@ CATEGORY_TO_CLASS = {
     "bfla": "function_authorization",
     "sqli": "sqli",
     "xss": "reflected_input",
+    "open_redirect": "open_redirect",
+    "ssti": "ssti",
+    "path_traversal": "path_traversal",
 }
 
-ALLOWED_TEST_CLASSES = ("web-authorization-idor", "web-authorization-bac", "web-sqli",
-                        "web-xss", "web-ssrf")
+# `http-read-only` is required by `Workflow.approve_engagement` before any active HTTP may run, so
+# an engagement built from this list can actually send the probes the classes below describe.
+ALLOWED_TEST_CLASSES = ("http-read-only", "web-authorization-idor", "web-authorization-bac",
+                        "web-sqli", "web-xss", "web-ssrf", "web-open-redirect", "web-ssti",
+                        "web-path-traversal")
 
 
 @dataclass(frozen=True)

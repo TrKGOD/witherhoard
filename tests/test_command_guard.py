@@ -205,6 +205,12 @@ class RepositoryQaCommandTests(unittest.TestCase):
             ["python3", "-m", "unittest", "tests.test_core.CoreTests.test_x", "tests.test_evidence"],
             ["python3", "-m", "compileall", "-q", "core", "scripts", "tests", "hooks"],
             ["python3", "-m", "tests.test_pipeline_metrics"],
+            ["python3", "scripts/run_discovery_benchmark.py"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--fail-on-false-positive"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/after.json"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/a.json",
+             "--compare", ".local/b.json", "--max-cycles", "6"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--categories", "ssti", "xss"],
             ["python3", "scripts/validate_config.py"],
             ["python3", "scripts/validate_contracts.py"],
             ["python3", "scripts/validate_agent_tools.py"],
@@ -229,6 +235,19 @@ class RepositoryQaCommandTests(unittest.TestCase):
             ["python3", "scripts/skill_registry.py", "select"],              # mutating subcommand
             ["python3", "scripts/validate_config.py", "--db", ".local/state.sqlite3"],
             ["python3", "-m", "unittest", "tests.test_x.A.b.c.d"],           # beyond module.class.method
+            # The benchmark's path-taking flags are confined like every other .local path here.
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", "/etc/out.json"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", "../out.json"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--compare", ".local/../x.json"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/out.txt"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out"],   # value missing
+            ["python3", "scripts/run_discovery_benchmark.py", "--max-cycles", "999"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--max-cycles", "x"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--categories"],  # no value
+            ["python3", "scripts/run_discovery_benchmark.py", "--categories", "../etc"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--unknown-flag"],
+            ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/a.json",
+             "--json-out", ".local/b.json"],                                   # repeated flag
         ):
             with self.subTest(command=" ".join(command)):
                 self.assertIsNone(qa_args(command))

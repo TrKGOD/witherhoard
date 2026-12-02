@@ -33,6 +33,11 @@ QA_MODULE_COMMANDS = frozenset({
     ("-m", "compileall", "-q", "core", "scripts", "tests", "hooks"),
     ("-m", "tests.test_pipeline_metrics"),
 })
+# The vulnerability-discovery benchmark. It starts its own loopback lab and builds the
+# engagement's scope from that server's ephemeral port, so the broker it drives cannot reach
+# anything else; like every QA command it is still refused while an engagement is active.
+QA_BENCHMARK = "scripts/run_discovery_benchmark.py"
+_QA_CATEGORY = re.compile(r"[a-z][a-z0-9_]{1,31}\Z")
 # tests.test_x, tests.test_x.ClassName, tests.test_x.ClassName.test_method
 _QA_TEST_TARGET = re.compile(r"tests\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}\Z")
 
@@ -287,6 +292,46 @@ def active_security_args(argv):
     return None
 
 
+def _qa_benchmark_flags(flags) -> bool:
+    """True if every benchmark flag is recognised and its value confined.
+
+    The two path-taking flags are held to the same ``.local/*.json`` confinement as every other
+    operator-supplied path in this hook, so the benchmark cannot be used to read or write
+    somewhere else.
+    """
+    index = 0
+    seen: set = set()
+    while index < len(flags):
+        flag = flags[index]
+        if flag in seen:
+            return False
+        seen.add(flag)
+        if flag in ("--json-out", "--compare"):
+            if index + 1 >= len(flags) or not safe_local_json(flags[index + 1]):
+                return False
+            index += 2
+        elif flag == "--max-cycles":
+            if index + 1 >= len(flags) or not flags[index + 1].isdigit():
+                return False
+            if not 1 <= int(flags[index + 1]) <= 20:
+                return False
+            index += 2
+        elif flag == "--categories":
+            index += 1
+            start = index
+            while index < len(flags) and not flags[index].startswith("--"):
+                if not _QA_CATEGORY.fullmatch(flags[index]):
+                    return False
+                index += 1
+            if index == start:
+                return False
+        elif flag == "--fail-on-false-positive":
+            index += 1
+        else:
+            return False
+    return True
+
+
 def qa_args(argv):
     """Repository QA commands from README "Local checks", or ``None``.
 
@@ -301,6 +346,8 @@ def qa_args(argv):
         return {"kind": "validator"}
     if rest in QA_MODULE_COMMANDS:
         return {"kind": rest[1]}
+    if rest[:1] == (QA_BENCHMARK,):
+        return {"kind": "benchmark"} if _qa_benchmark_flags(rest[1:]) else None
     if rest[:2] == ("-m", "unittest"):
         flags = [arg for arg in rest[2:] if arg == "-v"]
         targets = [arg for arg in rest[2:] if arg != "-v"]
