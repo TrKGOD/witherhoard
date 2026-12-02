@@ -1,0 +1,231 @@
+"""The three probe classes: probe construction, and the oracles' false-positive resistance.
+
+Each oracle here exists to reject one specific false positive that a careless implementation would
+report, and each of those is tested by name:
+
+* open redirect -- the supplied URL echoed inside a *same-origin* ``Location``;
+* SSTI -- the expected product appearing in the page but not where the expression was;
+* path traversal -- the refused path echoed back in an error, with no file content.
+
+``tests/test_discovery_benchmark.py`` then drives the same oracles through the real broker against
+a lab that serves exactly these traps, so the rejections are verified end to end as well as here.
+"""
+import unittest
+
+from core.probes import (PARAMETER_HINTS, PROBES, SSTI_FACTORS, SSTI_PRODUCT, ProbeError,
+                         choose_probe_parameter, new_marker, open_redirect_probe,
+                         parameter_hint, path_traversal_probe, ssti_probe, traversal_signatures)
+from core.validation_engine import INCONCLUSIVE, REFUTED, SUPPORTED
+from core.validation_engine.oracles import OracleError, open_redirect, path_traversal, ssti
+
+APP = "https://app.local/go?next=x"
+
+
+class ProbeConstructionTests(unittest.TestCase):
+    def test_markers_are_unique_and_transport_stable(self):
+        markers = {new_marker() for _ in range(50)}
+        self.assertEqual(len(markers), 50)
+        for marker in markers:
+            self.assertTrue(marker.islower())
+            self.assertTrue(marker.isalnum())
+
+    def test_the_redirect_probe_names_a_reserved_host(self):
+        probe = open_redirect_probe()
+        self.assertTrue(probe.detail["probe_host"].endswith(".invalid"),
+                        "the probe host must be in a reserved TLD so it can never be a real party")
+        self.assertIn(probe.marker, probe.detail["probe_host"])
+
+    def test_the_template_probe_asks_for_a_product_it_chose(self):
+        probe = ssti_probe()
+        self.assertEqual(SSTI_PRODUCT, SSTI_FACTORS[0] * SSTI_FACTORS[1])
+        for tag, needle in probe.detail["expected"].items():
+            self.assertIn(str(SSTI_PRODUCT), needle)
+            self.assertIn(probe.marker + tag, needle)
+        # Every syntax must also have a literal form, or an echo could not be distinguished.
+        self.assertEqual(set(probe.detail["expected"]), set(probe.detail["literals"]))
+
+    def test_the_traversal_probe_targets_a_file_with_a_signature(self):
+        probe = path_traversal_probe()
+        self.assertTrue(probe.payload.startswith("../"))
+        self.assertTrue(probe.payload.endswith("etc/passwd"))
+        self.assertTrue(traversal_signatures(probe.detail["target"]))
+        with self.assertRaises(ProbeError):
+            path_traversal_probe("no-such-target")
+        with self.assertRaises(ProbeError):
+            path_traversal_probe(depth=99)
+
+    def test_no_probe_payload_carries_a_destructive_or_outbound_effect(self):
+        for name, build in PROBES.items():
+            with self.subTest(probe=name):
+                lowered = build().payload.lower()
+                for forbidden in ("drop ", "delete ", "truncate", "shutdown", "__import__",
+                                  "os.system", "subprocess", "http://", "https://evil",
+                                  "file://", "gopher://", "dict://"):
+                    self.assertNotIn(forbidden, lowered)
+
+    def test_parameter_selection_is_by_name_and_deterministic(self):
+        names = ["q", "next", "filename", "id"]
+        self.assertEqual(choose_probe_parameter(names, "open_redirect")[0], "next")
+        self.assertEqual(choose_probe_parameter(names, "path_traversal")[0], "filename")
+        # Priority order decides, not alphabetical order.
+        self.assertEqual(choose_probe_parameter(["url", "redirect_uri"], "open_redirect")[0],
+                         "redirect_uri")
+        self.assertIsNone(choose_probe_parameter(["id", "limit"], "open_redirect"))
+        # Repeat calls on the same surface pick the same parameter.
+        for _ in range(5):
+            self.assertEqual(choose_probe_parameter(names, "open_redirect")[0], "next")
+
+    def test_structural_parameters_are_not_template_sinks(self):
+        self.assertIsNone(parameter_hint("id", "ssti"))
+        self.assertIsNone(parameter_hint("limit", "ssti"))
+        self.assertEqual(parameter_hint("greeting", "ssti"), "rendered-parameter")
+
+    def test_every_hint_list_is_lower_case_and_deduplicated(self):
+        for kind, hints in PARAMETER_HINTS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(list(hints), [h.lower() for h in hints])
+                self.assertEqual(len(hints), len(set(hints)))
+
+
+class OpenRedirectOracleTests(unittest.TestCase):
+    def judge(self, status, location, marker="wh0123456789"):
+        return open_redirect({"marker": marker, "status_code": status, "request_url": APP,
+                              "probe_host": marker + ".invalid",
+                              "response_headers": {"Location": location} if location else {}})
+
+    def test_a_redirect_to_the_probe_host_is_confirmed(self):
+        outcome = self.judge(302, "https://wh0123456789.invalid/cb")
+        self.assertEqual(outcome["disposition"], SUPPORTED)
+        self.assertTrue(outcome["comparison"]["marker_in_redirect_host"])
+
+    def test_the_probe_url_echoed_inside_a_same_origin_location_is_refuted(self):
+        """The false positive this oracle exists for: the payload IS in the header, the status IS a
+        redirect, and the browser never leaves the application's origin."""
+        outcome = self.judge(302, "/login?next=https%3A%2F%2Fwh0123456789.invalid%2Fcb")
+        self.assertEqual(outcome["disposition"], REFUTED)
+        self.assertIn("relative", outcome["explanation"])
+        outcome = self.judge(302, "https://app.local/login?next=https://wh0123456789.invalid/cb")
+        self.assertEqual(outcome["disposition"], REFUTED)
+        self.assertTrue(outcome["comparison"]["marker_in_location"],
+                        "the marker is in the header - and that is exactly why substring matching fails")
+        self.assertFalse(outcome["comparison"]["marker_in_redirect_host"])
+
+    def test_a_protocol_relative_redirect_to_the_probe_host_is_confirmed(self):
+        self.assertEqual(self.judge(302, "//wh0123456789.invalid/cb")["disposition"], SUPPORTED)
+
+    def test_a_non_redirect_is_refuted(self):
+        for status in (200, 404, 500):
+            with self.subTest(status=status):
+                self.assertEqual(self.judge(status, "https://wh0123456789.invalid/")["disposition"],
+                                 REFUTED)
+
+    def test_a_redirect_elsewhere_off_origin_is_inconclusive_not_confirmed(self):
+        outcome = self.judge(302, "https://cdn.example.test/login")
+        self.assertEqual(outcome["disposition"], INCONCLUSIVE)
+        self.assertEqual(outcome["evidence_requests"][0]["kind"], "probe_redirect_with_a_second_host")
+
+    def test_a_redirect_without_a_location_is_inconclusive(self):
+        self.assertEqual(self.judge(302, "")["disposition"], INCONCLUSIVE)
+
+    def test_a_marker_is_required(self):
+        with self.assertRaises(OracleError):
+            open_redirect({"status_code": 302, "response_headers": {}})
+
+
+class SstiOracleTests(unittest.TestCase):
+    def setUp(self):
+        self.probe = ssti_probe()
+        self.request = {"marker": self.probe.marker, "expected": self.probe.detail["expected"],
+                        "literals": self.probe.detail["literals"], "product": SSTI_PRODUCT,
+                        "factors": list(SSTI_FACTORS)}
+
+    def judge(self, body):
+        return ssti({**self.request, "response_body": body})
+
+    def test_an_evaluated_expression_is_confirmed(self):
+        for tag, needle in self.probe.detail["expected"].items():
+            with self.subTest(engine=tag):
+                outcome = self.judge(f"<p>Hello {needle}</p>")
+                self.assertEqual(outcome["disposition"], SUPPORTED)
+                self.assertIn(tag, outcome["comparison"]["evaluated_engines"])
+
+    def test_an_echoed_expression_is_refuted(self):
+        body = "<p>" + " ".join(self.probe.detail["literals"].values()) + "</p>"
+        outcome = self.judge(body)
+        self.assertEqual(outcome["disposition"], REFUTED)
+        self.assertIn("not evaluated", outcome["explanation"])
+
+    def test_the_product_elsewhere_in_the_page_is_not_a_confirmation(self):
+        """The false positive this oracle exists for: the number is in the body, but not where the
+        expression was, so nothing was evaluated."""
+        outcome = self.judge(f"<p>Order total: {SSTI_PRODUCT}</p><p>{self.probe.marker}</p>")
+        self.assertNotEqual(outcome["disposition"], SUPPORTED)
+        self.assertEqual(outcome["comparison"]["evaluated_engines"], [])
+
+    def test_no_reflection_is_refuted_and_names_the_blind_limitation(self):
+        outcome = self.judge("<p>nothing here</p>")
+        self.assertEqual(outcome["disposition"], REFUTED)
+        self.assertEqual(outcome["evidence_requests"][0]["kind"],
+                         "blind_template_injection_requires_a_side_channel")
+
+    def test_a_broken_fence_is_inconclusive(self):
+        outcome = self.judge(f"<p>{self.probe.marker}jinja- mangled -</p>")
+        self.assertEqual(outcome["disposition"], INCONCLUSIVE)
+        self.assertEqual(outcome["evidence_requests"][0]["kind"],
+                         "probe_template_sink_with_engine_specific_syntax")
+
+    def test_expected_forms_are_required(self):
+        with self.assertRaises(OracleError):
+            ssti({"marker": self.probe.marker, "response_body": "x"})
+
+
+class PathTraversalOracleTests(unittest.TestCase):
+    def setUp(self):
+        self.probe = path_traversal_probe()
+
+    def judge(self, body, *, truncated=False, payload=None):
+        return path_traversal({"marker": self.probe.marker, "target": self.probe.detail["target"],
+                               "payload": self.probe.payload if payload is None else payload,
+                               "response_body": body, "response_body_truncated": truncated,
+                               "status_code": 200})
+
+    def test_a_content_signature_is_confirmed(self):
+        outcome = self.judge("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:...")
+        self.assertEqual(outcome["disposition"], SUPPORTED)
+        self.assertTrue(outcome["comparison"]["signature_matched"])
+
+    def test_the_path_echoed_in_an_error_is_refuted(self):
+        """The false positive this oracle exists for: 200, the path present, nothing read."""
+        outcome = self.judge("Could not open requested file: " + self.probe.payload)
+        self.assertEqual(outcome["disposition"], REFUTED)
+        self.assertTrue(outcome["comparison"]["payload_echoed"])
+        self.assertIn("reported the path", outcome["explanation"])
+
+    def test_an_unrelated_body_is_refuted(self):
+        self.assertEqual(self.judge("<html><body>welcome</body></html>")["disposition"], REFUTED)
+
+    def test_a_truncated_body_without_a_signature_is_inconclusive(self):
+        outcome = self.judge("x" * 50, truncated=True)
+        self.assertEqual(outcome["disposition"], INCONCLUSIVE)
+        self.assertEqual(outcome["evidence_requests"][0]["kind"], "retest_with_complete_response")
+
+    def test_a_windows_signature_is_recognised(self):
+        probe = path_traversal_probe("windows_ini")
+        outcome = path_traversal({"marker": probe.marker, "target": probe.detail["target"],
+                                  "payload": probe.payload, "status_code": 200,
+                                  "response_body": "; for 16-bit app support\r\n[fonts]\r\n"})
+        self.assertEqual(outcome["disposition"], SUPPORTED)
+
+    def test_the_record_keeps_the_signature_not_the_file(self):
+        outcome = self.judge("root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:")
+        serialised = str(outcome["comparison"])
+        self.assertNotIn("alice", serialised, "the file's content must not enter the record")
+        self.assertNotIn("/home/", serialised)
+
+    def test_an_unknown_target_is_an_oracle_error(self):
+        with self.assertRaises(OracleError):
+            path_traversal({"target": "nope", "response_body": "", "payload": "x"})
+
+
+if __name__ == "__main__":
+    unittest.main()

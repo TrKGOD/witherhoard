@@ -61,6 +61,22 @@ SPECS = {
         "optional": {"callback_log": OTHER},
         "inline": ("marker_reflected", "callback_matched", "callback_events"),
         "context": ("marker",)},
+    # The three probe classes share a shape: one request carrying a probe, one response judged on
+    # its own. Each refuses inline response data, and takes only the probe's own description
+    # (marker, payload, expected forms) as caller context -- which the resolver then checks really
+    # was sent, so a caller cannot describe a probe it did not execute.
+    "open_redirect": {
+        "roles": {"request": REQUEST, "response": RESPONSE},
+        "inline": ("status_code", "response_headers", "response_body", "request_url"),
+        "context": ("marker", "probe_host")},
+    "ssti": {
+        "roles": {"request": REQUEST, "response": RESPONSE},
+        "inline": ("response_body", "status_code"),
+        "context": ("marker", "expected", "literals", "product", "factors")},
+    "path_traversal": {
+        "roles": {"request": REQUEST, "response": RESPONSE},
+        "inline": ("response_body", "response_body_truncated", "status_code"),
+        "context": ("marker", "target", "payload")},
     "security_header": {
         "roles": {"response": RESPONSE},
         "inline": ("response_headers",),
@@ -194,11 +210,7 @@ class EvidenceResolver:
 
     def _build_reflected_input(self, loaded, context, facts):
         marker = str(context.get("marker", "")).strip()
-        sent = f"{loaded['request'].get('url') or ''} {loaded['request'].get('body') or ''}"
-        if not marker or (marker not in sent and marker not in unquote(sent)):
-            # A probe carrying markup characters is percent-encoded in a correctly built URL, so
-            # the raw comparison alone would reject every real probe.
-            raise ValidationError("The marker was not part of the executed request recorded as evidence")
+        self._sent(loaded, marker, what="marker")
         content_type = next((str(v) for k, v in loaded["response"]["response_headers"].items()
                              if str(k).lower() == "content-type"), "")
         built = {"marker": marker, "response_body": loaded["response"]["response_excerpt"] or "",
@@ -232,6 +244,48 @@ class EvidenceResolver:
         events = loaded["callback_log"]["events"] if "callback_log" in loaded else []
         matched = any(isinstance(event, dict) and event.get("marker") == marker for event in events)
         return {"marker": marker, "marker_reflected": marker in body, "callback_matched": matched}
+
+    def _sent(self, loaded, needle: str, *, what: str) -> str:
+        """Confirm ``needle`` really was in the executed request, and return that request's URL.
+
+        A probe carrying markup or path characters is percent-encoded in a correctly built URL, so
+        the raw comparison alone would reject every real probe; the unquoted form is compared too.
+        """
+        url = str(loaded["request"].get("url") or "")
+        body = str(loaded["request"].get("body") or "")
+        sent = url + " " + body
+        if not needle or (needle not in sent and needle not in unquote(sent)):
+            raise ValidationError(
+                f"The {what} was not part of the executed request recorded as evidence")
+        return url
+
+    def _build_open_redirect(self, loaded, context, facts):
+        marker = str(context.get("marker", "")).strip()
+        url = self._sent(loaded, marker, what="redirect probe marker")
+        response = loaded["response"]
+        return {"marker": marker, "probe_host": context.get("probe_host") or (marker + ".invalid"),
+                "status_code": response["status_code"],
+                "response_headers": response["response_headers"], "request_url": url}
+
+    def _build_ssti(self, loaded, context, facts):
+        marker = str(context.get("marker", "")).strip()
+        self._sent(loaded, marker, what="template probe marker")
+        expected = context.get("expected")
+        if not isinstance(expected, dict) or not expected:
+            raise ValidationError("ssti validation requires the probe's expected evaluated forms")
+        return {"marker": marker, "expected": expected, "literals": context.get("literals") or {},
+                "product": context.get("product"), "factors": context.get("factors"),
+                "response_body": loaded["response"]["response_excerpt"] or "",
+                "status_code": loaded["response"]["status_code"]}
+
+    def _build_path_traversal(self, loaded, context, facts):
+        payload = str(context.get("payload", "")).strip()
+        self._sent(loaded, payload, what="traversal payload")
+        response = loaded["response"]
+        return {"marker": context.get("marker"), "target": context.get("target"), "payload": payload,
+                "response_body": response["response_excerpt"] or "",
+                "response_body_truncated": response["response_body_truncated"],
+                "status_code": response["status_code"]}
 
     def _build_security_header(self, loaded, context, facts):
         return {**context, "response_headers": loaded["response"]["response_headers"]}

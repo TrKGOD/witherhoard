@@ -40,6 +40,7 @@ from core.graph.ingest import GraphIngestor, IngestError
 from core.html_context import new_probe
 from core.orchestration import WorkflowError, _scope_assets
 from core.pathsafe import is_link_like
+from core.probes import PROBES, ProbeError, choose_probe_parameter
 from core.pipeline.identities import IdentityDirectory
 from core.pipeline.strategies import STRATEGIES
 from core.pipeline.tools import build_pipeline_registry
@@ -114,11 +115,14 @@ class PipelineExecutor:
                 "tool_unavailable", "no available, authorized tool provides " + strategy.capability,
                 rejected=selection["rejected"], deferred=selection["deferred"])])
         tool = selection["selected"][0]
+        if strategy.shape == "single":
+            plan = self._plan_parameter_probe(hypothesis, strategy)
+            if "needs" in plan:
+                return self._inconclusive(plan["reason"], plan["needs"])
+            return self._execute_single(hypothesis, strategy, tool, plan)
         plan = getattr(self, "_plan_" + strategy.category)(hypothesis)
         if "needs" in plan:
             return self._inconclusive(plan["reason"], plan["needs"])
-        if strategy.shape == "single":
-            return self._execute_single(hypothesis, strategy, tool, plan)
         if strategy.shape == "single_response":
             return self._execute_ssrf(hypothesis, strategy, tool, plan)
         if strategy.shape == "triple":
@@ -246,13 +250,18 @@ class PipelineExecutor:
                 "first_identity": baseline, "second_identity": actor, "function_reference": node["key"],
                 "baseline_role": baseline_role, "comparison_role": (actor_roles or ["unprivileged"])[0]}
 
-    def _plan_xss(self, hypothesis) -> dict:
-        """One benign markup probe in one query parameter of one read-only endpoint.
+    def _plan_parameter_probe(self, hypothesis, strategy) -> dict:
+        """One probe in one query parameter of one read-only endpoint, for any ``single`` strategy.
 
-        Deliberately narrow. The probe is inert (an unknown element), the endpoint must be
-        read-only, and the parameter must not be one whose value the evidence pipeline redacts --
-        probing a credential parameter would both be wrong and destroy the evidence the oracle
-        needs, because ``_safe_url`` replaces a sensitive parameter's value before storage.
+        Deliberately narrow, and the narrowness is shared: whichever class is being tested, the
+        endpoint must be read-only, the path must be concrete, and the parameter must not be one
+        whose value the evidence pipeline redacts -- probing a credential parameter would both be
+        wrong and destroy the evidence the oracle needs, because ``_safe_url`` replaces a
+        sensitive parameter's value before storage.
+
+        ``strategy.probe`` selects the payload from :mod:`core.probes`; reflection keeps its own
+        builder in :mod:`core.html_context` because the analysis there has to recognise the marker
+        inside a parsed tag name.
         """
         node = self._endpoint(hypothesis)
         if node is None:
@@ -283,25 +292,46 @@ class PipelineExecutor:
                 "identify_reflected_parameter",
                 "the endpoint has no observed, non-sensitive parameter that can carry a probe",
                 endpoint=node["key"])]}
-        probe = new_probe()
-        parameter = sorted(names)[0]
+        # The same chooser the planner used, so the request probes the parameter the hypothesis was
+        # proposed about. Reflection has no name signal and takes the first in a stable order.
+        if strategy.probe:
+            chosen = choose_probe_parameter(names, strategy.probe)
+            if chosen is None:
+                return {"reason": "no_parameter_carries_this_classes_signal", "needs": [evidence_request(
+                    "identify_candidate_parameter",
+                    f"no observed parameter's name suggests it carries a {strategy.probe} signal",
+                    endpoint=node["key"], observed=sorted(names))]}
+            parameter = chosen[0]
+        else:
+            parameter = sorted(names)[0]
+        if strategy.probe:
+            try:
+                built = PROBES[strategy.probe]()
+            except (KeyError, ProbeError) as exc:
+                return {"reason": "probe_unavailable", "needs": [evidence_request(
+                    "probe_unavailable", redact(str(exc))[:200], probe=strategy.probe)]}
+            probe = {"marker": built.marker, "payload": built.payload, "detail": dict(built.detail)}
+        else:
+            reflection = new_probe()
+            probe = {"marker": reflection["marker"], "payload": reflection["payload"], "detail": {}}
         base = urlsplit(attrs["origin"].rstrip("/") + path)
         url = urlunsplit((base.scheme, base.netloc, base.path or "/",
                           urlencode({parameter: probe["payload"]}), ""))
-        # Reflection is meaningful unauthenticated, so a named identity without provisioned
+        # A probe is meaningful unauthenticated, so a named identity without provisioned
         # credentials degrades to an anonymous probe rather than blocking. ``identity`` records who
         # the request was actually sent as -- never who the hypothesis hoped for -- because the
         # graph projection attributes observed access to it.
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
         return {"url": url, "method": "GET", "endpoint": node, "marker": probe["marker"],
-                "payload": probe["payload"], "parameter": parameter, "secret_headers": headers or {},
-                "identity": named if headers else None, "requested_identity": named}
+                "payload": probe["payload"], "probe_detail": probe["detail"], "parameter": parameter,
+                "secret_headers": headers or {}, "identity": named if headers else None,
+                "requested_identity": named}
 
     def _plan_sqli(self, hypothesis) -> dict:
         """A baseline and a quote-delimited true/false boolean pair against one query parameter.
 
-        As narrow as ``_plan_xss``: read-only endpoints only, no templated path, and only the
+        As narrow as ``_plan_parameter_probe``: read-only endpoints only, no templated path, and only the
         first alphabetical, non-sensitive, safely-named parameter. The baseline uses an ordinary
         value so the executor can later tell a genuine boolean differential apart from a
         parameter whose value always changes the response for reasons having nothing to do with
@@ -476,15 +506,16 @@ class PipelineExecutor:
         nonce = uuid.uuid4().hex[:10]
         manifest = {
             "request_id": f"pl-{nonce}-r", "method": plan["method"], "url": plan["url"],
-            "purpose": f"Authorized read-only reflection probe for hypothesis {hid[4:16]} "
-                       "(deterministic pipeline; inert marker element, no executing payload)",
+            "purpose": f"Authorized read-only {strategy.title.lower()} probe for hypothesis "
+                       f"{hid[4:16]} (deterministic pipeline; benign probe, no executing payload "
+                       "and no state change)",
             "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
             "max_response_bytes": 65536, "follow_redirects": False}
         try:
             pinned = [self._pin(manifest)]
             created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
                 "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
-                "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for reflected markup",
+                "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for {strategy.title}",
                 "completion_criteria": ["The probe was executed through the broker with evidence"],
                 "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
                 "active_testing": True, "request_files": pinned}]})
@@ -513,8 +544,13 @@ class PipelineExecutor:
                 "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
                 evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
 
+        # The probe's own description travels with the request; the resolver takes only the keys
+        # its spec names, and re-checks that the probe really was in the executed request, so a
+        # caller cannot describe a probe it did not send.
         request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
-                   "marker": plan["marker"], "evidence": {"request": refs[0], "response": refs[1]}}
+                   "marker": plan["marker"], "payload": plan["payload"],
+                   **dict(plan.get("probe_detail") or {}),
+                   "evidence": {"request": refs[0], "response": refs[1]}}
         try:
             record = self.engine.validate(request)
         except ValidationError as exc:
@@ -543,7 +579,7 @@ class PipelineExecutor:
             finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, refs)
         self._project(plan, result, None)
         self._close_task(task_id, subset, ok=True, evidence_refs=refs,
-                         summary=f"Reflection probe validated as {record.disposition}.")
+                         summary=f"{strategy.title} probe validated as {record.disposition}.")
         self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
                                                     "disposition": record.disposition, "task_id": task_id})
         return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": refs,

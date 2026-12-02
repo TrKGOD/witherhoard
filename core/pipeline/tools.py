@@ -17,6 +17,20 @@ BROKER_AUTHZ_COMPARE = "broker-authz-compare"
 BROKER_REFLECTION_PROBE = "broker-reflection-probe"
 BROKER_SQLI_PROBE = "broker-sqli-probe"
 BROKER_SSRF_PROBE = "broker-ssrf-probe"
+# One brokered read-only request each, judged by a class-specific deterministic oracle. These
+# three share one shape, so they are declared as data rather than as three near-identical
+# ToolDefinition literals; SQLi (a triple) and SSRF (a callback log) do not fit it and stay above.
+BROKER_PROBES = (
+    ("broker-redirect-probe", "Brokered redirect probe", "redirect_testing", "open_redirect",
+     "Sends one probe naming a reserved .invalid host without following redirects; the oracle "
+     "compares the response's Location hostname, never the header as a substring."),
+    ("broker-template-probe", "Brokered template-injection probe", "template_injection_testing", "ssti",
+     "Sends one arithmetic expression per template-engine family, fenced per family; the oracle "
+     "confirms only when the product replaces the expression."),
+    ("broker-traversal-probe", "Brokered traversal probe", "traversal_testing", "path_traversal",
+     "Sends one canonical ../ traversal read-only; the oracle confirms only on the target file's "
+     "content signature, and records the signature's name rather than the content."),
+)
 
 
 def _broker_spec(tool_id, name, description):
@@ -72,7 +86,15 @@ def broker_tool_definitions() -> list[ToolDefinition]:
         network="egress_allowlist", binary=None, adapter="broker-http", parser="passthrough",
         status="lab_tested", requires=("http_broker",),
         description="Orchestrates an operator-run callback listener already configured for the "
-                    "engagement; never stands up a listener itself.")]
+                    "engagement; never stands up a listener itself.")] + [
+        ToolDefinition(
+            tool_id=tool_id, name=name, category="validation", version="1",
+            capabilities=(capability,), spec=_broker_spec(tool_id, name, description),
+            vulnerability_classes=(vulnerability_class,), execution_profile="active_controlled",
+            state_changing=False, risk="medium", network="egress_allowlist", binary=None,
+            adapter="broker-http", parser="passthrough", status="lab_tested",
+            requires=("http_broker",), description=description)
+        for tool_id, name, capability, vulnerability_class, description in BROKER_PROBES]
 
 
 def build_pipeline_registry(*, include_catalog: bool = True) -> ToolRegistry:

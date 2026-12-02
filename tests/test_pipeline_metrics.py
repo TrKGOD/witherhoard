@@ -7,9 +7,13 @@ the same run measures true positives AND false positives instead of assuming eit
 * evidence completeness: every confirmed finding rests on a validation record whose evidence was
   resolved from the vault and still verifies by SHA-256;
 * redundancy: requests repeated within a run, and requests sent when a further cycle has nothing new;
-* coverage honesty: hypotheses with no automated executor are counted as not executed; the sqli and
-  xss hypotheses the discovered search form produces here have one, but this fixture has no sqli/xss
-  ground-truth switch, so they can only ever land on INCONCLUSIVE, never a true/false positive;
+* coverage honesty: a hypothesis with no automated executor is counted as not executed, and a
+  hypothesis the deterministic policy REFUSED is counted separately with its reason -- a test class
+  the engagement never authorized is a policy decision, not a missing capability. The sqli and xss
+  hypotheses the discovered search form produces here do have executors, but this fixture has no
+  sqli/xss ground-truth switch, so they can only ever land on INCONCLUSIVE, never a true/false
+  positive; the ssti hypothesis it also produces is refused, because `web-ssti` is not among this
+  engagement's allowed test classes;
 * cost: target requests, ledger executions and wall-clock time.
 
 These are properties of a four-scenario synthetic fixture covering two authorization classes. They show
@@ -17,7 +21,10 @@ the pipeline agrees with its ground truth there; they are NOT an estimate of det
 applications and say nothing about injection, XSS or SSRF detection quality -- only that the sqli and
 xss probes this fixture triggers run and are honestly judged as inconclusive rather than skipped.
 SSRF has no automated path to even an inconclusive result here: no endpoint's parameter name matches
-the url-fetch hints that gate the ssrf hypothesis.
+the url-fetch hints that gate the ssrf hypothesis. Open redirect, SSTI and path traversal are
+measured against their own ground truth in `tests/test_discovery_benchmark.py` and
+`scripts/run_discovery_benchmark.py`, not here: this fixture has no switch for them, so authorizing
+them here would add requests and no measurement.
 
 Run ``python -m tests.test_pipeline_metrics`` to print the measured table.
 """
@@ -78,9 +85,16 @@ class _MeasuredScenario:
         coverage = report["coverage"]["by_test_class"]
         hypotheses = sum(bucket["hypotheses"] for bucket in coverage.values())
         executed = sum(bucket["attempted"] for bucket in coverage.values())
-        not_executed = sorted(row["category"] for row in self.connection.execute(
-            "SELECT category FROM planner_hypotheses WHERE engagement_id=? AND executed=0",
-            (self.lab.engagement_id,)))
+        unexecuted = [dict(row) for row in self.connection.execute(
+            "SELECT category,test_class,status,status_reason FROM planner_hypotheses "
+            "WHERE engagement_id=? AND executed=0", (self.lab.engagement_id,))]
+        not_executed = sorted(row["category"] for row in unexecuted)
+        # A hypothesis the deterministic policy REFUSED is not a capability gap: the engagement's
+        # rules of engagement did not authorize that test class, and declining it is the correct
+        # outcome. Counting it as "no automated executor" would report a policy decision as a
+        # missing feature, so the two are measured separately and both are asserted below.
+        blocked = sorted((row["category"], row["status_reason"]) for row in unexecuted
+                         if row["status"] == "BLOCKED")
         metrics = {
             "scenario": self.scenario, "ground_truth_vulnerable": truth, "hypothesis_status": statuses,
             "true_positives": tp, "false_positives": fp, "false_negatives": fn, "true_negatives": tn,
@@ -89,7 +103,8 @@ class _MeasuredScenario:
             "validated_findings": len(findings),
             "findings_with_verified_evidence": complete,
             "hypotheses": hypotheses, "hypotheses_executed": executed,
-            "hypotheses_without_automated_executor": hypotheses - executed,
+            "hypotheses_refused_by_policy": blocked,
+            "hypotheses_without_automated_executor": hypotheses - executed - len(blocked),
             "categories_not_executed": not_executed,
             "target_requests_while_testing": len(testing_hits),
             "duplicate_requests_while_testing": len(testing_hits) - len(set(testing_hits)),
@@ -120,6 +135,13 @@ class _MeasuredScenario:
         self.assertEqual(metrics["hypotheses_executed"], 4, metrics)
         self.assertNotIn("sqli", metrics["categories_not_executed"], metrics)
         self.assertNotIn("xss", metrics["categories_not_executed"], metrics)
+        # The one hypothesis this fixture does NOT execute is the template-injection one, and it is
+        # the policy that stops it: `web-ssti` is not in this engagement's allowed_test_classes.
+        # That is the deterministic gate doing its job on a class the pipeline *can* execute, so it
+        # must be recorded as a refusal with its reason -- never silently dropped, and never
+        # counted as a missing capability.
+        self.assertEqual(metrics["hypotheses_refused_by_policy"],
+                         [("ssti", "test_class_not_allowed")], metrics)
 
 
 class PermissiveFixtureMetrics(_MeasuredScenario, PipelineBase):
