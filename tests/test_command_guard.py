@@ -308,6 +308,8 @@ class PublishingCommandTests(unittest.TestCase):
             ["git", "commit", "-F", ".local/commit-message.txt"],
             ["git", "checkout", "-b", "claude/x-y"],
             ["git", "push", "-u", "origin", "claude/x-y"],
+            ["git", "fetch", "origin", "claude/x-y"],
+            ["git", "merge", "--no-edit", "FETCH_HEAD"],
         ):
             with self.subTest(command=" ".join(command)):
                 self.assertIsNotNone(git_args(command))
@@ -394,6 +396,19 @@ class PublishingCommandTests(unittest.TestCase):
             ["git", "push", "-u", "origin", "main:main"],     # a refspec, not a branch
             ["git", "push", "-u", "origin", "-b"],
             ["git", "stash", "drop"],
+            # The rejected-push recovery is fetch + merge only: anything that could rewrite or
+            # discard history stays out, including the conveniences that wrap it.
+            ["git", "pull"],
+            ["git", "pull", "origin", "main"],
+            ["git", "rebase", "origin/main"],
+            ["git", "reset", "origin/main"],
+            ["git", "merge", "origin/main"],                  # not the FETCH_HEAD shape
+            ["git", "merge", "--no-edit", "main"],
+            ["git", "merge", "--squash", "FETCH_HEAD"],
+            ["git", "merge", "--no-edit", "FETCH_HEAD", "--strategy=ours"],
+            ["git", "fetch", "origin"],                       # must name the branch
+            ["git", "fetch", "upstream", "main"],             # a different remote
+            ["git", "fetch", "--all"],
             ["git", "update-ref", "refs/heads/main", "HEAD"],
             ["git", "symbolic-ref", "HEAD", "refs/heads/x"],
             ["git", "filter-branch"],

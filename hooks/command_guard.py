@@ -391,6 +391,14 @@ def git_args(argv):
     if rest[:2] == ("checkout", "-b") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]) \
             and rest[2].lower() not in _PROTECTED_BRANCHES:
         return {"kind": "checkout"}
+    # The documented recovery when a push is rejected because the remote has commits we lack:
+    # fetch and merge, never rebase and never force. A merge commit adds history; it cannot
+    # rewrite or discard any, which is why exactly these two shapes are permitted and
+    # `pull`, `rebase` and `reset` remain absent. The remote is pinned to `origin`.
+    if rest[:2] == ("fetch", "origin") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]):
+        return {"kind": "fetch"}
+    if rest == ("merge", "--no-edit", "FETCH_HEAD"):
+        return {"kind": "merge"}
     if rest[:1] == ("push",) and rest[1:3] == ("-u", "origin") and len(rest) == 4 \
             and _GIT_BRANCH.fullmatch(rest[3]) and rest[3].lower() not in _PROTECTED_BRANCHES:
         return {"kind": "push"}
