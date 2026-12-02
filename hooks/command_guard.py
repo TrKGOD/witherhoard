@@ -54,6 +54,13 @@ _GIT_READ_ONLY = frozenset({
 })
 # A branch name: no option-looking value, no refspec punctuation, no traversal.
 _GIT_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+# This hook's publishing allowance exists to let an agent commit and push its OWN new branch for a
+# human to open as a PR -- never to land a change directly on the integration branch. Nothing else
+# here checks which branch is currently out: `add`/`commit` stay local until pushed, so the target
+# of `push` (and, defensively, of `checkout -b`, in case this repository's default branch is ever
+# anything else) is the one place that must be refused by name, case-insensitively, regardless of
+# engagement state or of what the ambient checkout happened to be when the command ran.
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
 # Flags that would defeat a hook, a signature, a path restriction or the working tree. The exact
 # command shapes above are the real control -- nothing outside them is recognised at all -- so this
 # is defence in depth against a shape that looks right with a hostile flag inside it.
@@ -381,7 +388,8 @@ def git_args(argv):
     # that name exists git falls back to restoring a *path*, so `git checkout core/store.py` would
     # silently discard uncommitted work, and the hook cannot tell the two apart without resolving
     # refs itself.
-    if rest[:2] == ("checkout", "-b") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]):
+    if rest[:2] == ("checkout", "-b") and len(rest) == 3 and _GIT_BRANCH.fullmatch(rest[2]) \
+            and rest[2].lower() not in _PROTECTED_BRANCHES:
         return {"kind": "checkout"}
     # The documented recovery when a push is rejected because the remote has commits we lack:
     # fetch and merge, never rebase and never force. A merge commit adds history; it cannot
@@ -392,7 +400,7 @@ def git_args(argv):
     if rest == ("merge", "--no-edit", "FETCH_HEAD"):
         return {"kind": "merge"}
     if rest[:1] == ("push",) and rest[1:3] == ("-u", "origin") and len(rest) == 4 \
-            and _GIT_BRANCH.fullmatch(rest[3]):
+            and _GIT_BRANCH.fullmatch(rest[3]) and rest[3].lower() not in _PROTECTED_BRANCHES:
         return {"kind": "push"}
     return None
 

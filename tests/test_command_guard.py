@@ -325,6 +325,26 @@ class PublishingCommandTests(unittest.TestCase):
                 self.assertIsNone(git_args(command))
                 self.assertFalse(allowed_argv(command))
 
+    def test_push_or_branch_creation_cannot_target_main_or_master(self):
+        """Nothing here checks which branch is currently out, and `add`/`commit` stay local until
+        pushed -- so `push` (and, defensively, `checkout -b`) is the one place that must refuse the
+        integration branch by name, case-insensitively, even with no force flag and even with no
+        engagement active. Without this, an agent starting from the ambient `main` checkout could
+        `add -A`, `commit -F`, then `push -u origin main` as a clean fast-forward -- landing a
+        change directly on `main` without ever opening a PR for a human to review."""
+        for command in (
+            ["git", "push", "-u", "origin", "main"], ["git", "push", "-u", "origin", "Main"],
+            ["git", "push", "-u", "origin", "MASTER"], ["git", "push", "-u", "origin", "master"],
+            ["git", "checkout", "-b", "main"], ["git", "checkout", "-b", "Master"],
+        ):
+            with self.subTest(command=" ".join(command)):
+                self.assertIsNone(git_args(command))
+                self.assertFalse(allowed_argv(command))
+        # A differently-named branch is still fine: this is about the two protected names, not
+        # about disabling push/branch-creation generally.
+        self.assertIsNotNone(git_args(["git", "push", "-u", "origin", "claude/some-branch"]))
+        self.assertIsNotNone(git_args(["git", "checkout", "-b", "claude/some-branch"]))
+
     def test_a_linked_commit_message_file_is_refused(self):
         """The file's contents become a commit message and are then pushed, so a symlink at
         `.local` or at the file would copy whatever it points at into a published commit."""
