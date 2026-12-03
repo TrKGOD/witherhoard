@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased
+- **The SSRF marker is now tied to the executed request** (`core/validation_engine/resolver.py`,
+  `core/pipeline/executor.py`). A sweep of what every oracle trusts that its evidence does not
+  establish left one row outstanding: `_build_ssrf` was the only builder that did not call
+  `_sent()`. `callback_matched` is recomputed from the vaulted log's own bytes, so the log itself
+  could not be faked -- but the marker it is matched against was caller context and was never
+  compared with the request, so a callback genuinely earned by one probe could be presented as
+  evidence for a different hypothesis whose own request never carried that marker. `SPECS["ssrf"]`
+  now requires the `request` role, which the executor already vaulted and already refused to
+  validate without, and the builder checks the marker really was sent. Three tests cover it: the
+  misattribution is refused, a real probe still confirms, and dropping the request role fails
+  resolution rather than skipping the check.
 - **Two false-positive paths closed in the validation contract** (`core/validation_engine/
   resolver.py`, `core/validation_engine/oracles.py`). Found in the independent review pass, by
   asking what each oracle trusts that evidence does not establish. `EvidenceResolver` is documented

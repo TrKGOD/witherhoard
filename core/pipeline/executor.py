@@ -865,7 +865,7 @@ class PipelineExecutor:
                 "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
                 evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
 
-        evidence = {"response": refs[1]}
+        evidence = {"request": refs[0], "response": refs[1]}
         events_path = plan.get("callback_events_path")
         if events_path:
             callback_ref = None

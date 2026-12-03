@@ -57,7 +57,7 @@ SPECS = {
         "inline": ("response_body", "response_headers", "context", "execution_observation"),
         "context": ("marker",)},
     "ssrf": {
-        "roles": {"response": RESPONSE},
+        "roles": {"request": REQUEST, "response": RESPONSE},
         "optional": {"callback_log": OTHER},
         "inline": ("marker_reflected", "callback_matched", "callback_events"),
         "context": ("marker",)},
@@ -237,6 +237,10 @@ class EvidenceResolver:
 
     def _build_ssrf(self, loaded, context, facts):
         marker = str(context.get("marker", "")).strip()
+        # The marker is what a callback event is matched against, so it decides the verdict. It is
+        # caller context, so it is checked against the request that was actually executed: a
+        # callback earned by one probe must not be presentable as evidence for a different one.
+        self._sent(loaded, marker, what="callback marker")
         body = loaded["response"]["response_excerpt"] or ""
         # Absent entirely when no callback log was ever configured for this engagement; present
         # (possibly empty) once one is. Either way, re-checked here from the verified artifact's

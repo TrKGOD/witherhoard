@@ -51,6 +51,13 @@ class ChainBase(unittest.TestCase):
     def response(self, name, status=200, body="", headers=None, engagement="eng"):
         return capture_http_response(self.vault, engagement, name, status=status, body=body, headers=headers)
 
+    def ssrf_request(self, name, marker, engagement="eng"):
+        """The request ``_plan_ssrf`` really sends: the marker rides in an operator-run callback
+        URL, which is itself percent-encoded as a query parameter value."""
+        return capture_http_request(
+            self.vault, engagement, name,
+            url="https://app.local/fetch?url=https%3A%2F%2Fcb.operator.test%2Fhook%3Fwh%3D" + marker)
+
     def finding(self, fid="f1"):
         ev = self.vault.capture("eng", "http_exchange", fid + "-x.txt", b"synthetic " + fid.encode(),
                                 "recon-agent", redacted=True)
@@ -300,12 +307,12 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         marker = "a1b2c3d4e5f6a1b2c3d4"
         no_reflection = self.response("ssrf-r1", 200, "<p>queued</p>")
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": no_reflection}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q1", marker), "response": no_reflection}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
         self.assertEqual(record.evidence_requests[0]["kind"], "extend_observation_window")
         reflecting = self.response("ssrf-r2", 200, "<p>fetching " + marker + "</p>")
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": reflecting}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q2", marker), "response": reflecting}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
         self.assertEqual(record.evidence_requests[0]["kind"], "confirm_outbound_fetch")
 
@@ -315,7 +322,8 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         callback_log = capture_callback_log(self.vault, "eng", "ssrf-match-cb",
                                             events=[{"marker": marker, "source_ip": "203.0.113.9"}])
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": response, "callback_log": callback_log}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q3", marker),
+                                                      "response": response, "callback_log": callback_log}})
         self.assertEqual(record.disposition, SUPPORTED)
         self.assertIn("other", [d["evidence_type"] for d in record.evidence_hashes])
 
@@ -327,7 +335,8 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         callback_log = capture_callback_log(self.vault, "eng", "ssrf-nomatch-cb",
                                             events=[{"marker": "a-different-marker"}])
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": response, "callback_log": callback_log}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q4", marker),
+                                                      "response": response, "callback_log": callback_log}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
 
     def test_the_callback_log_role_must_carry_the_other_evidence_type(self):
@@ -336,7 +345,8 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         not_a_callback_log = self.response("ssrf-ty-wrong", 200, "x")
         with self.assertRaisesRegex(EvidenceResolutionError, "other"):
             self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                    "evidence": {"response": response, "callback_log": not_a_callback_log}})
+                                    "evidence": {"request": self.ssrf_request("ssrf-q5", marker),
+                                             "response": response, "callback_log": not_a_callback_log}})
 
 
 class ProbeContextIsTiedToTheExecutedRequestTests(ChainBase):
@@ -350,13 +360,55 @@ class ProbeContextIsTiedToTheExecutedRequestTests(ChainBase):
     `ExploitValidationEngine.validate`, which is the API this layer exists to make safe.
 
     The marker is the one value confirmed to have been in the executed request, so every trusted
-    value is now tied to it.
+    value is now tied to it -- and the marker itself, which ``ssrf`` alone used to take on trust,
+    is now checked for that class too.
     """
 
     def probe_request(self, name, marker, *, url=None, payload=None):
         return capture_http_request(
             self.vault, "eng", name,
             url=url or ("https://app.local/go?next=" + quote(payload or marker, safe="")))
+
+    # -- ssrf ----------------------------------------------------------------------------
+    def test_an_ssrf_marker_not_in_the_executed_request_is_refused(self):
+        """A callback genuinely earned by one probe must not confirm a different one.
+
+        ``callback_matched`` is recomputed from the vaulted log, so the log cannot be faked -- but
+        the marker it is matched against was caller context and was never compared with the
+        request. A caller could therefore present another probe's real callback as evidence for a
+        hypothesis whose own request never carried that marker.
+        """
+        earned, claimed = "a1b2c3d4e5f6a1b2c3d4", "ffffffffffffffffffff"
+        # the request that was really sent carried `claimed`; the callback log belongs to `earned`
+        sent = self.ssrf_request("ssrf-mis-req", claimed)
+        response = self.response("ssrf-mis-r", 200, "<p>queued</p>")
+        log = capture_callback_log(self.vault, "eng", "ssrf-mis-cb",
+                                   events=[{"marker": earned, "source_ip": "203.0.113.9"}])
+        with self.assertRaisesRegex(ValidationError, "callback marker"):
+            self.engine().validate({"vulnerability_class": "ssrf", "marker": earned,
+                                    "evidence": {"request": sent, "response": response,
+                                                 "callback_log": log}})
+
+    def test_an_ssrf_marker_that_was_sent_still_confirms(self):
+        """The positive control for the check above: nothing about a real probe changed."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        log = capture_callback_log(self.vault, "eng", "ssrf-ok-cb", events=[{"marker": marker}])
+        record = self.engine().validate({
+            "vulnerability_class": "ssrf", "marker": marker,
+            "evidence": {"request": self.ssrf_request("ssrf-ok-req", marker),
+                         "response": self.response("ssrf-ok-r", 200, "<p>queued</p>"),
+                         "callback_log": log}})
+        self.assertEqual(record.disposition, SUPPORTED)
+
+    def test_the_ssrf_request_role_is_required_so_the_marker_can_be_checked(self):
+        """Dropping the request is not a way around the check -- resolution fails without it."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        log = capture_callback_log(self.vault, "eng", "ssrf-norole-cb", events=[{"marker": marker}])
+        with self.assertRaisesRegex(ValidationError, r"missing: \['request'\]"):
+            self.engine().validate({
+                "vulnerability_class": "ssrf", "marker": marker,
+                "evidence": {"response": self.response("ssrf-norole-r", 200, "x"),
+                             "callback_log": log}})
 
     # -- open redirect -------------------------------------------------------------------
     def test_a_redirect_probe_host_not_carrying_the_marker_is_refused(self):
