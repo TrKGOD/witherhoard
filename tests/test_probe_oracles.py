@@ -21,6 +21,40 @@ from core.validation_engine.oracles import OracleError, open_redirect, path_trav
 APP = "https://app.local/go?next=x"
 
 
+class TraversalTruncationTests(unittest.TestCase):
+    """A body the oracle only partly saw cannot support a confident refutation."""
+
+    def judge(self, body, *, truncated, payload="../../../../../../etc/passwd"):
+        return path_traversal({"target": "unix_passwd", "payload": payload,
+                               "response_body": body, "response_body_truncated": truncated,
+                               "status_code": 200})
+
+    def test_an_echoed_path_in_a_truncated_body_is_inconclusive_not_refuted(self):
+        """The echo is visible, the rest of the body is not: disclosure is not ruled out.
+
+        An application can report the path it was given and still disclose the file lower down,
+        past the broker's size limit. Refuting on the echo alone would be a confident answer about
+        bytes the oracle never saw.
+        """
+        payload = "../../../../../../etc/passwd"
+        result = self.judge(f"Could not open requested file: {payload}", truncated=True)
+        self.assertEqual(result["disposition"], INCONCLUSIVE)
+        self.assertTrue(result["comparison"]["payload_echoed"])
+        self.assertTrue(result["comparison"]["response_truncated"])
+        self.assertTrue(result["evidence_requests"],
+                        "the operator must be told to retest with a complete response")
+
+    def test_an_echoed_path_in_a_complete_body_is_refuted(self):
+        payload = "../../../../../../etc/passwd"
+        result = self.judge(f"Could not open requested file: {payload}", truncated=False)
+        self.assertEqual(result["disposition"], REFUTED)
+
+    def test_a_signature_in_a_truncated_body_still_confirms(self):
+        """Truncation never downgrades evidence the oracle did see."""
+        result = self.judge("root:x:0:0:lab:/root:/bin/sh", truncated=True)
+        self.assertEqual(result["disposition"], SUPPORTED)
+
+
 class ProbeConstructionTests(unittest.TestCase):
     def test_markers_are_unique_and_transport_stable(self):
         markers = {new_marker() for _ in range(50)}
@@ -130,6 +164,30 @@ class OpenRedirectOracleTests(unittest.TestCase):
     def test_a_marker_is_required(self):
         with self.assertRaises(OracleError):
             open_redirect({"status_code": 302, "response_headers": {}})
+
+
+    def test_a_hostname_the_application_built_around_the_marker_is_not_a_confirmation(self):
+        """Partial influence over a hostname is not a redirect to a host the attacker chose.
+
+        ``https://wh….invalid.cdn.example.com/`` contains the marker in its hostname, but it
+        resolves under the application's own domain. Confirming on "the marker is in the host"
+        would call this an open redirect; only equality with the probe's host does not.
+        """
+        marker = "wh0123456789"
+        result = self.judge(302, f"https://{marker}.invalid.cdn.example.com/x", marker=marker)
+        self.assertEqual(result["disposition"], INCONCLUSIVE)
+        self.assertEqual(result["comparison"]["redirect_host"],
+                         f"{marker}.invalid.cdn.example.com")
+        self.assertNotEqual(result["comparison"]["redirect_host"],
+                            result["comparison"]["probe_host"])
+        self.assertTrue(result["evidence_requests"], "a second probe host is the way to decide it")
+
+    def test_the_probes_own_host_is_the_only_confirmation(self):
+        marker = "wh0123456789"
+        result = self.judge(302, f"https://{marker}.invalid/cb", marker=marker)
+        self.assertEqual(result["disposition"], SUPPORTED)
+        self.assertEqual(result["comparison"]["redirect_host"],
+                         result["comparison"]["probe_host"])
 
 
 class SstiOracleTests(unittest.TestCase):

@@ -15,12 +15,15 @@ interpretation:
 import json
 import unittest
 
-from core.benchmark.discovery import (GROUND_TRUTH, ROUTES, format_report,
-                                      run_discovery_benchmark)
+from core.benchmark.discovery import (GROUND_TRUTH, ROUTES, ClassResult,
+                                      browser_execution_driver, format_report, lab_origin_scope,
+                                      route_of, run_discovery_benchmark)
 from core.benchmark.scenarios import ALLOWED_TEST_CLASSES
-from core.benchmark.vulnerable_lab import VulnerableLabHandler
+from core.benchmark.vulnerable_lab import (SCORED_CLASSES, TRAPS, VULNERABLE_CLASSES,
+                                           VulnerableLabHandler)
 from core.planner import PlannerBudget
 from tests.lab import LabEngagement
+from tests.support import require_browser_or_skip
 
 
 class DiscoveryBenchmarkTests(unittest.TestCase):
@@ -108,6 +111,37 @@ class DiscoveryBenchmarkTests(unittest.TestCase):
         self.assertGreater(coverage["routes_tested"], 0)
         self.assertLessEqual(coverage["routes_tested"], coverage["routes_registered"])
 
+    def test_every_registered_route_is_actually_reached(self):
+        """Measured against the live pipeline, not against a constructed label.
+
+        Route derivation is shared by scoring and coverage, so a rewrite that places labels
+        incorrectly scores nothing while still looking plausible in isolation. This is the
+        assertion that catches it: all twelve routes get a terminal status in a real run.
+        """
+        coverage = self.report["coverage"]
+        self.assertEqual(coverage["untested_routes"], [], coverage)
+        self.assertEqual(coverage["routes_tested"], len(ROUTES), coverage)
+        self.assertEqual(coverage["route_coverage"], 1.0, coverage)
+
+    def test_no_confirmation_falls_outside_the_ground_truth(self):
+        """The answer sheet must cover every cell a confirmation can land in.
+
+        A SUPPORTED verdict on an undeclared (class, route) is scored as neither a hit nor a false
+        positive, so precision would be measured over part of the surface only. ``/render``
+        reflects its parameter unescaped as well as evaluating it, and a browser-confirmed XSS
+        finding there used to land in exactly that blind spot.
+        """
+        self.assertEqual(self.report["unscored_confirmations"], [],
+                         "a class confirmed on a route the ground truth does not declare")
+
+    def test_every_scored_case_was_placed_on_a_known_route(self):
+        """No class may score zero cases: that is what an unplaceable label looks like."""
+        for item in self.report["per_class"]:
+            with self.subTest(category=item["category"]):
+                self.assertGreater(item["cases"], 0,
+                                   "a class with no cases means its rows were never matched to "
+                                   "the lab's ground truth")
+
     def test_undefined_metrics_are_none_rather_than_a_flattering_number(self):
         for item in self.report["per_class"]:
             with self.subTest(category=item["category"]):
@@ -134,6 +168,34 @@ class DiscoveryBenchmarkTests(unittest.TestCase):
 class LabGroundTruthTests(unittest.TestCase):
     """The lab itself must be what it claims: every route declared, every trap really a trap."""
 
+    def test_the_ground_truth_is_exhaustive_over_classes_and_routes(self):
+        """Every scored class is declared for every route -- no undeclared cells."""
+        self.assertEqual(set(VULNERABLE_CLASSES), set(ROUTES),
+                         "every registered route needs a ground-truth row")
+        for category in SCORED_CLASSES:
+            for route in ROUTES:
+                with self.subTest(category=category, route=route):
+                    self.assertIn((category, route), GROUND_TRUTH)
+        self.assertEqual(len(GROUND_TRUTH), len(SCORED_CLASSES) * len(ROUTES))
+
+    def test_each_declared_defect_names_a_class_this_lab_scores(self):
+        for route, present in VULNERABLE_CLASSES.items():
+            for category in present:
+                with self.subTest(route=route, category=category):
+                    self.assertIn(category, SCORED_CLASSES)
+                    self.assertEqual(GROUND_TRUTH[(category, route)], "SUPPORTED")
+
+    def test_every_trap_is_declared_safe_for_the_class_it_baits(self):
+        for route, category in TRAPS.items():
+            with self.subTest(route=route, category=category):
+                self.assertIn(route, ROUTES)
+                self.assertEqual(GROUND_TRUTH[(category, route)], "REFUTED",
+                                 "a trap that is declared vulnerable is not a trap")
+
+    def test_a_route_may_carry_more_than_one_real_defect(self):
+        """``/render`` both evaluates its parameter and injects it unescaped."""
+        self.assertEqual(set(VULNERABLE_CLASSES["/render"]), {"ssti", "xss"})
+
     def test_every_ground_truth_route_exists_in_the_route_table(self):
         for (_category, route) in GROUND_TRUTH:
             with self.subTest(route=route):
@@ -156,3 +218,196 @@ class LabGroundTruthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrowserDiscoveryBenchmarkTests(unittest.TestCase):
+    """The same benchmark with a REAL headless Chromium, which is what xss needs to be measurable.
+
+    Without an execution driver the xss class cannot reach SUPPORTED at all -- surviving markup is
+    not proof that it executes -- so its recall is 0.000 and that number says nothing about the
+    detector. Here the browser observes the DOM, so reflected XSS is scored like every other
+    class, and the lab's JSON trap (`/trap/echo`, unencoded reflection a browser never parses as
+    markup) has to survive it.
+
+    ``require_browser_or_skip`` launches a browser rather than importing the package: the
+    ``compatibility`` CI jobs install Playwright WITHOUT a Chromium binary and skip here, while the
+    ``test`` job installs Chromium and sets ``WITHERHOARD_REQUIRE_BROWSER=1``, where a missing
+    browser raises instead of skipping -- so "the browser benchmark did not run" cannot be reported
+    as green.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        require_browser_or_skip()
+        cls.lab = LabEngagement(VulnerableLabHandler,
+                                allowed_classes=list(ALLOWED_TEST_CLASSES)).open()
+        cls.driver = None
+        try:
+            cls.driver = browser_execution_driver(cls.lab.server.origin)
+            if cls.driver is None:                  # probed usable above, so this is a real fault
+                raise AssertionError("a browser launched for the probe but not for the benchmark")
+            cls.report = run_discovery_benchmark(
+                cls.lab, execution_driver=cls.driver,
+                budget=PlannerBudget(max_cycles=6, max_tasks=200, select_per_cycle=40))
+        except Exception:
+            if cls.driver is not None:
+                cls.driver.close()
+            cls.lab.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.driver.close()
+        cls.lab.close()
+
+    def results(self):
+        return {item["category"]: item for item in self.report["per_class"]}
+
+    def test_the_report_records_that_a_real_browser_was_used(self):
+        self.assertTrue(self.report["browser_execution"],
+                        "the xss numbers are only readable when the run says it had a browser")
+        self.assertIn("real Chromium", format_report(self.report))
+
+    def test_reflected_xss_is_confirmed_by_an_observed_execution(self):
+        xss = self.results()["xss"]
+        self.assertEqual(xss["false_positives"], 0, xss)
+        self.assertGreaterEqual(xss["true_positives"], 1,
+                                "with a browser, a real reflected-XSS route must be confirmed")
+        self.assertEqual(xss["recall"], 1.0, xss)
+        self.assertEqual(xss["precision"], 1.0, xss)
+
+    def test_both_unescaped_reflection_routes_are_confirmed(self):
+        """``/echo`` and ``/render`` both inject the parameter unescaped into an HTML body."""
+        rows = {route_of(row["target_label"], self.report["origin"]): row["status"]
+                for row in self.lab.workflow.store.connection.execute(
+                    "SELECT target_label,status FROM planner_hypotheses "
+                    "WHERE engagement_id=? AND category='xss'", (self.lab.engagement_id,))}
+        for route in ("/echo", "/render"):
+            with self.subTest(route=route):
+                self.assertEqual(rows.get(route), "SUPPORTED", rows)
+
+    def test_the_json_trap_survives_a_real_browser(self):
+        """`/trap/echo` reflects unencoded into a JSON body: a browser must not execute it."""
+        self.assertEqual(GROUND_TRUTH[("xss", "/trap/echo")], "REFUTED")
+        rows = {route_of(row["target_label"], self.report["origin"]): row["status"]
+                for row in self.lab.workflow.store.connection.execute(
+                    "SELECT target_label,status FROM planner_hypotheses "
+                    "WHERE engagement_id=? AND category='xss'", (self.lab.engagement_id,))}
+        self.assertNotEqual(rows.get("/trap/echo"), "SUPPORTED",
+                            "unencoded reflection into JSON is not an executable sink")
+
+    def test_no_class_reports_a_false_positive_with_a_browser_in_the_loop(self):
+        for category, item in self.results().items():
+            with self.subTest(category=category):
+                self.assertEqual(item["false_positives"], 0, item)
+        self.assertEqual(self.report["overall"]["false_positives"], 0)
+
+    def test_no_confirmation_falls_outside_the_ground_truth(self):
+        self.assertEqual(self.report["unscored_confirmations"], [],
+                         "a browser-confirmed finding landed on an undeclared ground-truth cell")
+
+    def test_every_browser_navigation_was_confined_to_the_lab(self):
+        """The driver's scope guard is the broker's allowlist, narrowed to one loopback port."""
+        scope = lab_origin_scope(self.report["origin"])
+        self.assertTrue(scope.allows(self.report["origin"] + "/echo?q=1"))
+        for outside in ("http://127.0.0.1:1/x", "http://example.com/", "file:///etc/passwd",
+                        "http://169.254.169.254/latest/meta-data/"):
+            with self.subTest(url=outside):
+                self.assertFalse(scope.allows(outside))
+
+
+class RouteDerivationTests(unittest.TestCase):
+    """The rule that turns a hypothesis's target label into a lab route.
+
+    Scoring and coverage used to derive the route two different ways, and the coverage one matched
+    by SUFFIX. Four of the twelve registered routes are a suffix of another: ``/go`` of
+    ``/safe/go``; ``/render`` of ``/safe/render`` and ``/trap/render``; ``/download`` of
+    ``/safe/download``; ``/echo`` of ``/safe/echo`` and ``/trap/echo``. A run that tested only the
+    ``/safe/*`` and ``/trap/*`` variants therefore reported their base routes as covered too, and
+    route coverage could be overstated by four of twelve. These tests pin the exact rule.
+    """
+    ORIGIN = "http://127.0.0.1:9999"
+
+    def labels(self, route):
+        """Every label shape a hypothesis row is observed to carry for one route.
+
+        The BARE PATH is the shape `register_surface` actually produces, and testing only the
+        absolute shape is how a rewrite of this function passed its unit tests while scoring
+        nothing at all against the live pipeline. All three shapes are pinned here.
+        """
+        return [route, f"GET {route}", f"GET {self.ORIGIN}{route}?p", f"{self.ORIGIN}{route}"]
+
+    def test_a_route_is_derived_exactly_and_not_by_suffix(self):
+        for label in self.labels("/safe/go"):
+            with self.subTest(label=label):
+                self.assertEqual(route_of(label, self.ORIGIN), "/safe/go")
+        for label in self.labels("/go"):
+            with self.subTest(label=label):
+                self.assertEqual(route_of(label, self.ORIGIN), "/go")
+
+    def test_testing_a_safe_variant_does_not_mark_its_base_route_covered(self):
+        """The regression itself: ``/safe/go`` must not satisfy ``/go``."""
+        for label in self.labels("/safe/go"):
+            with self.subTest(label=label):
+                derived = route_of(label, self.ORIGIN)
+                self.assertNotEqual(derived, "/go")
+                # The coverage set is exact membership, so only /safe/go is covered.
+                self.assertEqual({derived} & set(ROUTES), {"/safe/go"})
+
+    def test_every_route_that_is_a_suffix_of_another_is_distinguished(self):
+        suffixes = [(short, long) for short in ROUTES for long in ROUTES
+                    if short != long and long.endswith(short)]
+        self.assertTrue(suffixes, "the lab must keep routes that would expose a suffix match")
+        for short, long in suffixes:
+            for label in self.labels(long):
+                with self.subTest(short=short, long=long, label=label):
+                    self.assertEqual(route_of(label, self.ORIGIN), long)
+
+    def test_every_registered_route_round_trips_in_every_label_shape(self):
+        for route in ROUTES:
+            for label in self.labels(route):
+                with self.subTest(route=route, label=label):
+                    self.assertEqual(route_of(label, self.ORIGIN), route)
+
+    def test_a_label_from_another_origin_is_not_a_route_of_this_lab(self):
+        self.assertEqual(route_of("GET http://elsewhere.invalid/go?next", self.ORIGIN), "")
+        self.assertEqual(route_of("http://elsewhere.invalid/go", self.ORIGIN), "")
+
+    def test_a_label_that_is_not_a_route_at_all_is_rejected(self):
+        for label in ("", "   ", None, "relative/path", "identity:alice"):
+            with self.subTest(label=label):
+                self.assertEqual(route_of(label, self.ORIGIN), "")
+
+    def test_a_query_or_fragment_is_not_part_of_the_route(self):
+        self.assertEqual(route_of("/render?greeting=x", self.ORIGIN), "/render")
+        self.assertEqual(route_of("/render#frag", self.ORIGIN), "/render")
+
+
+class RecallAccountingTests(unittest.TestCase):
+    """A real vulnerability that was never attempted is still a miss."""
+
+    def test_an_unattempted_real_vulnerability_counts_against_recall(self):
+        result = ClassResult("ssti")
+        result.true_positives = 1
+        result.not_executed = 1
+        result.not_executed_on_real = 1
+        result.false_negatives = 1
+        metrics = result.metrics()
+        self.assertEqual(metrics["recall"], 0.5,
+                         "recall must be computed over every real case, attempted or not")
+        self.assertEqual(metrics["not_executed_on_real"], 1,
+                         "and the reason must be reported separately from a wrong answer")
+
+    def test_f1_is_defined_when_precision_is_measured_as_zero(self):
+        result = ClassResult("open_redirect")
+        result.false_positives = 1          # precision 0.0, measured
+        result.false_negatives = 1          # recall 0.0, measured
+        metrics = result.metrics()
+        self.assertEqual(metrics["precision"], 0.0)
+        self.assertIsNone(metrics["f1"], "0/0 leaves F1 genuinely undefined")
+
+    def test_a_metric_with_no_cases_is_undefined_rather_than_zero(self):
+        metrics = ClassResult("path_traversal").metrics()
+        self.assertIsNone(metrics["precision"])
+        self.assertIsNone(metrics["recall"])
+        self.assertIsNone(metrics["f1"])

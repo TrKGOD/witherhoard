@@ -26,19 +26,56 @@ import json
 import time
 from dataclasses import dataclass, field
 
+from urllib.parse import urlsplit
+
 from core.benchmark.vulnerable_lab import GROUND_TRUTH, ROUTES, VulnerableLabHandler
+from core.browser.scope import OriginScope
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory
 from core.planner import PlannerBudget
-from core.planner.hypothesis import HypothesisStore
 
 # The classes this benchmark scores. Each needs lab routes in GROUND_TRUTH.
 SCORED_CATEGORIES = ("open_redirect", "ssti", "path_traversal", "xss")
 
 
+#: A hypothesis row counts as *tested* only with one of these terminal statuses. A row the policy
+#: refused, or one never selected, is not coverage.
+_TESTED = ("SUPPORTED", "REFUTED", "INCONCLUSIVE")
+
+
 def _ratio(numerator: int, denominator: int):
     """``None`` when undefined. A precision of 0.0 and an undefined precision are different facts."""
     return None if denominator == 0 else round(numerator / denominator, 4)
+
+
+def route_of(target_label: str, origin: str) -> str:
+    """The lab route a hypothesis row targets, or ``""`` when the label is not one of its routes.
+
+    One rule, used by both the scoring loop and the coverage count. They had two, and the coverage
+    one matched by SUFFIX: ``"/safe/go".endswith("/go")`` is true, so testing ``/safe/go`` alone
+    reported ``/go`` as covered too -- and ``/go``, ``/render``, ``/download`` and ``/echo`` are
+    each a suffix of another registered route. Route coverage could therefore be overstated by
+    four routes out of twelve. Deriving the route exactly, once, is what makes the number mean
+    what it says.
+
+    A hypothesis's ``target_label`` is the endpoint node's label, which is the bare path
+    (``/safe/echo``) for a surface registered by :func:`register_surface`. An absolute form
+    (``GET https://host:port/safe/echo?q``) is accepted too, and an absolute URL on some *other*
+    origin is rejected rather than silently scored against this lab's ground truth.
+    """
+    label = str(target_label or "").strip()
+    if not label:
+        return ""
+    method, _, remainder = label.partition(" ")
+    if method.isupper() and method.isalpha() and remainder.strip():
+        label = remainder.strip()                       # "GET /echo" -> "/echo"
+    if "://" in label:
+        if not origin or not label.startswith(origin):
+            return ""                                   # an absolute URL on a different origin
+        label = label[len(origin):]
+    elif not label.startswith("/"):
+        return ""                                       # neither a path nor a URL we can place
+    return label.split("?")[0].split("#")[0] or "/"
 
 
 @dataclass
@@ -55,6 +92,7 @@ class ClassResult:
     # second is an honest one, so they are never merged into a single number here.
     refuted_real: int = 0
     inconclusive_on_real: int = 0
+    not_executed_on_real: int = 0
     errors: list = field(default_factory=list)
 
     @property
@@ -75,10 +113,46 @@ class ClassResult:
             "not_executed": self.not_executed, "cases": self.scored,
             "refuted_real": self.refuted_real,
             "inconclusive_on_real": self.inconclusive_on_real,
+            "not_executed_on_real": self.not_executed_on_real,
             "precision": precision, "recall": recall, "f1": f1,
             "inconclusive_rate": _ratio(self.inconclusive, self.scored),
             "errors": list(self.errors),
         }
+
+
+def lab_origin_scope(origin: str) -> OriginScope:
+    """The browser's scope guard, confined to the lab's own loopback host and ephemeral port.
+
+    The same allowlist shape the HTTP broker enforces, so an escalated browser navigation cannot
+    reach anything the brokered request could not. ``allowed_http_ports`` is load-bearing: the lab
+    binds an ephemeral port and the guard refuses a port it was not explicitly given.
+    """
+    parsed = urlsplit(origin)
+    return OriginScope({"allowed_domains": [], "allowed_ips": [parsed.hostname],
+                        "allowed_cidrs": [], "allowed_http_ports": [parsed.port],
+                        "excluded_assets": [], "allowed_applications": []},
+                       [parsed.hostname])
+
+
+def browser_execution_driver(origin: str):
+    """A real headless Chromium driver scoped to ``origin``, or ``None`` when none can launch.
+
+    Confirming reflected XSS needs an observed execution, so without this the xss class can only
+    ever reach INCONCLUSIVE. The benchmark is never handed a test double in its place: a fabricated
+    execution observation is exactly the mocked result this benchmark exists to avoid, so the
+    honest outcome of "no browser here" is a recall of 0.000 for xss and a note saying why.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+    try:
+        with sync_playwright() as playwright:
+            playwright.chromium.launch(headless=True).close()
+    except Exception:                                   # noqa: BLE001 - no usable browser binary
+        return None
+    from core.browser.playwright_driver import PlaywrightExecutionDriver
+    return PlaywrightExecutionDriver(lab_origin_scope(origin))
 
 
 def register_surface(ingestor: GraphIngestor, origin: str, routes=None) -> dict:
@@ -122,7 +196,6 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
             break
 
     results = {category: ClassResult(category) for category in categories}
-    store = HypothesisStore(connection, lab.engagement_id)
     rows = [dict(row) for row in connection.execute(
         "SELECT * FROM planner_hypotheses WHERE engagement_id=?", (lab.engagement_id,))]
     origin = lab.server.origin
@@ -130,12 +203,11 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
         category = row["category"]
         if category not in results:
             continue
-        label = str(row.get("target_label") or "")
-        route = label.split(origin, 1)[1] if origin in label else label
-        route = route.split("?")[0]
+        route = route_of(row.get("target_label"), origin)
         truth = GROUND_TRUTH.get((category, route))
         if truth is None:
             continue                               # not a scored row for this class
+
         result, status = results[category], str(row.get("status") or "")
         if status == "SUPPORTED":
             if truth == "SUPPORTED":
@@ -162,17 +234,31 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
                 result.false_negatives += 1
         else:
             result.not_executed += 1
+            if truth == "SUPPORTED":
+                # Never attempted, so never found. Counted against recall like any other miss --
+                # otherwise a class that is simply not reached would report a flattering recall
+                # over the handful of cases it did attempt -- and reported separately, because the
+                # fix is "make it executable", not "make the oracle better".
+                result.not_executed_on_real += 1
+                result.false_negatives += 1
+
+    # A SUPPORTED verdict on a (class, route) the answer sheet does not declare is neither scored
+    # as a hit nor as a false positive -- it is simply invisible, and precision is then measured
+    # over less than the whole surface. Report every one so the gap is a visible number rather
+    # than a silent omission; `tests/test_discovery_benchmark.py` requires it to be empty.
+    unscored_confirmations = sorted(
+        {(str(row["category"]), route_of(row.get("target_label"), origin)) for row in rows
+         if str(row.get("status")) == "SUPPORTED"
+         and route_of(row.get("target_label"), origin) in ROUTES
+         and (str(row["category"]), route_of(row.get("target_label"), origin)) not in GROUND_TRUTH})
 
     findings = [dict(row) for row in connection.execute(
         "SELECT finding_id,status,title FROM findings WHERE engagement_id=?", (lab.engagement_id,))]
     requests = connection.execute(
         "SELECT COUNT(*) c FROM active_request_log WHERE engagement_id=?",
         (lab.engagement_id,)).fetchone()["c"]
-    tested_routes = {
-        route for route in ROUTES
-        if any(str(row.get("target_label") or "").split("?")[0].endswith(route)
-               and str(row.get("status")) in ("SUPPORTED", "REFUTED", "INCONCLUSIVE")
-               for row in rows)}
+    tested_routes = {route_of(row.get("target_label"), origin) for row in rows
+                     if str(row.get("status")) in _TESTED} & set(ROUTES)
 
     per_class = [results[category].metrics() for category in categories]
     totals = {key: sum(item[key] for item in per_class) for key in
@@ -183,15 +269,23 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
     overall_recall = _ratio(totals["true_positives"],
                             totals["true_positives"] + totals["false_negatives"])
     overall_f1 = None
-    if overall_precision and overall_recall and (overall_precision + overall_recall) > 0:
+    # `is not None`, never truthiness: a precision of 0.0 is a measured fact and F1 is defined
+    # there (it is 0.0). Only a zero denominator leaves it undefined.
+    if (overall_precision is not None and overall_recall is not None
+            and (overall_precision + overall_recall) > 0):
         overall_f1 = round(2 * overall_precision * overall_recall / (overall_precision + overall_recall), 4)
     return {
         "lab": "synthetic-vulnerable-lab-v1",
         "origin": origin,
+        # Load-bearing for reading the xss row: without an execution driver that class cannot
+        # reach SUPPORTED at all, so its recall is a property of this run's configuration and not
+        # of the detector.
+        "browser_execution": execution_driver is not None,
         "per_class": per_class,
         "overall": {**totals, "precision": overall_precision, "recall": overall_recall,
                     "f1": overall_f1,
                     "inconclusive_rate": _ratio(totals["inconclusive"], totals["cases"])},
+        "unscored_confirmations": [list(item) for item in unscored_confirmations],
         "coverage": {"routes_registered": len(ROUTES), "routes_tested": len(tested_routes),
                      "route_coverage": _ratio(len(tested_routes), len(ROUTES)),
                      "untested_routes": sorted(set(ROUTES) - tested_routes)},
@@ -229,9 +323,16 @@ def format_report(report: dict) -> str:
               f"findings         : {report['findings']['validated']} validated "
               f"of {report['findings']['total']}",
               f"requests sent    : {report['requests_sent']}",
+              f"browser execution: {'real Chromium' if report.get('browser_execution') else 'NONE'}"
+              + ("" if report.get("browser_execution") else
+                 "  (xss cannot reach SUPPORTED without it)"),
               f"runtime          : {report['runtime_seconds']}s"]
     if coverage["untested_routes"]:
         lines.append("untested routes  : " + ", ".join(coverage["untested_routes"]))
+    if report.get("unscored_confirmations"):
+        lines += ["", "CONFIRMED but not in the ground truth (the answer sheet is incomplete, so "
+                  "these are scored as neither a hit nor a false positive):"]
+        lines += [f"  {category:<16} {route}" for category, route in report["unscored_confirmations"]]
     errors = [(item["category"], error) for item in report["per_class"] for error in item["errors"]]
     if errors:
         lines += ["", "disagreements with ground truth:"]
@@ -241,4 +342,5 @@ def format_report(report: dict) -> str:
 
 
 __all__ = ["GROUND_TRUTH", "ROUTES", "VulnerableLabHandler", "SCORED_CATEGORIES", "ClassResult",
-           "format_report", "register_surface", "run_discovery_benchmark"]
+           "browser_execution_driver", "format_report", "lab_origin_scope", "register_surface",
+           "route_of", "run_discovery_benchmark"]

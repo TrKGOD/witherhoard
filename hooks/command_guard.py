@@ -332,7 +332,7 @@ def _qa_benchmark_flags(flags) -> bool:
                 index += 1
             if index == start:
                 return False
-        elif flag == "--fail-on-false-positive":
+        elif flag in ("--fail-on-false-positive", "--browser", "--require-browser"):
             index += 1
         else:
             return False

@@ -6,7 +6,9 @@ cannot be run. This is the alternative the brief allows: a local application bui
 vulnerability classes, with the answer written down next to it, so precision and recall are
 measured against a known truth rather than against the pipeline's own opinion.
 
-Every route is one of three things, and :data:`GROUND_TRUTH` says which:
+:data:`GROUND_TRUTH` declares every (scored class, route) pair -- not just the pair each route was
+built for -- because a cell left undeclared is a cell where neither a hit nor a false positive can
+be seen. Every route is one of three things:
 
 * **vulnerable** — the class really is present and a correct tester must confirm it;
 * **safe** — the same shape, correctly defended, and a correct tester must refute it;
@@ -21,6 +23,9 @@ Every route is one of three things, and :data:`GROUND_TRUTH` says which:
     confirms a traversal that did not read anything;
   - ``/trap/echo`` reflects input unencoded into a JSON body, where no markup can execute.
 
+A route can carry more than one real defect: ``/render`` both evaluates its parameter as a template
+and injects it unescaped, so it is declared vulnerable to **both** SSTI and XSS.
+
 Nothing here is reachable from outside the loopback interface, and the "files" it serves are
 fixtures in this module -- the lab never reads the host's real ``/etc/passwd``.
 """
@@ -33,22 +38,48 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from core.probes import SSTI_PRODUCT
 
+# The classes this lab is scored for. Every (class, route) pair below is declared, so a
+# confirmation can never land on a cell the answer sheet does not cover.
+SCORED_CLASSES = ("open_redirect", "ssti", "path_traversal", "xss")
+
+# Which classes are REALLY present on each route -- read off the handler below, one entry per
+# route, and every class not listed for a route is really absent there. This is the answer sheet,
+# and it is deliberately exhaustive: an earlier version declared only the three cells each class
+# cared about, which left `/render` undeclared for xss even though it reflects its parameter
+# unescaped. A real, browser-confirmed cross-site scripting finding there was therefore scored as
+# nothing at all -- and, worse, a FALSE positive on any of the other undeclared cells would have
+# been invisible in the same way, leaving precision measured over a quarter of the surface.
+VULNERABLE_CLASSES = {
+    # redirect routes: no body is returned at all, so nothing else can be present
+    "/go":             ("open_redirect",),   # Location is taken from the parameter unchecked
+    "/safe/go":        (),                   # only a same-origin path is accepted
+    "/trap/redirect":  (),                   # the URL is echoed INSIDE a same-origin Location
+    # render routes
+    "/render":         ("ssti", "xss"),      # the value is evaluated AND injected unescaped
+    "/safe/render":    (),                   # escaped, never evaluated
+    "/trap/render":    (),                   # the product is page content; the value is escaped
+    # download routes: text/plain, and the value is never reflected except by the trap
+    "/download":       ("path_traversal",),  # traversal reaches the fixture
+    "/safe/download":  (),                   # basename looked up in an allowlist
+    "/trap/file":      (),                   # the refused path echoed back, as text/plain
+    # echo routes
+    "/echo":           ("xss",),             # reflected unescaped into an HTML body
+    "/safe/echo":      (),                   # escaped
+    "/trap/echo":      (),                   # unencoded, but into a JSON body no browser parses
+}
+
+# The routes shaped exactly like a finding that are not one. These are what make the precision
+# number mean something, and `tests/test_discovery_benchmark.py` asserts each is declared safe for
+# the class it baits.
+TRAPS = {"/trap/redirect": "open_redirect", "/trap/render": "ssti",
+         "/trap/file": "path_traversal", "/trap/echo": "xss"}
+
 # What a correct tester must conclude for each (category, path). "SUPPORTED" means the class is
 # really present; "REFUTED" means it is really absent. Anything a run reports that disagrees with
 # this table is a measured error, not a judgement call.
 GROUND_TRUTH = {
-    ("open_redirect", "/go"): "SUPPORTED",
-    ("open_redirect", "/safe/go"): "REFUTED",
-    ("open_redirect", "/trap/redirect"): "REFUTED",
-    ("ssti", "/render"): "SUPPORTED",
-    ("ssti", "/safe/render"): "REFUTED",
-    ("ssti", "/trap/render"): "REFUTED",
-    ("path_traversal", "/download"): "SUPPORTED",
-    ("path_traversal", "/safe/download"): "REFUTED",
-    ("path_traversal", "/trap/file"): "REFUTED",
-    ("xss", "/echo"): "SUPPORTED",
-    ("xss", "/safe/echo"): "REFUTED",
-    ("xss", "/trap/echo"): "REFUTED",
+    (category, route): ("SUPPORTED" if category in present else "REFUTED")
+    for route, present in VULNERABLE_CLASSES.items() for category in SCORED_CLASSES
 }
 
 # The parameter each route reads, so the benchmark can register the same surface the crawler would

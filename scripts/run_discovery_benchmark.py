@@ -7,8 +7,14 @@ reaches a loopback server started by this script and nothing else; no external n
 no external target is contacted.
 
     python scripts/run_discovery_benchmark.py
+    python scripts/run_discovery_benchmark.py --browser --require-browser
     python scripts/run_discovery_benchmark.py --json-out .local/discovery-benchmark.json
     python scripts/run_discovery_benchmark.py --compare .local/baseline.json
+
+Without ``--browser`` the xss class can only ever reach INCONCLUSIVE: confirming reflected XSS
+needs an observed execution, and no test double stands in for one here. ``--browser`` supplies a
+real headless Chromium whose navigation is confined to the lab's own loopback origin and port by
+the same allowlist the HTTP broker enforces.
 
 The exit status is 0 whenever the benchmark completed. It is not a pass/fail gate: use
 ``--fail-on-false-positive`` to make a precision regression break a build.
@@ -24,8 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.benchmark.discovery import (SCORED_CATEGORIES, format_report,  # noqa: E402
-                                      run_discovery_benchmark)
+from core.benchmark.discovery import (SCORED_CATEGORIES, browser_execution_driver,  # noqa: E402
+                                      format_report, run_discovery_benchmark)
 from core.benchmark.scenarios import ALLOWED_TEST_CLASSES  # noqa: E402
 from core.benchmark.vulnerable_lab import VulnerableLabHandler  # noqa: E402
 from core.planner import PlannerBudget  # noqa: E402
@@ -74,15 +80,32 @@ def main() -> int:
     parser.add_argument("--max-cycles", type=int, default=6)
     parser.add_argument("--fail-on-false-positive", action="store_true",
                         help="exit non-zero if any class reported a false positive")
+    parser.add_argument("--browser", action="store_true",
+                        help="observe DOM execution with a real headless Chromium, so the xss "
+                             "class can reach a confirmed finding instead of INCONCLUSIVE")
+    parser.add_argument("--require-browser", action="store_true",
+                        help="with --browser, exit non-zero if no browser could be launched, so a "
+                             "run that silently measured xss without one is never reported green")
     args = parser.parse_args()
 
     lab = LabEngagement(VulnerableLabHandler, allowed_classes=list(ALLOWED_TEST_CLASSES)).open()
+    driver = None
     try:
+        if args.browser:
+            driver = browser_execution_driver(lab.server.origin)
+            if driver is None:
+                print("no usable headless Chromium could be launched; xss cannot reach SUPPORTED.")
+                if args.require_browser:
+                    return 2
+        elif args.require_browser:
+            parser.error("--require-browser has no meaning without --browser")
         report = run_discovery_benchmark(
-            lab, categories=tuple(args.categories),
+            lab, categories=tuple(args.categories), execution_driver=driver,
             budget=PlannerBudget(max_cycles=max(1, args.max_cycles), max_tasks=200,
                                  select_per_cycle=40))
     finally:
+        if driver is not None:
+            driver.close()
         lab.close()
 
     print(format_report(report))

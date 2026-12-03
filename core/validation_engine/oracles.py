@@ -259,8 +259,10 @@ def open_redirect(request: dict) -> dict:
     the supplied URL back inside its own redirect, as in
     ``Location: /login?next=https://wh….invalid/``. The payload is present in the header, the
     status is a redirect, and nothing is wrong — the browser stays on the application's origin.
-    Substring matching on the header would confirm it. So the header is parsed and only the
-    hostname is compared.
+    Substring matching on the header would confirm it. So the header is parsed and the hostname is
+    compared for EQUALITY with the probe's host -- not for containing the marker, which would also
+    confirm ``Location: https://wh….invalid.cdn.example.com/``, a name the application built around
+    the input that resolves under its own domain and not the probe's.
     """
     marker = str(request.get("marker", "")).strip()
     if not marker:
@@ -290,10 +292,25 @@ def open_redirect(request: dict) -> dict:
         explanation = "The response is a redirect but carries no Location header to judge."
         requests = [evidence_request("capture_redirect_header",
                                      "a 3xx without a Location header settles nothing", status=status)]
-    elif target_host and marker in target_host:
+    elif target_host == probe_host:
         disposition = SUPPORTED
-        explanation = (f"The application redirected to '{target_host}', a host supplied entirely by "
-                       "the probe — the redirect destination is attacker-controlled.")
+        explanation = (f"The application redirected to '{target_host}', the host supplied entirely "
+                       "by the probe — the redirect destination is attacker-controlled.")
+    elif marker in target_host:
+        # The marker reached the hostname but the hostname is not the probe's host, so the
+        # application built a name of its own around the input -- as in
+        # ``Location: https://wh….invalid.cdn.example.com/``, which resolves under the
+        # application's own domain, not the probe's. Partial influence over a hostname is not a
+        # redirect to a host the attacker chooses, so this is never a confirmation.
+        disposition = INCONCLUSIVE
+        explanation = (f"The probe's marker reached the redirect hostname ('{target_host}') but the "
+                       f"host is not the probe's own ('{probe_host}'): the application embedded the "
+                       "input in a name it constructed, so the destination is not attacker-chosen.")
+        requests = [evidence_request(
+            "probe_redirect_with_a_second_host",
+            "the marker influences the hostname without becoming it; a second, differently shaped "
+            "probe host distinguishes a prefix/suffix template from a controllable destination",
+            observed_host=target_host, probe_host=probe_host)]
     elif not target_host:
         disposition = REFUTED
         explanation = ("The redirect target is relative, so it stays on the application's own "
@@ -393,17 +410,21 @@ def path_traversal(request: dict) -> dict:
         disposition = SUPPORTED
         explanation = (f"The response carries the content signature of '{target}', so the "
                        "application read a file outside its document root.")
+    elif truncated:
+        # Checked BEFORE the echo, because a body the oracle only partly saw cannot support a
+        # confident "no file was read" either way: an application can echo the path it was given
+        # and still disclose the file further down, past the broker's size limit. Fail closed.
+        disposition = INCONCLUSIVE
+        explanation = ("No signature matched, but the response body was truncated before the "
+                       "oracle could see all of it, so nothing is established — an echoed path in "
+                       "the part that was captured does not rule out disclosure in the rest.")
+        requests = [evidence_request("retest_with_complete_response",
+                                     "the body was truncated at the broker's size limit",
+                                     target=target, payload_echoed=echoed)]
     elif echoed:
         disposition = REFUTED
         explanation = ("The traversal path was echoed back without the target file's content — the "
                        "application reported the path rather than reading it.")
-    elif truncated:
-        disposition = INCONCLUSIVE
-        explanation = ("No signature matched, but the response body was truncated before the "
-                       "oracle could see all of it.")
-        requests = [evidence_request("retest_with_complete_response",
-                                     "the body was truncated at the broker's size limit",
-                                     target=target)]
     else:
         disposition = REFUTED
         explanation = f"The response carries no content signature for '{target}'; no file was read."
