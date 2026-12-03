@@ -1,6 +1,32 @@
 # Changelog
 
 ## Unreleased
+- **Two false-positive paths closed in the validation contract** (`core/validation_engine/
+  resolver.py`, `core/validation_engine/oracles.py`). Found in the independent review pass, by
+  asking what each oracle trusts that evidence does not establish. `EvidenceResolver` is documented
+  as the boundary where "a caller cannot describe a probe it did not execute", and that held for
+  the marker and the payload — which are compared against the stored request — but not for the two
+  values the new oracles compare *against*:
+  - `open_redirect` took `probe_host` from the caller and compared the response's `Location`
+    hostname to it. A request declaring the **application's own host** as its probe host confirmed
+    a benign same-origin redirect as an open redirect, because the equality check is reached before
+    the same-origin refutation. The host must now carry the probe's marker, must itself appear in
+    the executed request, and must not be the application's own host.
+  - `ssti` took `expected` from the caller and searched the body for each value. `{"jinja":
+    "Welcome"}` confirmed template injection from any page containing the word "Welcome" — the
+    fence exists precisely to prevent that and was never enforced. Every expected *and* literal
+    form must now be fenced by the marker; the literal forms decide a REFUTED verdict, so they are
+    held to the same rule.
+
+  Neither was reachable through the pipeline, whose only caller builds both from `core.probes`, but
+  `ExploitValidationEngine.validate` is the API this layer exists to make safe. The marker is the
+  one value confirmed to have been in the executed request, so everything the oracles trust is now
+  tied to it — enforced at the resolver *and* at the oracle, so a direct call is equally safe.
+  `path_traversal` was already sound: its signatures come from `core.probes`, never the caller, and
+  its payload was already checked against the request. 19 new tests, 12 of them driving the whole
+  chain from vaulted evidence (`tests/test_validation_evidence_chain.py`), including each of the
+  lab's three traps resolved from stored artifacts rather than handed to the oracle.
+
 - **The benchmark's measurement, corrected; `xss` measured with a real browser; the capability
   audit reconciled with the code** (`core/benchmark/discovery.py`,
   `core/benchmark/vulnerable_lab.py`, `scripts/run_discovery_benchmark.py`,

@@ -21,6 +21,80 @@ from core.validation_engine.oracles import OracleError, open_redirect, path_trav
 APP = "https://app.local/go?next=x"
 
 
+class CallerSuppliedContextTests(unittest.TestCase):
+    """A caller must not be able to decide a verdict by describing the probe differently.
+
+    The oracles take some context from the caller rather than from evidence -- the redirect probe's
+    host, and the template probe's expected and literal forms. Those are precisely the values the
+    verdict is computed against, so an unconstrained one decides the answer on its own. Both were
+    unconstrained:
+
+    * ``open_redirect`` with ``probe_host`` set to the application's own host confirmed a benign
+      same-origin redirect, because the equality check is reached before the same-origin
+      refutation;
+    * ``ssti`` with ``expected={"jinja": "Welcome"}`` confirmed template injection from any page
+      containing the word "Welcome".
+
+    Neither was reachable through the pipeline, whose only caller builds both from
+    :mod:`core.probes` -- but the resolver is documented as the boundary where a caller "cannot
+    describe a probe it did not execute", and for these two values it was not. The marker is the
+    one piece confirmed to have been in the executed request, so everything the oracle trusts is
+    now tied to it, at the oracle as well as at the resolver.
+    """
+    MARKER = "wh0123456789"
+
+    def test_a_redirect_probe_host_without_the_marker_is_refused(self):
+        with self.assertRaises(OracleError):
+            open_redirect({"marker": self.MARKER, "probe_host": "app.local", "status_code": 302,
+                           "request_url": "https://app.local/login?next=x",
+                           "response_headers": {"Location": "https://app.local/dashboard"}})
+
+    def test_a_redirect_probe_host_equal_to_the_application_is_refused(self):
+        """Even carrying the marker: a redirect to the application cannot be an open redirect."""
+        host = self.MARKER + ".invalid"
+        with self.assertRaises(OracleError):
+            open_redirect({"marker": self.MARKER, "probe_host": host, "status_code": 302,
+                           "request_url": f"https://{host}/go?next=x",
+                           "response_headers": {"Location": f"https://{host}/dashboard"}})
+
+    def test_the_real_redirect_probe_still_confirms(self):
+        host = self.MARKER + ".invalid"
+        result = open_redirect({"marker": self.MARKER, "probe_host": host, "status_code": 302,
+                                "request_url": "https://app.local/go?next=x",
+                                "response_headers": {"Location": f"https://{host}/cb"}})
+        self.assertEqual(result["disposition"], SUPPORTED)
+
+    def test_an_unfenced_expected_form_is_refused(self):
+        with self.assertRaises(OracleError):
+            ssti({"marker": self.MARKER, "expected": {"jinja": "Welcome"}, "literals": {},
+                  "response_body": f"<p>Welcome back</p><p>{self.MARKER}</p>"})
+
+    def test_an_unfenced_literal_form_is_refused(self):
+        """The literal forms decide a REFUTED verdict, so they are held to the same rule."""
+        fence = self.MARKER + "jinja"
+        with self.assertRaises(OracleError):
+            ssti({"marker": self.MARKER,
+                  "expected": {"jinja": f"{fence}-{SSTI_PRODUCT}-{fence}"},
+                  "literals": {"jinja": "Welcome"},
+                  "response_body": "<p>Welcome back</p>"})
+
+    def test_the_real_template_probe_still_confirms(self):
+        probe = ssti_probe()
+        body = "<p>" + probe.detail["expected"]["jinja"] + "</p>"
+        result = ssti({"marker": probe.marker, "expected": probe.detail["expected"],
+                       "literals": probe.detail["literals"], "response_body": body})
+        self.assertEqual(result["disposition"], SUPPORTED)
+
+    def test_every_probe_builder_produces_context_the_oracles_accept(self):
+        """The real builders must satisfy the constraint, or the pipeline would break."""
+        redirect = open_redirect_probe()
+        self.assertIn(redirect.marker, redirect.detail["probe_host"])
+        template = ssti_probe()
+        for forms in (template.detail["expected"], template.detail["literals"]):
+            for needle in forms.values():
+                self.assertIn(template.marker, needle)
+
+
 class TraversalTruncationTests(unittest.TestCase):
     """A body the oracle only partly saw cannot support a confident refutation."""
 

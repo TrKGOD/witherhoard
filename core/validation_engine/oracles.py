@@ -272,6 +272,14 @@ def open_redirect(request: dict) -> dict:
     location = headers.get("location", "")
     probe_host = str(request.get("probe_host") or (marker + ".invalid")).lower()
     application_host = (urlsplit(str(request.get("request_url") or "")).hostname or "").lower()
+    # The verdict turns on comparing the redirect's host with this one, so an unrelated value here
+    # decides the answer by itself. The resolver ties it to the executed request; this is the same
+    # check at the oracle, so a direct call cannot be given the application's own host and have a
+    # benign same-origin redirect confirmed.
+    if marker not in probe_host:
+        raise OracleError("open_redirect requires a probe host carrying the probe's marker")
+    if probe_host == application_host:
+        raise OracleError("the probe host cannot be the application's own host")
     try:
         target = urlsplit(location)
         target_host = (target.hostname or "").lower()
@@ -344,8 +352,15 @@ def ssti(request: dict) -> dict:
     body = str(request.get("response_body", ""))
     expected = request.get("expected") or {}
     literals = request.get("literals") or {}
+    if not isinstance(literals, dict):
+        raise OracleError("ssti literal forms must be a mapping of engine to expression")
     if not marker or not isinstance(expected, dict) or not expected:
         raise OracleError("ssti requires a marker and the expected evaluated forms")
+    # Every needle must be fenced by the marker, or a response merely containing some common word
+    # would confirm evaluation. The fence is the whole reason this class is decidable from one
+    # response, so it is enforced rather than assumed.
+    if any(marker not in str(needle) for needle in list(expected.values()) + list(literals.values())):
+        raise OracleError("every ssti expected and literal form must be fenced by the marker")
     evaluated = sorted(tag for tag, needle in expected.items() if str(needle) in body)
     echoed = sorted(tag for tag, needle in (literals or {}).items() if str(needle) in body)
     comparison = {"marker_present": marker in body, "evaluated_engines": evaluated,

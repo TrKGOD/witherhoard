@@ -20,7 +20,7 @@ from :mod:`core.validation_engine.facts`, not from the request.
 from __future__ import annotations
 
 import json
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from core.authorization_testing import response_fingerprint
 from core.evidence import EvidenceError
@@ -262,8 +262,25 @@ class EvidenceResolver:
     def _build_open_redirect(self, loaded, context, facts):
         marker = str(context.get("marker", "")).strip()
         url = self._sent(loaded, marker, what="redirect probe marker")
+        probe_host = str(context.get("probe_host") or (marker + ".invalid")).strip().lower()
+        # The host is what the oracle COMPARES AGAINST, so it is the one piece of caller context
+        # that decides the verdict on its own. Tying it to the marker -- the only thing confirmed
+        # to have been in the executed request -- is what makes it evidence rather than an
+        # assertion. Without this a caller could declare the application's own host as its probe
+        # host and a benign same-origin redirect would be confirmed as an open redirect, because
+        # the oracle's equality check is reached before its same-origin refutation.
+        if marker not in probe_host:
+            raise ValidationError(
+                "The declared redirect probe host does not carry this probe's marker, so it is "
+                "not a host the probe can be shown to have supplied")
+        self._sent(loaded, probe_host, what="redirect probe host")
+        application_host = (urlsplit(url).hostname or "").lower()
+        if probe_host == application_host:
+            raise ValidationError(
+                "The declared redirect probe host is the application's own host; a redirect to "
+                "the application itself can never be an open redirect")
         response = loaded["response"]
-        return {"marker": marker, "probe_host": context.get("probe_host") or (marker + ".invalid"),
+        return {"marker": marker, "probe_host": probe_host,
                 "status_code": response["status_code"],
                 "response_headers": response["response_headers"], "request_url": url}
 
@@ -273,7 +290,21 @@ class EvidenceResolver:
         expected = context.get("expected")
         if not isinstance(expected, dict) or not expected:
             raise ValidationError("ssti validation requires the probe's expected evaluated forms")
-        return {"marker": marker, "expected": expected, "literals": context.get("literals") or {},
+        # Each expected form is a needle the oracle searches the response for, so an unfenced one
+        # would confirm template injection from any page containing that string -- "Welcome" as an
+        # expected form makes every welcome page a finding. The fence IS the marker, which is the
+        # part confirmed to have been sent, so requiring it here is what keeps the needle tied to
+        # the probe. The literal forms are held to the same rule: they decide a REFUTED verdict.
+        literals = context.get("literals") or {}
+        if not isinstance(literals, dict):
+            raise ValidationError("ssti literal forms must be a mapping of engine to expression")
+        for label, forms in (("expected", expected), ("literal", literals)):
+            for tag, needle in forms.items():
+                if marker not in str(needle):
+                    raise ValidationError(
+                        f"The {label} form for '{tag}' is not fenced by this probe's marker, so a "
+                        "response matching it would say nothing about the probe that was sent")
+        return {"marker": marker, "expected": expected, "literals": literals,
                 "product": context.get("product"), "factors": context.get("factors"),
                 "response_body": loaded["response"]["response_excerpt"] or "",
                 "status_code": loaded["response"]["status_code"]}

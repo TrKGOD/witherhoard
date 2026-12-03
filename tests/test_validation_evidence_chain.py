@@ -7,13 +7,16 @@ control plane; and an unverifiable request can never degrade a finding that is a
 import json
 import tempfile
 import unittest
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 from core.authorization_testing import response_fingerprint
 from core.benchmark.synthetic import (bola_request, capture_callback_log, capture_dom_execution,
                                       capture_http_request, capture_http_response)
 from core.evidence import EvidenceVault
 from core.graph import AttackGraph, GraphIngestor
+from core.probes import (SSTI_PRODUCT, open_redirect_probe, path_traversal_probe, ssti_probe)
 from core.protocol_testing import analyze_sqli_pair
 from core.store import StateStore
 from core.validation_engine import (EvidenceResolutionError, EvidenceResolver, ExploitValidationEngine,
@@ -334,6 +337,163 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         with self.assertRaisesRegex(EvidenceResolutionError, "other"):
             self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
                                     "evidence": {"response": response, "callback_log": not_a_callback_log}})
+
+
+class ProbeContextIsTiedToTheExecutedRequestTests(ChainBase):
+    """The resolver is where "a caller cannot describe a probe it did not execute" is enforced.
+
+    It held for the marker and the payload, which are compared against the stored request, and did
+    NOT hold for the two values the oracles compare *against*: the redirect probe's host and the
+    template probe's expected/literal forms. Each decides a verdict on its own, so an
+    unconstrained one is a false-positive path through the validation contract -- not reachable
+    from the pipeline, whose only caller builds both from `core.probes`, but reachable through
+    `ExploitValidationEngine.validate`, which is the API this layer exists to make safe.
+
+    The marker is the one value confirmed to have been in the executed request, so every trusted
+    value is now tied to it.
+    """
+
+    def probe_request(self, name, marker, *, url=None, payload=None):
+        return capture_http_request(
+            self.vault, "eng", name,
+            url=url or ("https://app.local/go?next=" + quote(payload or marker, safe="")))
+
+    # -- open redirect -------------------------------------------------------------------
+    def test_a_redirect_probe_host_not_carrying_the_marker_is_refused(self):
+        marker = "wh0123456789"
+        request = {"vulnerability_class": "open_redirect", "marker": marker,
+                   "probe_host": "app.local",
+                   "evidence": {"request": self.probe_request("or-1", marker),
+                                "response": self.response(
+                                    "or-1r", 302, "", headers={"Location": "https://app.local/x"})}}
+        with self.assertRaisesRegex(ValidationError, "marker"):
+            self.engine().validate(request)
+
+    def test_a_redirect_probe_host_never_sent_is_refused(self):
+        """Carrying the marker is not enough: it has to be in the request that ran."""
+        marker = "wh0123456789"
+        request = {"vulnerability_class": "open_redirect", "marker": marker,
+                   "probe_host": marker + ".example.net",       # marker present, never sent
+                   "evidence": {"request": self.probe_request(
+                                    "or-2", marker, payload="https://" + marker + ".invalid/cb"),
+                                "response": self.response(
+                                    "or-2r", 302, "",
+                                    headers={"Location": "https://" + marker + ".example.net/x"})}}
+        with self.assertRaisesRegex(ValidationError, "redirect probe host"):
+            self.engine().validate(request)
+
+    def test_the_real_redirect_probe_resolves_and_confirms(self):
+        probe = open_redirect_probe()
+        host = probe.detail["probe_host"]
+        request = {"vulnerability_class": "open_redirect", "marker": probe.marker,
+                   "probe_host": host,
+                   "evidence": {"request": self.probe_request("or-3", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("or-3r", 302, "",
+                                                          headers={"Location": probe.payload})}}
+        self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
+
+    def test_a_same_origin_location_echo_is_refuted_through_the_whole_chain(self):
+        """The lab's trap, resolved from stored evidence rather than handed to the oracle."""
+        probe = open_redirect_probe()
+        echo = "/login?next=" + quote(probe.payload, safe="")
+        request = {"vulnerability_class": "open_redirect", "marker": probe.marker,
+                   "probe_host": probe.detail["probe_host"],
+                   "evidence": {"request": self.probe_request("or-4", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("or-4r", 302, "",
+                                                          headers={"Location": echo})}}
+        record = self.engine().validate(request)
+        self.assertEqual(record.disposition, REFUTED)
+
+    # -- SSTI ----------------------------------------------------------------------------
+    def test_an_unfenced_expected_form_is_refused(self):
+        marker = "wh0123456789"
+        request = {"vulnerability_class": "ssti", "marker": marker,
+                   "expected": {"jinja": "Welcome"}, "literals": {},
+                   "evidence": {"request": self.probe_request("ss-1", marker),
+                                "response": self.response("ss-1r", 200,
+                                                          "<p>Welcome back</p>" + marker)}}
+        with self.assertRaisesRegex(ValidationError, "fenced"):
+            self.engine().validate(request)
+
+    def test_an_unfenced_literal_form_is_refused(self):
+        probe = ssti_probe()
+        request = {"vulnerability_class": "ssti", "marker": probe.marker,
+                   "expected": probe.detail["expected"], "literals": {"jinja": "Welcome"},
+                   "evidence": {"request": self.probe_request("ss-2", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("ss-2r", 200, "<p>Welcome back</p>")}}
+        with self.assertRaisesRegex(ValidationError, "fenced"):
+            self.engine().validate(request)
+
+    def test_the_real_template_probe_resolves_and_confirms(self):
+        probe = ssti_probe()
+        body = "<h1>Hello</h1><p>" + probe.detail["expected"]["jinja"] + "</p>"
+        request = {"vulnerability_class": "ssti", "marker": probe.marker,
+                   "expected": probe.detail["expected"], "literals": probe.detail["literals"],
+                   "evidence": {"request": self.probe_request("ss-3", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("ss-3r", 200, body)}}
+        self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
+
+    def test_the_product_printed_elsewhere_is_refuted_through_the_whole_chain(self):
+        """The lab's `/trap/render`: the number is on the page, outside its fence."""
+        probe = ssti_probe()
+        body = f"<p>Order total: {SSTI_PRODUCT}</p><p>{escape(probe.payload)}</p>"
+        request = {"vulnerability_class": "ssti", "marker": probe.marker,
+                   "expected": probe.detail["expected"], "literals": probe.detail["literals"],
+                   "evidence": {"request": self.probe_request("ss-4", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("ss-4r", 200, body)}}
+        self.assertNotEqual(self.engine().validate(request).disposition, SUPPORTED)
+
+    # -- path traversal ------------------------------------------------------------------
+    def test_a_traversal_payload_never_sent_is_refused(self):
+        probe = path_traversal_probe()
+        request = {"vulnerability_class": "path_traversal", "marker": probe.marker,
+                   "target": probe.detail["target"], "payload": probe.payload,
+                   "evidence": {"request": self.probe_request(
+                                    "pt-1", probe.marker, url="https://app.local/download?file=x"),
+                                "response": self.response("pt-1r", 200,
+                                                          "root:x:0:0:lab:/root:/bin/sh")}}
+        with self.assertRaisesRegex(ValidationError, "traversal payload"):
+            self.engine().validate(request)
+
+    def test_the_real_traversal_probe_resolves_and_confirms_on_the_signature(self):
+        probe = path_traversal_probe()
+        request = {"vulnerability_class": "path_traversal", "marker": probe.marker,
+                   "target": probe.detail["target"], "payload": probe.payload,
+                   "evidence": {"request": self.probe_request("pt-2", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response("pt-2r", 200,
+                                                          "root:x:0:0:lab:/root:/bin/sh")}}
+        record = self.engine().validate(request)
+        self.assertEqual(record.disposition, SUPPORTED)
+        self.assertNotIn("/bin/sh", str(record.comparison),
+                         "the file's content must not enter the record")
+
+    def test_the_echoed_path_trap_is_refuted_through_the_whole_chain(self):
+        probe = path_traversal_probe()
+        request = {"vulnerability_class": "path_traversal", "marker": probe.marker,
+                   "target": probe.detail["target"], "payload": probe.payload,
+                   "evidence": {"request": self.probe_request("pt-3", probe.marker,
+                                                              payload=probe.payload),
+                                "response": self.response(
+                                    "pt-3r", 200,
+                                    "Could not open requested file: " + probe.payload)}}
+        self.assertEqual(self.engine().validate(request).disposition, REFUTED)
+
+    def test_none_of_the_three_accepts_inline_response_data(self):
+        """Each spec refuses a caller-supplied body or header: the vault is the only source."""
+        probe = ssti_probe()
+        base = {"vulnerability_class": "ssti", "marker": probe.marker,
+                "expected": probe.detail["expected"], "literals": probe.detail["literals"],
+                "evidence": {"request": self.probe_request("ss-5", probe.marker,
+                                                           payload=probe.payload),
+                             "response": self.response("ss-5r", 200, "<p>nothing</p>")}}
+        with self.assertRaisesRegex(ValidationError, "Inline"):
+            self.engine().validate({**base, "response_body": probe.detail["expected"]["jinja"]})
 
 
 class LifecycleGateTests(ChainBase):
