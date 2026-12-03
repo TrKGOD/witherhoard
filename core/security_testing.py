@@ -31,10 +31,17 @@ def _validate_readonly_pair(left: dict, right: dict, identity_mode: str) -> None
             raise ActiveExecutionError("Security comparison cannot contain a body or state-change approval")
     if not left.get("request_id") or left.get("request_id") == right.get("request_id"):
         raise ActiveExecutionError("Paired requests require distinct request IDs")
-    a = {k: v for k, v in left.items() if k not in {"request_id", "purpose", "secret_headers"}}
-    b = {k: v for k, v in right.items() if k not in {"request_id", "purpose", "secret_headers"}}
+    # ``identity_label`` joins the exempt set for the same reason ``purpose`` is in it: neither is
+    # part of the request. Only ``headers`` and ``secret_headers`` reach the wire, so the two
+    # requests are still equivalent, which is what this check guarantees. The label is written into
+    # the vaulted request artifact so the validation layer can refuse to attribute a response to an
+    # identity that did not fetch it.
+    ignored = {"request_id", "purpose", "secret_headers", "identity_label"}
+    a = {k: v for k, v in left.items() if k not in ignored}
+    b = {k: v for k, v in right.items() if k not in ignored}
     if a != b:
-        raise ActiveExecutionError("Paired requests must be equivalent; only request_id, purpose, and secret_headers may differ")
+        raise ActiveExecutionError("Paired requests must be equivalent; only request_id, purpose, "
+                                   "secret_headers and identity_label may differ")
     left_secrets = left.get("secret_headers") or {}
     right_secrets = right.get("secret_headers") or {}
     if not isinstance(left_secrets, dict) or not isinstance(right_secrets, dict):

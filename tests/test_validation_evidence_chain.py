@@ -12,10 +12,12 @@ from pathlib import Path
 from urllib.parse import quote
 
 from core.authorization_testing import response_fingerprint
-from core.benchmark.synthetic import (bola_request, capture_callback_log, capture_dom_execution,
-                                      capture_http_request, capture_http_response)
+from core.benchmark.synthetic import (authorization_pair, bola_request, capture_callback_log,
+                                      capture_dom_execution, capture_http_request,
+                                      capture_http_response)
 from core.evidence import EvidenceVault
 from core.graph import AttackGraph, GraphIngestor
+from core.graph.schema import GraphError
 from core.probes import (SSTI_PRODUCT, open_redirect_probe, path_traversal_probe, ssti_probe)
 from core.protocol_testing import analyze_sqli_pair
 from core.store import StateStore
@@ -58,6 +60,21 @@ class ChainBase(unittest.TestCase):
             self.vault, engagement, name,
             url="https://app.local/fetch?url=https%3A%2F%2Fcb.operator.test%2Fhook%3Fwh%3D" + marker)
 
+    def bfla_evidence(self, tag, *, privileged="admin-svc", lower="plain-user",
+                      url="https://app.local/api/admin/users", privileged_body=(200, "[]"),
+                      lower_body=(200, "[]"), credentials=("fp-admin", "fp-user")):
+        """The four artifacts a real function-level comparison vaults, as the resolver now wants
+        them: a request and a response per side, each pair from one execution, the two sides on
+        different credentials."""
+        sides = authorization_pair(self.vault, "eng", tag, first_label=privileged,
+                                   second_label=lower, first=privileged_body, second=lower_body,
+                                   url=url, first_credentials=credentials[0],
+                                   second_credentials=credentials[1])
+        return {"baseline_request": sides["first"]["request"],
+                "baseline_response": sides["first"]["response"],
+                "lower_privilege_request": sides["second"]["request"],
+                "lower_privilege_response": sides["second"]["response"]}
+
     def finding(self, fid="f1"):
         ev = self.vault.capture("eng", "http_exchange", fid + "-x.txt", b"synthetic " + fid.encode(),
                                 "recon-agent", redacted=True)
@@ -75,7 +92,12 @@ class ResolutionTests(ChainBase):
         self.assertEqual(record.disposition, SUPPORTED)
         self.assertTrue(record.evidence_verified)
         roles = {d["role"]: d for d in record.evidence_hashes}
-        self.assertEqual(set(roles), {"owner_response", "other_response"})
+        # The requests are evidence too: without them the record cannot say which identity made
+        # each call, and a comparison that cannot be attributed cannot be trusted.
+        self.assertEqual(set(roles), {"owner_request", "owner_response",
+                                      "other_request", "other_response"})
+        self.assertEqual(roles["owner_request"]["execution_id"], roles["owner_response"]["execution_id"])
+        self.assertNotEqual(roles["owner_request"]["execution_id"], roles["other_request"]["execution_id"])
         for role, descriptor in roles.items():
             stored = self.store.connection.execute(
                 "SELECT sha256 FROM evidence WHERE evidence_id=?", (descriptor["evidence_id"],)).fetchone()
@@ -158,16 +180,16 @@ class ControlPlaneFactsTests(ChainBase):
     def test_function_restriction_comes_from_the_graph_not_the_request(self):
         endpoint = self.ingest.register_endpoint("GET", "https://app.local", "/api/admin/users")
         key = "GET https://app.local/api/admin/users"
+        self.ingest.grant_role("admin-svc", "admin")                    # who holds the role: control plane
+        self.ingest.register_identity("plain-user")
         request = {"vulnerability_class": "function_authorization", "baseline_role": "admin",
                    "comparison_role": "user", "function_reference": key,
-                   "evidence": {"baseline_response": self.response("adm", 200, "[]"),
-                                "lower_privilege_response": self.response("usr", 200, "[]")}}
+                   "evidence": self.bfla_evidence("facts-a", url="https://app.local/api/admin/users")}
         first = self.engine().validate(request)
         self.assertEqual(first.disposition, INCONCLUSIVE)
         self.assertEqual(first.evidence_requests[0]["kind"], "confirm_function_role_restriction")
         self.ingest.authorize_role_access("admin", endpoint)            # operator declares the restriction
-        request["evidence"] = {"baseline_response": self.response("adm2", 200, "[]"),
-                               "lower_privilege_response": self.response("usr2", 200, "[]")}
+        request["evidence"] = self.bfla_evidence("facts-b", url="https://app.local/api/admin/users")
         self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
 
     def test_a_restriction_that_also_grants_the_lower_role_is_not_a_restriction(self):
@@ -175,6 +197,136 @@ class ControlPlaneFactsTests(ChainBase):
         self.ingest.authorize_role_access("admin", endpoint)
         self.ingest.authorize_role_access("user", endpoint)
         self.assertFalse(GraphFacts(self.graph).role_restriction("GET https://app.local/api/shared", "admin", "user"))
+
+
+class AuthorizationAttributionTests(ChainBase):
+    """A comparison may only be attributed to the identities that actually made the requests.
+
+    Before this, `owner_identity` / `other_identity` and the two role names were caller context,
+    and a vaulted response recorded nothing about who fetched it. The oracles' policy facts came
+    from the control plane, so nothing could be confirmed *from nothing* -- but two responses that
+    were both the owner's own could be labelled as a cross-identity pair and reach SUPPORTED. The
+    requests are evidence now, and these tests drive the manipulations that used to work.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ingest.declare_object_owner("order-7", "bob")
+
+    def bola(self, tag, **kwargs):
+        sides = authorization_pair(self.vault, "eng", tag, first_label=kwargs.pop("owner", "bob"),
+                                   second_label=kwargs.pop("other", "alice"),
+                                   first=(200, '{"id":7,"owner":"bob"}'),
+                                   second=(200, '{"id":7,"owner":"bob"}'), **kwargs)
+        return sides, {"vulnerability_class": "object_authorization",
+                       "owner_identity": "bob", "other_identity": "alice",
+                       "object_reference": "order-7",
+                       "evidence": {"owner_request": sides["first"]["request"],
+                                    "owner_response": sides["first"]["response"],
+                                    "other_request": sides["second"]["request"],
+                                    "other_response": sides["second"]["response"]}}
+
+    # -- the positive control, so the refusals below are not just "everything is refused" --------
+    def test_a_genuine_cross_identity_pair_still_confirms(self):
+        _sides, request = self.bola("genuine")
+        self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
+
+    def test_a_response_cannot_be_attributed_to_an_identity_that_did_not_fetch_it(self):
+        """The second side really went out as 'bob'; the caller presents it as 'alice'."""
+        _sides, request = self.bola("mislabelled", other="bob", second_credentials="fp-second")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("was made as 'bob', not as 'alice'", str(caught.exception))
+
+    def test_two_sides_on_the_same_credentials_are_not_two_identities(self):
+        """The labels say bob and alice; both requests authenticated identically."""
+        _sides, request = self.bola("same-creds", first_credentials="fp-one",
+                                    second_credentials="fp-one")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("same credentials", str(caught.exception))
+
+    def test_a_request_and_a_response_from_different_executions_cannot_be_paired(self):
+        """Four genuine artifacts of this engagement, just not two brokered calls.
+
+        The resolver already refuses the *same* artifact in two roles, so the manipulation that
+        matters is subtler: take the non-owner's request from one real comparison and pair it with
+        a non-owner response from another. Both are distinct, vault-verified artifacts; only the
+        execution link says they do not belong together.
+        """
+        _sides, request = self.bola("crossed-a")
+        other_sides, _ = self.bola("crossed-b")
+        request["evidence"]["other_response"] = other_sides["second"]["response"]
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("different executions", str(caught.exception))
+
+    def test_an_artifact_that_records_no_identity_cannot_attribute_a_comparison(self):
+        """A request captured before the broker recorded identities is refused, not assumed."""
+        sides, request = self.bola("legacy")
+        anonymous = capture_http_request(
+            self.vault, "eng", "legacy-anon", url="https://app.local/api/orders/7")
+        request["evidence"]["other_request"] = anonymous
+        with self.assertRaises(ValidationError):
+            self.engine().validate(request)
+
+    def test_the_owner_side_is_checked_as_well_as_the_non_owner_side(self):
+        _sides, request = self.bola("owner-swap", owner="carol")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("was made as 'carol', not as 'bob'", str(caught.exception))
+
+    # -- function level -------------------------------------------------------------------------
+    def _bfla(self, evidence):
+        return {"vulnerability_class": "function_authorization", "baseline_role": "admin",
+                "comparison_role": "user",
+                "function_reference": "GET https://app.local/api/admin/users",
+                "evidence": evidence}
+
+    def _restricted_endpoint(self):
+        endpoint = self.ingest.register_endpoint("GET", "https://app.local", "/api/admin/users")
+        self.ingest.authorize_role_access("admin", endpoint)
+        return endpoint
+
+    def test_a_genuine_privilege_comparison_still_confirms(self):
+        self._restricted_endpoint()
+        self.ingest.grant_role("admin-svc", "admin")
+        self.ingest.register_identity("plain-user")
+        self.assertEqual(self.engine().validate(self._bfla(self.bfla_evidence("bfla-ok"))).disposition,
+                         SUPPORTED)
+
+    def test_the_privileged_side_must_hold_the_role_the_control_plane_declared(self):
+        self._restricted_endpoint()
+        self.ingest.register_identity("admin-svc")      # registered, but granted no role
+        self.ingest.register_identity("plain-user")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-norole")))
+        self.assertIn("does not declare as holding 'admin'", str(caught.exception))
+
+    def test_a_lower_privilege_side_that_also_holds_the_role_is_not_a_comparison(self):
+        """Both sides were fetched by role holders, so there is no privilege boundary crossed."""
+        self._restricted_endpoint()
+        self.ingest.grant_role("admin-svc", "admin")
+        self.ingest.grant_role("plain-user", "admin")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-both")))
+        self.assertIn("are not a privilege comparison", str(caught.exception))
+
+    def test_an_observed_role_can_never_reach_the_graph_in_the_first_place(self):
+        """The new fact rests on an existing control: HAS_ROLE is authorization, so the graph
+        refuses to record one at anything below control-plane trust. A crawler therefore cannot
+        make a response look privileged, and `identity_roles` has nothing to filter out."""
+        self._restricted_endpoint()
+        identity = self.ingest.register_identity("admin-svc")
+        role = self.graph.upsert_node("role", "admin", trust="control_plane",
+                                      provenance={"source": "operator"}, confidence=1.0)
+        with self.assertRaises(GraphError):
+            self.graph.upsert_edge(identity, "HAS_ROLE", role, trust="observed",
+                                   provenance={"source": "crawler"}, confidence=0.5)
+        self.ingest.register_identity("plain-user")
+        self.assertEqual(GraphFacts(self.graph).identity_roles("admin-svc"), frozenset())
+        with self.assertRaises(ValidationError):
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-observed")))
 
 
 class OtherOraclesOnVerifiedEvidenceTests(ChainBase):

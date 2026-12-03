@@ -498,9 +498,19 @@ class PipelineExecutor:
         return {"path": ".local/requests/" + name, "sha256": hashlib.sha256(raw).hexdigest()}
 
     def _manifest(self, request_id: str, plan: dict, identity: str, hypothesis_id: str) -> dict:
+        """One side of an authorization pair.
+
+        ``identity_label`` names the identity this request goes out as. It is not part of the
+        request -- only ``headers`` and ``secret_headers`` reach the wire -- but the broker records
+        it in the vaulted request artifact, so the validation layer can refuse to attribute a
+        response to an identity that did not fetch it. The label alone proves nothing: the resolver
+        checks it against the control plane (object ownership, declared roles) and against the
+        credential fingerprint the broker recorded alongside it.
+        """
         return {"request_id": request_id, "method": plan["method"], "url": plan["url"],
                 "purpose": f"Authorized read-only authorization comparison for hypothesis {hypothesis_id[4:16]} "
                            "(deterministic pipeline)",
+                "identity_label": identity,
                 "secret_headers": self.identities.secret_headers(identity), "timeout_seconds": 8,
                 "max_response_bytes": 65536, "follow_redirects": False}
 
@@ -706,15 +716,23 @@ class PipelineExecutor:
                 evidence_refs=all_refs, execution_id=(first_result or {}).get("execution_id"), task_id=task_id,
                 executed=True)
 
-        first_response_ev, second_response_ev = first_result["evidence_refs"][1], second_result["evidence_refs"][1]
+        # The broker vaults the request as refs[0] and the response as refs[1]. Both go to the
+        # resolver: the response says what came back, and only the request says which identity
+        # asked, which is what lets the resolver refuse a mislabelled pair.
+        first_request_ev, first_response_ev = first_result["evidence_refs"][0], first_result["evidence_refs"][1]
+        second_request_ev, second_response_ev = second_result["evidence_refs"][0], second_result["evidence_refs"][1]
         if strategy.category == "idor_bola":
             request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
-                       "evidence": {"owner_response": first_response_ev, "other_response": second_response_ev},
+                       "evidence": {"owner_request": first_request_ev, "owner_response": first_response_ev,
+                                    "other_request": second_request_ev, "other_response": second_response_ev},
                        "owner_identity": plan["first_identity"], "other_identity": plan["second_identity"],
                        "object_reference": plan["object_reference"]}
         else:
             request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
-                       "evidence": {"baseline_response": first_response_ev, "lower_privilege_response": second_response_ev},
+                       "evidence": {"baseline_request": first_request_ev,
+                                    "baseline_response": first_response_ev,
+                                    "lower_privilege_request": second_request_ev,
+                                    "lower_privilege_response": second_response_ev},
                        "baseline_role": plan["baseline_role"], "comparison_role": plan["comparison_role"],
                        "function_reference": plan["function_reference"]}
         try:

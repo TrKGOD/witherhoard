@@ -335,7 +335,14 @@ class TenStepAcceptanceTests(PipelineBase):
         self.assertEqual(record["disposition"], "SUPPORTED")
         self.assertTrue(record["evidence_verified"])
         self.assertTrue(records.verify(record["record_id"]))
-        self.assertEqual({d["role"] for d in record["evidence_hashes"]}, {"owner_response", "other_response"})
+        # All four roles, not just the two responses: a comparison is only attributable if the
+        # record proves which identity made each request, so the requests are evidence too.
+        self.assertEqual({d["role"] for d in record["evidence_hashes"]},
+                         {"owner_request", "owner_response", "other_request", "other_response"})
+        by_role = {d["role"]: d for d in record["evidence_hashes"]}
+        self.assertEqual(by_role["owner_request"]["execution_id"], by_role["owner_response"]["execution_id"])
+        self.assertEqual(by_role["other_request"]["execution_id"], by_role["other_response"]["execution_id"])
+        self.assertNotEqual(by_role["owner_request"]["execution_id"], by_role["other_request"]["execution_id"])
         findings = self.connection.execute("SELECT * FROM findings WHERE status='validated' ORDER BY created_at").fetchall()
         self.assertEqual(len(findings), 2)                                        # BFLA (cycle 1) + BOLA (cycle 2)
         for finding in findings:

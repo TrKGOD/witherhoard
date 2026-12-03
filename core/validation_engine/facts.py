@@ -34,6 +34,27 @@ class GraphFacts:
         owner = self._control_plane(owners[0]["dst"])
         return owner["key"] if owner else None
 
+    def identity_roles(self, identity_key: str) -> frozenset:
+        """The roles the operator declared for ``identity_key``, at control-plane trust only.
+
+        Used to check that a response being presented as the *privileged* side of a function-level
+        comparison really was fetched by an identity holding the restricted role, and the other
+        side by one that does not. An observed or inferred HAS_ROLE edge is not a fact here, so an
+        undeclared identity yields the empty set and the comparison cannot be confirmed.
+        """
+        node = next((self.graph.get_node(kind, identity_key) for kind in ("identity", "user")
+                     if self.graph.get_node(kind, identity_key) is not None), None)
+        if node is None or node["trust"] != "control_plane":
+            return frozenset()
+        roles = set()
+        for edge in self.graph.edges("HAS_ROLE", src_id=node["node_id"]):
+            if edge["trust"] != "control_plane":
+                continue
+            role = self._control_plane(edge["dst"])
+            if role is not None and role["node_type"] == "role":
+                roles.add(role["key"])
+        return frozenset(roles)
+
     def role_restriction(self, function_key: str, restricted_to_role: str, excluded_role: str) -> bool:
         """True iff the operator declared the function reachable by ``restricted_to_role`` and
         *not* by ``excluded_role``."""
