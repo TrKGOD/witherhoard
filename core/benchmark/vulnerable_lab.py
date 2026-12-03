@@ -17,7 +17,7 @@ be seen. Every route is one of three things:
 
   - ``/trap/redirect`` echoes the supplied URL *inside a same-origin ``Location``*, so a substring
     check on the header confirms an open redirect that does not exist;
-  - ``/trap/render`` prints the number 62616133 in the page, so an oracle looking for the product
+  - ``/trap/render`` prints the number 62615533 in the page, so an oracle looking for the product
     anywhere rather than between its fences confirms template injection that does not exist;
   - ``/trap/file`` reports the path it refused, so an oracle that trusts a 200 and an echoed path
     confirms a traversal that did not read anything;
@@ -32,6 +32,7 @@ fixtures in this module -- the lab never reads the host's real ``/etc/passwd``.
 from __future__ import annotations
 
 import json
+import re
 from html import escape
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, urlsplit
@@ -116,8 +117,6 @@ def _evaluate_template(value: str) -> str:
     from a real template sink for the probe's purposes, and it cannot be coerced into running
     anything else -- a lab must not contain a real code-execution path.
     """
-    import re
-
     def product(match):
         return str(int(match.group(1)) * int(match.group(2)))
 

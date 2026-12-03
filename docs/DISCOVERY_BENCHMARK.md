@@ -187,6 +187,17 @@ them with every one of the following in mind.
   reflected, and says so in its explanation.
 - **The attack surface is registered, not crawled**, so this measures vulnerability discovery and
   not crawler coverage. `active_surface.py` has its own tests for the latter.
+- **SSTI is proposed for every non-structural parameter, by design, and that is the one class
+  whose request cost grows with the surface.** Open redirect and path traversal are gated on
+  parameter *names* (`core.probes.PARAMETER_HINTS`), so they propose only where a name suggests the
+  signal. SSTI has no name signal — any parameter rendered back into a page is a candidate sink —
+  so it is proposed for every parameter not in `SSTI_EXCLUDED`. In this lab that is 12 hypotheses
+  of which 11 are correct refutations: one request each, bounded by
+  `rules_of_engagement.max_requests_per_engagement`. On a large surface it is the dominant request
+  cost of the three new classes. Gating it on an *already-observed* reflection would cut that
+  sharply and is sound in principle — the oracle already refutes when nothing is reflected — but it
+  is a detection-semantics change, not a tidy-up, so it is recorded here rather than made as part
+  of this integration.
 - **Ground truth is the lab's own switches**, written next to the handler and independent of what
   the detector concludes — but it is still written by the same authors, so an error in the answer
   sheet would be invisible to the run. The exhaustive 48-cell table and the

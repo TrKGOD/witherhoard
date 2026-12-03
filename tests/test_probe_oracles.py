@@ -69,6 +69,22 @@ class ProbeConstructionTests(unittest.TestCase):
                         "the probe host must be in a reserved TLD so it can never be a real party")
         self.assertIn(probe.marker, probe.detail["probe_host"])
 
+    def test_the_documented_product_is_the_real_one(self):
+        """The comments named 62616133; 7919 * 7907 is 62615533.
+
+        The constant is computed, so the code was right and only the prose was wrong -- but the
+        prose is what a reader checks the lab's trap against, and `/trap/render` is built to print
+        exactly this number. Pinned so the two cannot disagree again.
+        """
+        self.assertEqual(SSTI_PRODUCT, 62615533)
+        self.assertEqual(SSTI_FACTORS, (7919, 7907))
+        for module in ("core/probes.py", "core/benchmark/vulnerable_lab.py"):
+            with self.subTest(module=module):
+                import pathlib
+                source = (pathlib.Path(__file__).resolve().parents[1] / module).read_text(
+                    encoding="utf-8")
+                self.assertNotIn("62616133", source, "the stale product is back in a comment")
+
     def test_the_template_probe_asks_for_a_product_it_chose(self):
         probe = ssti_probe()
         self.assertEqual(SSTI_PRODUCT, SSTI_FACTORS[0] * SSTI_FACTORS[1])

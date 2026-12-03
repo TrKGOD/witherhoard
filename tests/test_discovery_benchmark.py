@@ -383,6 +383,92 @@ class RouteDerivationTests(unittest.TestCase):
         self.assertEqual(route_of("/render#frag", self.ORIGIN), "/render")
 
 
+class BrowserDriverAvailabilityTests(unittest.TestCase):
+    """The driver factory must fail soft, and the benchmark must import without Playwright.
+
+    Playwright is an OPTIONAL dependency: `pip install -r requirements.txt` does not bring it, and
+    the `compatibility` CI jobs install the package *without* a Chromium binary. So there are two
+    distinct failure modes and the benchmark has to survive both by declining to use a browser --
+    never by raising, and never by scoring xss with a stand-in.
+    """
+
+    def test_the_benchmark_imports_without_touching_playwright(self):
+        """Module-level imports must not reach the optional dependency."""
+        import ast
+        import pathlib as pl
+        for module in ("core/benchmark/discovery.py", "core/benchmark/vulnerable_lab.py",
+                       "core/probes.py"):
+            with self.subTest(module=module):
+                tree = ast.parse((pl.Path(__file__).resolve().parents[1] / module)
+                                 .read_text(encoding="utf-8"))
+                for node in tree.body:            # top level only; lazy imports are the point
+                    names = []
+                    if isinstance(node, ast.Import):
+                        names = [a.name for a in node.names]
+                    elif isinstance(node, ast.ImportFrom):
+                        names = [node.module or ""]
+                    for name in names:
+                        self.assertFalse(name.startswith("playwright"), name)
+                        self.assertFalse(name.startswith("core.browser.playwright"), name)
+
+    def test_no_driver_when_playwright_is_not_installed(self):
+        import builtins
+
+        from core.benchmark import discovery
+        real = builtins.__import__
+
+        def refuse(name, *args, **kwargs):
+            if name.startswith("playwright"):
+                raise ImportError("No module named 'playwright'")
+            return real(name, *args, **kwargs)
+
+        builtins.__import__ = refuse
+        try:
+            self.assertIsNone(discovery.browser_execution_driver("http://127.0.0.1:1"))
+        finally:
+            builtins.__import__ = real
+
+    def test_no_driver_when_the_browser_binary_cannot_launch(self):
+        """The package can be installed with no binary; importing it proves nothing."""
+        try:
+            from playwright import sync_api
+        except ImportError:
+            self.skipTest("playwright is not installed, which the previous test covers")
+
+        from core.benchmark import discovery
+        real = sync_api.sync_playwright
+
+        class Failing:
+            def __enter__(self):
+                raise RuntimeError("Executable doesn't exist")
+
+            def __exit__(self, *exc):
+                return False
+
+        sync_api.sync_playwright = lambda: Failing()
+        try:
+            self.assertIsNone(discovery.browser_execution_driver("http://127.0.0.1:1"))
+        finally:
+            sync_api.sync_playwright = real
+
+    def test_a_run_without_a_browser_says_so_in_its_report(self):
+        """So a recall of 0.000 for xss can never be read as a detection result."""
+        report = {"browser_execution": False, "lab": "x", "origin": "http://127.0.0.1:1",
+                  "per_class": [], "requests_sent": 0, "runtime_seconds": 0.0,
+                  "findings": {"total": 0, "validated": 0}, "unscored_confirmations": [],
+                  "overall": {"true_positives": 0, "false_positives": 0, "false_negatives": 0,
+                              "true_negatives": 0, "inconclusive": 0, "not_executed": 0,
+                              "cases": 0, "precision": None, "recall": None, "f1": None,
+                              "inconclusive_rate": None},
+                  "coverage": {"routes_registered": 0, "routes_tested": 0, "route_coverage": None,
+                               "untested_routes": []}}
+        text = format_report(report)
+        self.assertIn("browser execution: NONE", text)
+        self.assertIn("xss cannot reach SUPPORTED without it", text)
+        report["browser_execution"] = True
+        self.assertIn("real Chromium", format_report(report))
+
+
 class RecallAccountingTests(unittest.TestCase):
     """A real vulnerability that was never attempted is still a miss."""
 

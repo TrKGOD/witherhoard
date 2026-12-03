@@ -29,10 +29,10 @@ from dataclasses import dataclass, field
 _MARKER = re.compile(r"wh[0-9a-f]{10,12}\Z")
 
 # Two primes, so the product is distinctive and cannot plausibly occur in a page by chance. The
-# caller chooses them, which is the whole point: the server returning 62616133 means the server
+# caller chooses them, which is the whole point: the server returning 62615533 means the server
 # evaluated an expression this probe supplied.
 SSTI_FACTORS = (7919, 7907)
-SSTI_PRODUCT = SSTI_FACTORS[0] * SSTI_FACTORS[1]        # 62616133
+SSTI_PRODUCT = SSTI_FACTORS[0] * SSTI_FACTORS[1]        # 62615533
 
 # One request can only carry one value per parameter, so the SSTI probe packs one expression per
 # engine family and the oracle reports which family evaluated it.
