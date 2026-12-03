@@ -174,7 +174,14 @@ have no name signal at all.
 | `ssti`, `open_redirect` | 1 → up to 4 | unchanged here: no other declared parameter carries their signal |
 
 `MAX_PROBED_PARAMETERS` (4) is what keeps this from turning one endpoint into a spray; it
-multiplies requests per endpoint, so raise it deliberately.
+multiplies requests per endpoint, so raise it deliberately. Which 4 is decided by **sort
+order**, never by the order discovery registered the parameters in: hint priority then
+alphabetical for the classes that rank (`probe_parameters`), alphabetical for `xss` and
+`sqli`, which have no hint list. The cap decides which parameters are tested at all, and
+the parameter is part of the hypothesis id, so an unordered subset would make both the
+coverage and the ids depend on crawl order -- a re-crawl would mint ids for a different
+subset, the planner would stop recognising tests it had already run, and the target would
+be probed again for parameters already covered.
 
 ### Without a browser
 

@@ -15,6 +15,7 @@ from core.store import StateStore
 from core.graph import AttackGraph, GraphIngestor, GraphQuery
 from core.planner import (AdaptivePlanner, Hypothesis, HypothesisStore, PlannerBudget,
                           PlannerError, PolicyValidator, generate_candidates, score_hypothesis)
+from core.probes import MAX_PROBED_PARAMETERS
 
 SCOPE = {"allowed_domains": ["app.local"], "allowed_http_ports": [443, 80],
          "allowed_applications": [], "allowed_ips": [], "allowed_cidrs": [], "excluded_assets": []}
@@ -95,6 +96,40 @@ class CandidateGenerationTests(PlannerTestBase):
         bare = self.ing.register_endpoint("GET", ORIGIN, "/health")
         cands = [c for c in generate_candidates(self.graph, "eng") if c.target_node_id == bare]
         self.assertEqual(cands, [])
+
+    def test_the_capped_parameter_subset_is_chosen_by_sort_order_not_discovery_order(self):
+        """Which parameters get probed must not depend on the order they were registered in.
+
+        `_endpoint_parameters` returns the rows of `graph.edges("ACCEPTS", src_id=...)`, and that
+        query's SQL orders by `edge_type` alone -- a constant when filtering on one type -- so the
+        row order is whatever SQLite returns, in practice insertion order. Slicing that to
+        `MAX_PROBED_PARAMETERS` unsorted left two things depending on crawl order: which
+        parameters are tested at all, and (since migration 015, which puts the parameter in the
+        hypothesis id) the ids themselves -- so a re-crawl in a different order would mint ids for
+        a different subset, the planner would stop recognising tests it had already run, and the
+        target would be probed again for parameters already covered. `probe_parameters` sorts for
+        exactly this reason; sqli and xss have no hint list and so sort at the planner instead.
+        """
+        endpoint = self.ing.register_endpoint("GET", ORIGIN, "/api/wide")
+        inserted = ["zebra", "mango", "apple", "quince", "banana", "cherry"]
+        self.assertGreater(len(inserted), MAX_PROBED_PARAMETERS, "the cap must actually bite")
+        for name in inserted:
+            node = self.graph.upsert_node("parameter", "GET " + ORIGIN + "/api/wide?" + name,
+                                          label=name, trust="observed")
+            self.graph.upsert_edge(endpoint, "ACCEPTS", node, trust="observed")
+        expected = sorted(inserted)[:MAX_PROBED_PARAMETERS]
+        self.assertNotEqual(expected, inserted[:MAX_PROBED_PARAMETERS],
+                            "the fixture must distinguish sort order from insertion order")
+        probed = {}
+        for category in ("sqli", "xss"):
+            probed[category] = sorted(
+                candidate.parameter for candidate in generate_candidates(self.graph, "eng")
+                if candidate.target_node_id == endpoint and candidate.category == category
+                and candidate.parameter)
+            self.assertEqual(probed[category], expected, category + " probed another subset")
+        # Both classes select on the same rule -- any non-sensitive parameter -- so they must
+        # agree; two separately built lists could only ever drift apart.
+        self.assertEqual(probed["sqli"], probed["xss"])
 
     def test_injection_and_reflection_candidates_inherit_the_endpoint_method(self):
         """`state_changing` describes the endpoint, not the probe's intent. It was hardcoded False

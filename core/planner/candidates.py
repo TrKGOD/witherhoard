@@ -118,9 +118,23 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # so each non-sensitive one is its own hypothesis under the same cap. Probing the
             # alphabetically first was the documented narrowness of this class -- one parameter
             # per endpoint, chosen by sort order, with no reason behind the choice.
-            injectable = [label for label in (str(p.get("label") or p["key"]) for p in params)
-                          if not is_sensitive_name(label)][:MAX_PROBED_PARAMETERS]
-            for label in injectable:
+            #
+            # Sorted and de-duplicated BEFORE the cap, which is load-bearing now that the cap
+            # decides *which* parameters get probed and the parameter is part of the hypothesis id
+            # (migration 015). `_endpoint_parameters` returns the rows of
+            # `graph.edges("ACCEPTS", src_id=...)`, and that query orders by `edge_type` alone --
+            # a constant here -- so the row order is whatever SQLite happens to return, in
+            # practice insertion order. Slicing that unsorted would make the tested subset depend
+            # on the order discovery registered the parameters in: after a re-crawl the same
+            # endpoint could mint ids for a different subset, the planner would stop recognising
+            # the tests it had already run, and the target would be probed again for parameters
+            # already covered. `probe_parameters` sorts for exactly this reason; sqli and xss have
+            # no hint list, so it returns nothing for them and they sort here instead. The two
+            # classes share one list because they select on the same rule -- any non-sensitive
+            # parameter -- and two copies of it could only ever drift apart.
+            probeable = sorted({label for label in (str(p.get("label") or p["key"]) for p in params)
+                                if not is_sensitive_name(label)})[:MAX_PROBED_PARAMETERS]
+            for label in probeable:
                 candidates.append(_hyp(
                     engagement_id, "sqli", endpoint, required_identity=identity, parameter=label,
                     proposed_test=f"Send a non-destructive quote-delimited boolean pair to "
@@ -129,7 +143,7 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                     expected="Differential or error behavior indicating unsafe query construction.",
                     supporting=[f"endpoint accepts parameter: {label}"],
                     state_changing=state_changing, confidence=0.25))
-            if not injectable:
+            if not probeable:
                 candidates.append(_hyp(
                     engagement_id, "sqli", endpoint, required_identity=identity,
                     proposed_test=f"Probe {endpoint['key']} for SQL injection; no parameter it "
@@ -141,10 +155,8 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # candidate sink -- so every non-sensitive one is its own hypothesis, capped by
             # `MAX_PROBED_PARAMETERS`. Probing only the alphabetically first was a recall ceiling
             # with nothing behind it: the parameter that happened to sort first is not the one
-            # most likely to reflect.
-            reflectable = [label for label in (str(p.get("label") or p["key"]) for p in params)
-                           if not is_sensitive_name(label)][:MAX_PROBED_PARAMETERS]
-            for label in reflectable:
+            # most likely to reflect. Same selection rule as injection, so the same list.
+            for label in probeable:
                 candidates.append(_hyp(
                     engagement_id, "xss", endpoint, required_identity=identity, parameter=label,
                     proposed_test=f"Probe parameter '{label}' of {endpoint['key']} for reflected "
@@ -152,7 +164,7 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                     expected="Injected marker reaches an executable sink.",
                     supporting=[f"endpoint accepts parameter: {label}"],
                     state_changing=state_changing, confidence=0.2))
-            if not reflectable:
+            if not probeable:
                 # Every parameter here is sensitive, so none can carry a probe. Propose the class
                 # anyway, without a parameter: the executor then records `no_probeable_parameter`
                 # against it. Proposing nothing would be quieter and worse -- the operator would

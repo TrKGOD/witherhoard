@@ -1,6 +1,44 @@
 # Changelog
 
 ## Unreleased
+- **Three defects found by the pre-merge review of this branch, each with a test that fails
+  without the fix** (`templates/active-http-request.schema.json`, `core/active_executor.py`,
+  `core/planner/candidates.py`, `core/validation_engine/oracles.py`).
+  - *An identity label narrower than an identity key.* `identity_label` shipped with the
+    pattern `^[A-Za-z0-9][A-Za-z0-9._@:-]{0,119}$`, which looks reasonable and rejects names
+    real engagements use: the value is an identity key from the engagement's own directory,
+    and that is any non-empty string. `alice+test@example.com`, `svc account`, `_internal`,
+    `tenant/alice` and any non-ASCII name made the SHA-256-pinned manifest unvalidatable, so
+    *every* object- and function-level authorization comparison at that engagement ended as
+    INCONCLUSIVE `plan_refused` -- the whole `lab_verified` vertical, silently, for a reason
+    the operator had no way to connect to the identity's name. The label is now **bounded
+    rather than shaped** (single line, at most 512 characters, control characters refused)
+    and recorded **verbatim**: the resolver compares it for equality with the identity a
+    comparison is attributed to, so the old `strip()[:200]` could itself have broken a
+    comparison (`" alice "` and `"alice"` are two different keys). A manifest whose label
+    could not be recorded is refused in `_validate_request`, before anything is sent, rather
+    than dropped when the evidence is written.
+  - *A nondeterministic parameter subset.* `sqli` and `xss` sliced `[:MAX_PROBED_PARAMETERS]`
+    off `_endpoint_parameters`, whose rows come from `graph.edges("ACCEPTS", ...)` -- a query
+    that orders by `edge_type` alone, a constant when filtering on one type, so the order is
+    whatever SQLite returns. Since migration 015 put the parameter in the hypothesis id, that
+    left both the tested subset and the ids depending on the order discovery happened to
+    register the parameters in: a re-crawl could mint ids for a different subset, the planner
+    would stop recognising tests it had already run, and the target would be probed again for
+    parameters already covered. Both classes now sort (and de-duplicate) before the cap, and
+    share one list, since they select on the same rule. `probe_parameters` already sorted for
+    exactly this reason; it returns nothing for these two, which have no hint list.
+  - *A raw response header in a validation record.* `open_redirect` put the `Location` header
+    into its comparison, which `ValidationRecordStore.persist` writes verbatim while
+    `core/validation_engine/records.py` states a record holds "a comparison summary -- never
+    raw bodies, secrets or tokens". A redirect-shaped parameter (`next`, `returnTo`,
+    `redirect_uri`) names an authentication endpoint more often than not, so on the common
+    REFUTED path -- the application ignores the probe and redirects to its real destination
+    -- that header routinely carries an OAuth authorization code, a `state`, or a
+    password-reset token, and a query parameter is not redacted. It now records the redirect
+    **hostname** and whether a `Location` was present, which is what the verdict turns on
+    and what distinguishes "no Location" from "a relative Location"; every sibling oracle
+    already held that line.
 - **An authorization comparison can no longer be attributed to an identity that did not make it**
   (`core/active_executor.py`, `core/validation_engine/{resolver,facts}.py`,
   `core/pipeline/executor.py`, `core/authorization_execution.py`, `core/security_testing.py`,

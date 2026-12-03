@@ -285,7 +285,20 @@ def open_redirect(request: dict) -> dict:
         target_host = (target.hostname or "").lower()
     except ValueError:
         target, target_host = None, ""
-    comparison = {"status_code": status, "location": location[:300], "probe_host": probe_host,
+    # Deliberately NOT the raw Location header. `ValidationRecordStore.persist` writes this dict
+    # verbatim, and `core/validation_engine/records.py` states that a record stores "references
+    # and a comparison summary -- never raw bodies, secrets or tokens". A redirect-shaped
+    # parameter (`next`, `returnTo`, `redirect_uri`) is overwhelmingly part of an authentication
+    # flow, so when the application ignores the probe and redirects to its real destination the
+    # header routinely carries an OAuth authorization code, a `state`, or a password-reset token
+    # -- and `core/redaction.py` does not strip a query parameter, so storing the header would
+    # put that in the engagement database permanently. Nothing is lost: the verdict turns on the
+    # hostname and on where the marker landed, which is all recorded below. `location_present`
+    # separates "a 3xx with no Location at all" from "a relative Location", which both leave
+    # `redirect_host` empty. Every sibling oracle holds the same line -- ssti records engine
+    # tags, path_traversal records signature names, never the content that matched.
+    comparison = {"status_code": status, "location_present": bool(location),
+                  "probe_host": probe_host,
                   "redirect_host": target_host, "application_host": application_host,
                   "marker_in_location": marker in location,
                   "marker_in_redirect_host": bool(target_host) and marker in target_host}

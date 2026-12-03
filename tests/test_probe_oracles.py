@@ -10,6 +10,7 @@ report, and each of those is tested by name:
 ``tests/test_discovery_benchmark.py`` then drives the same oracles through the real broker against
 a lab that serves exactly these traps, so the rejections are verified end to end as well as here.
 """
+import json
 import unittest
 
 from core.probes import (PARAMETER_HINTS, PROBES, SSTI_FACTORS, SSTI_PRODUCT, ProbeError,
@@ -377,3 +378,42 @@ class PathTraversalOracleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComparisonSummaryTests(unittest.TestCase):
+    """A validation record stores a comparison summary, never a raw response value.
+
+    `ValidationRecordStore.persist` writes the oracle's `comparison` dict verbatim, and
+    `core/validation_engine/records.py` states a record holds "references and a comparison
+    summary -- never raw bodies, secrets or tokens". The redirect oracle stored the raw
+    `Location` header, which on the auth-flow endpoints a redirect-shaped parameter names is
+    routinely where an OAuth authorization code or a reset token lives.
+    """
+    MARKER = "wh0123456789"
+
+    def comparison(self, location):
+        host = self.MARKER + ".invalid"
+        return open_redirect({"marker": self.MARKER, "probe_host": host, "status_code": 302,
+                              "request_url": APP,
+                              "response_headers": {"Location": location}})["comparison"]
+
+    def test_the_raw_location_header_is_not_part_of_the_comparison(self):
+        secret = "https://app.local/callback?code=4/0AY-authorization-code&state=opaque"
+        comparison = self.comparison(secret)
+        serialized = json.dumps(comparison, sort_keys=True)
+        self.assertNotIn("authorization-code", serialized)
+        self.assertNotIn("code=", serialized)
+        self.assertNotIn(secret, serialized)
+        # What the verdict actually turns on is still recorded.
+        self.assertEqual(comparison["redirect_host"], "app.local")
+        self.assertIs(comparison["location_present"], True)
+        self.assertIs(comparison["marker_in_location"], False)
+
+    def test_a_missing_location_is_distinguishable_from_a_relative_one(self):
+        """Both leave `redirect_host` empty, and they are different findings: no Location at all
+        is inconclusive, while a relative one refutes. `location_present` is what separates them
+        once the raw header is no longer stored."""
+        absent, relative = self.comparison(""), self.comparison("/login?next=x")
+        self.assertEqual(absent["redirect_host"], relative["redirect_host"])
+        self.assertIs(absent["location_present"], False)
+        self.assertIs(relative["location_present"], True)
