@@ -74,6 +74,18 @@ class Probe:
     detail: dict = field(default_factory=dict)
 
 
+def open_redirect_probe_host(marker: str) -> str:
+    """The host an open-redirect probe sends people to, derived from the marker alone.
+
+    One definition shared by the probe builder and the resolver that judges it, so the host the
+    oracle compares the `Location` header against is never a separate, caller-supplied opinion
+    about where the probe pointed.
+    """
+    if not _MARKER.fullmatch(str(marker or "")):
+        raise ProbeError("a redirect probe host needs a transport-stable marker: " + str(marker))
+    return marker + ".invalid"
+
+
 def open_redirect_probe(nonce: str | None = None) -> Probe:
     """A redirect destination on a reserved host that can never resolve or belong to anyone.
 
@@ -82,9 +94,40 @@ def open_redirect_probe(nonce: str | None = None) -> Probe:
     ``Location`` *hostname* became this host.
     """
     marker = new_marker(nonce)
-    host = marker + ".invalid"
+    host = open_redirect_probe_host(marker)
     return Probe("open_redirect", marker, "https://" + host + "/cb",
                  {"probe_host": host, "scheme": "https"})
+
+
+def ssti_expectations(marker: str) -> dict:
+    """What an SSTI probe carrying ``marker`` must look like, derived from the marker alone.
+
+    This is the single definition of the probe's arithmetic and of both fenced forms, so the
+    builder that sends the probe and the resolver that judges it cannot drift apart. It is a pure
+    function of the marker: nothing a caller says can change what counts as evaluated.
+
+    Two forms per engine family, and the distinction between them is the whole test:
+
+    * ``literals[tag]`` -- the expression as it was SENT. Seeing it back means the application
+      echoed the probe without evaluating it, which REFUTES template injection.
+    * ``expected[tag]`` -- the expression REPLACED BY ITS PRODUCT. Only a server that evaluated
+      the expression can produce this, so it is the only form that supports a finding.
+
+    Confusing the two is a false-positive path: nominating the literal form as the expected one
+    turns every page that merely reflects the payload into a confirmed finding.
+    """
+    if not _MARKER.fullmatch(str(marker or "")):
+        raise ProbeError("ssti expectations need a transport-stable marker: " + str(marker))
+    left, right = SSTI_FACTORS
+    segments, expected, literals = [], {}, {}
+    for tag, template in SSTI_SYNTAXES:
+        fence = marker + tag
+        expression = template % (left, right)
+        segments.append(f"{fence}-{expression}-{fence}")
+        expected[tag] = f"{fence}-{SSTI_PRODUCT}-{fence}"
+        literals[tag] = f"{fence}-{expression}-{fence}"
+    return {"payload": " ".join(segments), "expected": expected, "literals": literals,
+            "product": SSTI_PRODUCT, "factors": list(SSTI_FACTORS)}
 
 
 def ssti_probe(nonce: str | None = None) -> Probe:
@@ -95,17 +138,8 @@ def ssti_probe(nonce: str | None = None) -> Probe:
     was*, not merely somewhere in the page.
     """
     marker = new_marker(nonce)
-    left, right = SSTI_FACTORS
-    segments, expected, literals = [], {}, {}
-    for tag, template in SSTI_SYNTAXES:
-        fence = marker + tag
-        expression = template % (left, right)
-        segments.append(f"{fence}-{expression}-{fence}")
-        expected[tag] = f"{fence}-{SSTI_PRODUCT}-{fence}"
-        literals[tag] = f"{fence}-{expression}-{fence}"
-    return Probe("ssti", marker, " ".join(segments),
-                 {"expected": expected, "literals": literals, "product": SSTI_PRODUCT,
-                  "factors": list(SSTI_FACTORS)})
+    detail = ssti_expectations(marker)
+    return Probe("ssti", marker, detail.pop("payload"), detail)
 
 
 def path_traversal_probe(target: str = "unix_passwd", *, depth: int = TRAVERSAL_DEPTH) -> Probe:
@@ -126,6 +160,22 @@ def path_traversal_probe(target: str = "unix_passwd", *, depth: int = TRAVERSAL_
     # by reflection, so there is nothing to mark. It identifies the probe in the record instead.
     return Probe("path_traversal", new_marker(), payload,
                  {"target": name, "relative_path": relative, "depth": int(depth)})
+
+
+def traversal_target_for_payload(payload: str) -> str:
+    """Which traversal target ``payload`` actually asked for, by its own trailing path.
+
+    A traversal verdict is "the response carries the content signature of file X", so the file the
+    request asked for and the signature it is judged against have to be the same file. Deriving
+    the target from the payload is what makes that true by construction: there is no second,
+    caller-supplied opinion about which file was requested, so a payload for one target cannot be
+    judged against another's signature.
+    """
+    text = str(payload or "").replace("\\", "/")
+    for name, relative, _patterns in TRAVERSAL_TARGETS:
+        if text.endswith(relative):
+            return name
+    raise ProbeError("the payload does not ask for any known traversal target: " + str(payload))
 
 
 def traversal_signatures(target: str):
@@ -169,22 +219,42 @@ def parameter_hint(name: str, kind: str) -> str | None:
     return next((hint for hint in PARAMETER_HINTS.get(kind, ()) if hint in lowered), None)
 
 
-def choose_probe_parameter(names, kind: str):
-    """Pick the parameter a ``kind`` probe should carry, deterministically.
+#: How many parameters of one endpoint a single class will probe. Testing every parameter of a
+#: wide endpoint is how a scanner turns one finding into a hundred requests, so the ranking below
+#: decides which are worth it and this caps the rest. Raise it deliberately, with the request
+#: budget in view -- it multiplies requests per endpoint, not per engagement.
+MAX_PROBED_PARAMETERS = 4
 
-    Returns ``(name, matched_hint)`` or ``None``. Ordering is by hint priority and then
-    alphabetical, so the same surface yields the same request on a repeat run -- which is what
-    lets the planner recognise a test it has already performed.
+
+def probe_parameters(names, kind: str, limit: int = MAX_PROBED_PARAMETERS) -> list:
+    """Every parameter worth carrying a ``kind`` probe, best first.
+
+    Returns ``[(name, matched_hint), ...]``. Ordering is by hint priority and then alphabetical,
+    so the same surface yields the same requests on a repeat run -- which is what lets the planner
+    recognise a test it has already performed.
+
+    Probing only the best-ranked parameter was a real recall ceiling: an endpoint taking both
+    ``page`` and ``file`` got one traversal probe, and whichever parameter lost the ranking was
+    never tested at all. The planner now proposes one hypothesis per parameter, so each is its own
+    test with its own evidence, and `limit` keeps a wide endpoint from flooding the budget.
     """
+    cleaned = sorted({str(item or "").strip() for item in names or () if str(item or "").strip()})
+    hints = PARAMETER_HINTS.get(kind, ())
     scored = []
-    for name in sorted({str(item or "").strip() for item in names or () if str(item or "").strip()}):
+    for name in cleaned:
         hint = parameter_hint(name, kind)
         if hint is None:
             continue
-        hints = PARAMETER_HINTS.get(kind, ())
         rank = hints.index(hint) if hint in hints else len(hints)
         scored.append((rank, name, hint))
-    if not scored:
-        return None
     scored.sort()
-    return scored[0][1], scored[0][2]
+    return [(name, hint) for _rank, name, hint in scored[:max(0, int(limit))]]
+
+
+def choose_probe_parameter(names, kind: str):
+    """The single best parameter for a ``kind`` probe, or ``None``.
+
+    Kept as the one-parameter view of `probe_parameters`, so both answers come from one ranking.
+    """
+    ranked = probe_parameters(names, kind, limit=1)
+    return ranked[0] if ranked else None

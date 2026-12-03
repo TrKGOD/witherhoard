@@ -24,6 +24,8 @@ from urllib.parse import unquote, urlsplit
 
 from core.authorization_testing import response_fingerprint
 from core.evidence import EvidenceError
+from core.probes import (ProbeError, open_redirect_probe_host, ssti_expectations,
+                         traversal_target_for_payload)
 from core.validation_engine.errors import EvidenceResolutionError, ValidationError
 
 RESPONSE = "http_response"
@@ -67,21 +69,35 @@ SPECS = {
     # was sent, so a caller cannot describe a probe it did not execute.
     "open_redirect": {
         "roles": {"request": REQUEST, "response": RESPONSE},
-        "inline": ("status_code", "response_headers", "response_body", "request_url"),
-        "context": ("marker", "probe_host")},
+        "inline": ("status_code", "response_headers", "response_body", "request_url",
+                   "probe_host"),
+        "context": ("marker",)},
+    # Both of these take the marker/payload and NOTHING else that bears on the verdict: the forms
+    # the oracle compares against are derived from `core.probes`, so a caller cannot nominate them.
     "ssti": {
         "roles": {"request": REQUEST, "response": RESPONSE},
-        "inline": ("response_body", "status_code"),
-        "context": ("marker", "expected", "literals", "product", "factors")},
+        "inline": ("response_body", "status_code", "expected", "literals", "product", "factors"),
+        "context": ("marker",)},
     "path_traversal": {
         "roles": {"request": REQUEST, "response": RESPONSE},
-        "inline": ("response_body", "response_body_truncated", "status_code"),
-        "context": ("marker", "target", "payload")},
+        "inline": ("response_body", "response_body_truncated", "status_code", "target"),
+        "context": ("marker", "payload")},
     "security_header": {
         "roles": {"response": RESPONSE},
         "inline": ("response_headers",),
         "context": ("required_header",)},
 }
+
+
+
+def validation_context_keys(vulnerability_class: str) -> tuple:
+    """The context keys this class's validation still takes from its caller.
+
+    SPECS is the one place that decides what a caller may describe, so the pipeline asks here
+    rather than keeping its own list: a key moved out of `context` (because the resolver derives
+    it now) stops being sent, instead of being sent and refused.
+    """
+    return tuple(SPECS.get(str(vulnerability_class), {}).get("context", ()))
 
 
 class EvidenceResolver:
@@ -264,60 +280,74 @@ class EvidenceResolver:
         return url
 
     def _build_open_redirect(self, loaded, context, facts):
+        """The host the `Location` header is compared against is derived, never declared.
+
+        It is the value that decides this verdict on its own. As caller context it was a false
+        positive waiting to happen: declaring the application's own host confirmed a benign
+        same-origin redirect, because the oracle's equality check is reached before its
+        same-origin refutation. Deriving it from the marker -- and requiring that the derived host
+        really was in the executed request -- leaves nothing to declare.
+        """
         marker = str(context.get("marker", "")).strip()
-        url = self._sent(loaded, marker, what="redirect probe marker")
-        probe_host = str(context.get("probe_host") or (marker + ".invalid")).strip().lower()
-        # The host is what the oracle COMPARES AGAINST, so it is the one piece of caller context
-        # that decides the verdict on its own. Tying it to the marker -- the only thing confirmed
-        # to have been in the executed request -- is what makes it evidence rather than an
-        # assertion. Without this a caller could declare the application's own host as its probe
-        # host and a benign same-origin redirect would be confirmed as an open redirect, because
-        # the oracle's equality check is reached before its same-origin refutation.
-        if marker not in probe_host:
-            raise ValidationError(
-                "The declared redirect probe host does not carry this probe's marker, so it is "
-                "not a host the probe can be shown to have supplied")
-        self._sent(loaded, probe_host, what="redirect probe host")
+        try:
+            probe_host = open_redirect_probe_host(marker)
+        except ProbeError as exc:
+            raise ValidationError("open_redirect validation needs this probe's own marker: "
+                                  + str(exc))
+        url = self._sent(loaded, probe_host, what="redirect probe host")
         application_host = (urlsplit(url).hostname or "").lower()
         if probe_host == application_host:
             raise ValidationError(
-                "The declared redirect probe host is the application's own host; a redirect to "
-                "the application itself can never be an open redirect")
+                "The redirect probe host is the application's own host; a redirect to the "
+                "application itself can never be an open redirect")
         response = loaded["response"]
         return {"marker": marker, "probe_host": probe_host,
                 "status_code": response["status_code"],
                 "response_headers": response["response_headers"], "request_url": url}
 
     def _build_ssti(self, loaded, context, facts):
+        """Judge the probe that was sent, against forms this layer derives for itself.
+
+        `expected` and `literals` used to be caller context, checked only for being fenced by the
+        marker. That let a caller nominate the LITERAL form as the expected one: it is fenced, so
+        the check passed, and any page that merely echoed the payload then matched it -- pure
+        reflection confirmed as template injection, with the product nowhere in the body. Both
+        forms now come from `ssti_expectations`, a pure function of the marker, and every
+        engine-specific expression must appear in the stored request. There is nothing left for a
+        caller to describe.
+        """
         marker = str(context.get("marker", "")).strip()
-        self._sent(loaded, marker, what="template probe marker")
-        expected = context.get("expected")
-        if not isinstance(expected, dict) or not expected:
-            raise ValidationError("ssti validation requires the probe's expected evaluated forms")
-        # Each expected form is a needle the oracle searches the response for, so an unfenced one
-        # would confirm template injection from any page containing that string -- "Welcome" as an
-        # expected form makes every welcome page a finding. The fence IS the marker, which is the
-        # part confirmed to have been sent, so requiring it here is what keeps the needle tied to
-        # the probe. The literal forms are held to the same rule: they decide a REFUTED verdict.
-        literals = context.get("literals") or {}
-        if not isinstance(literals, dict):
-            raise ValidationError("ssti literal forms must be a mapping of engine to expression")
-        for label, forms in (("expected", expected), ("literal", literals)):
-            for tag, needle in forms.items():
-                if marker not in str(needle):
-                    raise ValidationError(
-                        f"The {label} form for '{tag}' is not fenced by this probe's marker, so a "
-                        "response matching it would say nothing about the probe that was sent")
-        return {"marker": marker, "expected": expected, "literals": literals,
-                "product": context.get("product"), "factors": context.get("factors"),
+        try:
+            derived = ssti_expectations(marker)
+        except ProbeError as exc:
+            raise ValidationError("ssti validation needs this probe's own marker: " + str(exc))
+        # Each family's expression is space-free and fenced, so it survives URL encoding intact and
+        # can be matched against the request one engine at a time.
+        for tag, literal in derived["literals"].items():
+            self._sent(loaded, literal, what=f"ssti {tag} expression")
+        return {"marker": marker, "expected": derived["expected"], "literals": derived["literals"],
+                "product": derived["product"], "factors": derived["factors"],
                 "response_body": loaded["response"]["response_excerpt"] or "",
                 "status_code": loaded["response"]["status_code"]}
 
     def _build_path_traversal(self, loaded, context, facts):
+        """The signature judged is the signature of the file the request actually asked for.
+
+        `target` used to be caller context, validated only as a *known* target name. A payload
+        asking for `etc/passwd` could therefore be judged against the Windows-ini signature, and
+        any page containing a line like `[fonts]` confirmed disclosure of a file the request never
+        requested. The target is now derived from the payload, which is itself checked against the
+        stored request, so the two cannot disagree.
+        """
         payload = str(context.get("payload", "")).strip()
         self._sent(loaded, payload, what="traversal payload")
+        try:
+            target = traversal_target_for_payload(payload)
+        except ProbeError as exc:
+            raise ValidationError("traversal validation needs a payload that names a known "
+                                  "target: " + str(exc))
         response = loaded["response"]
-        return {"marker": context.get("marker"), "target": context.get("target"), "payload": payload,
+        return {"marker": context.get("marker"), "target": target, "payload": payload,
                 "response_body": response["response_excerpt"] or "",
                 "response_body_truncated": response["response_body_truncated"],
                 "status_code": response["status_code"]}

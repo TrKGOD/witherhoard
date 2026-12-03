@@ -53,7 +53,8 @@ from core.store import new_id
 from core.tools.profiles import ProfilePolicy
 from core.tools.selection import CapabilityRequest, ToolSelector
 from core.validation_engine import (EvidenceResolver, ExploitValidationEngine, FindingValidator,
-                                    GraphFacts, SUPPORTED, ValidationError, ValidationRecordStore)
+                                    GraphFacts, SUPPORTED, ValidationError, ValidationRecordStore,
+                                    validation_context_keys)
 from core.validation_engine.oracles import evidence_request
 
 _READ_METHODS = ("GET", "HEAD")
@@ -287,23 +288,11 @@ class PipelineExecutor:
             name = str(parameter.get("label") or "").strip()
             if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
                 names.append(name)
-        if not names:
-            return {"reason": "no_probeable_parameter", "needs": [evidence_request(
-                "identify_reflected_parameter",
-                "the endpoint has no observed, non-sensitive parameter that can carry a probe",
-                endpoint=node["key"])]}
-        # The same chooser the planner used, so the request probes the parameter the hypothesis was
-        # proposed about. Reflection has no name signal and takes the first in a stable order.
-        if strategy.probe:
-            chosen = choose_probe_parameter(names, strategy.probe)
-            if chosen is None:
-                return {"reason": "no_parameter_carries_this_classes_signal", "needs": [evidence_request(
-                    "identify_candidate_parameter",
-                    f"no observed parameter's name suggests it carries a {strategy.probe} signal",
-                    endpoint=node["key"], observed=sorted(names))]}
-            parameter = chosen[0]
-        else:
-            parameter = sorted(names)[0]
+        parameter, failure = self._select_parameter(
+            hypothesis, node, names, kind=strategy.probe,
+            request_kind="identify_reflected_parameter")
+        if failure is not None:
+            return failure
         if strategy.probe:
             try:
                 built = PROBES[strategy.probe]()
@@ -327,6 +316,41 @@ class PipelineExecutor:
                 "payload": probe["payload"], "probe_detail": probe["detail"], "parameter": parameter,
                 "secret_headers": headers or {}, "identity": named if headers else None,
                 "requested_identity": named}
+
+    def _select_parameter(self, hypothesis, node, names, *, kind, request_kind):
+        """The parameter this hypothesis is about, or the error dict explaining why there is none.
+
+        Shared by every parameter-shaped class so the rule exists once. The hypothesis names its
+        parameter and its identity includes it (migration 015), so the request probes that one and
+        no other. Falling back to the shared ranking keeps hypotheses proposed before that column
+        existed -- and any an operator submits by hand without naming a parameter -- executable on
+        exactly the rule the planner would have applied.
+        """
+        if not names:
+            return None, {"reason": "no_probeable_parameter", "needs": [evidence_request(
+                request_kind,
+                "the endpoint has no observed, non-sensitive parameter that can carry a probe",
+                endpoint=node["key"])]}
+        wanted = str(hypothesis.get("parameter") or "").strip()
+        if wanted:
+            if wanted not in names:
+                return None, {"reason": "hypothesis_parameter_not_observed", "needs": [
+                    evidence_request(
+                        "identify_candidate_parameter",
+                        "the parameter this hypothesis is about is no longer an observed, "
+                        "non-sensitive parameter of the endpoint",
+                        endpoint=node["key"], parameter=wanted, observed=sorted(names))]}
+            return wanted, None
+        if kind:
+            chosen = choose_probe_parameter(names, kind)
+            if chosen is None:
+                return None, {"reason": "no_parameter_carries_this_classes_signal", "needs": [
+                    evidence_request(
+                        "identify_candidate_parameter",
+                        f"no observed parameter's name suggests it carries a {kind} signal",
+                        endpoint=node["key"], observed=sorted(names))]}
+            return chosen[0], None
+        return sorted(names)[0], None
 
     def _plan_sqli(self, hypothesis) -> dict:
         """A baseline and a quote-delimited true/false boolean pair against one query parameter.
@@ -359,12 +383,10 @@ class PipelineExecutor:
             name = str(parameter.get("label") or "").strip()
             if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
                 names.append(name)
-        if not names:
-            return {"reason": "no_probeable_parameter", "needs": [evidence_request(
-                "identify_injectable_parameter",
-                "the endpoint has no observed, non-sensitive parameter that can carry a probe",
-                endpoint=node["key"])]}
-        parameter = sorted(names)[0]
+        parameter, failure = self._select_parameter(
+            hypothesis, node, names, kind="", request_kind="identify_injectable_parameter")
+        if failure is not None:
+            return failure
         base = urlsplit(attrs["origin"].rstrip("/") + path)
 
         def url_for(value):
@@ -544,12 +566,15 @@ class PipelineExecutor:
                 "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
                 evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
 
-        # The probe's own description travels with the request; the resolver takes only the keys
-        # its spec names, and re-checks that the probe really was in the executed request, so a
-        # caller cannot describe a probe it did not send.
+        # Only the part of the probe's description that the validation contract still accepts from
+        # a caller travels with the request -- the contract names those keys, and derives the rest
+        # from the probe itself. It also re-checks that the probe really was in the executed
+        # request, so a caller cannot describe a probe it did not send.
+        accepted = validation_context_keys(strategy.vulnerability_class)
+        detail = {key: value for key, value in (plan.get("probe_detail") or {}).items()
+                  if key in accepted}
         request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
-                   "marker": plan["marker"], "payload": plan["payload"],
-                   **dict(plan.get("probe_detail") or {}),
+                   "marker": plan["marker"], "payload": plan["payload"], **detail,
                    "evidence": {"request": refs[0], "response": refs[1]}}
         try:
             record = self.engine.validate(request)
