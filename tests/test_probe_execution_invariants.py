@@ -135,14 +135,46 @@ class SensitiveParameterTests(unittest.TestCase):
                 self.assertTrue(is_sensitive_name(name),
                                 "a probe placed here would be judged on a redacted request")
 
-    def test_the_planner_filters_sensitive_names_before_choosing(self):
-        """`candidates.py` filters with `is_sensitive_name` before `choose_probe_parameter`."""
-        import inspect
+    def test_the_planner_never_proposes_a_probe_for_a_sensitive_parameter(self):
+        """Asserted on the hypotheses the planner actually produces, not on its source text.
 
-        from core.planner import candidates
-        source = inspect.getsource(candidates.generate_candidates)
-        self.assertIn("is_sensitive_name", source)
-        self.assertIn("choose_probe_parameter", source)
+        This used to grep `generate_candidates` for the names of the two functions it called,
+        which stopped meaning anything the moment the selection function was renamed -- the test
+        failed while the behaviour it cared about was intact. The rule is about output: whatever
+        the planner calls, no hypothesis may name a credential-shaped parameter.
+        """
+        import tempfile
+        from pathlib import Path
+
+        from core.graph import AttackGraph, GraphIngestor
+        from core.planner.candidates import generate_candidates
+        from core.store import StateStore
+        from scripts.migrate import migrate
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            db = str(Path(directory) / "s.sqlite3")
+            migrate(db)
+            store = StateStore(db)
+            try:
+                store.create_engagement("eng", "AUTH", {}, {}, status="active")
+                graph = AttackGraph(store.connection, "eng")
+                ingest = GraphIngestor(graph)
+                node = ingest.register_endpoint("GET", "https://app.local", "/search",
+                                                trust="observed", provenance="discovery")
+                for label in ("q", "file", "session_token", "api_key"):
+                    param = graph.upsert_node("parameter", f"GET https://app.local/search?{label}",
+                                              label=label, trust="observed",
+                                              provenance=[{"source": "discovery"}])
+                    graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                                      provenance=[{"source": "discovery"}])
+                named = {hyp.parameter for hyp in generate_candidates(graph, "eng") if hyp.parameter}
+                self.assertTrue(named, "the planner must propose parameter-specific hypotheses")
+                self.assertNotIn("session_token", named)
+                self.assertNotIn("api_key", named)
+                self.assertIn("q", named, "a safe parameter must still be probed")
+                self.assertIn("file", named)
+            finally:
+                store.close()
 
     def test_the_executor_filters_sensitive_names_too(self):
         """Independently of the planner: the executor re-checks rather than trusting it."""

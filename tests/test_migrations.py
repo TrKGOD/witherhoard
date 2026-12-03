@@ -77,17 +77,20 @@ class FreshDatabaseTests(unittest.TestCase):
             copy = Path(d) / "migrations"
             shutil.copytree(MIGRATIONS, copy)
             migrate(self.db, directory=copy)
-            (copy / "999_bad.sql").write_text(
-                "CREATE TABLE half_done (x INTEGER);\nTHIS IS NOT SQL;\n", encoding="utf-8")
-            # versions 015..998 are absent -> contiguity error first; give it the next number instead
-            (copy / "999_bad.sql").rename(copy / "015_bad.sql")
+            # Migrations must be contiguous, so the broken one takes the NEXT free version
+            # -- derived, not hardcoded, or this test breaks whenever a real migration is
+            # added.
+            nxt = max(discover(copy)) + 1
+            (copy / f"{nxt:03d}_bad.sql").write_text(
+                'CREATE TABLE half_done (x INTEGER);\nTHIS IS NOT SQL;\n', encoding="utf-8")
             with self.assertRaises(sqlite3.DatabaseError):
                 migrate(self.db, directory=copy)
             con = sqlite3.connect(self.db)
             try:
                 self.assertIsNone(con.execute(
                     "SELECT name FROM sqlite_master WHERE name='half_done'").fetchone())
-                self.assertIsNone(con.execute("SELECT 1 FROM schema_migrations WHERE version=15").fetchone())
+                self.assertIsNone(con.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version=?", (nxt,)).fetchone())
             finally:
                 con.close()
 
@@ -144,7 +147,12 @@ class UpgradeWithHistoricalDataTests(unittest.TestCase):
                   for t in ("engagements", "tasks", "findings", "evidence", "active_request_log",
                             "worker_executions", "audit_events", "validation_records", "planner_hypotheses")}
         self.con.close()
-        self.assertEqual(migrate(self.db), ["14: execution_ledger"])
+        # Everything after the seeded schema version, derived so that adding a migration does not
+        # turn this into a failing test -- what it is actually about is the row counts below.
+        expected = [f"{version}: {path.stem.split('_', 1)[1]}"
+                    for version, (_sql, path) in sorted(discover(MIGRATIONS).items())
+                    if version > 13]
+        self.assertEqual(migrate(self.db), expected)
         self.con = sqlite3.connect(self.db)
         self.con.row_factory = sqlite3.Row
         after = {t: self.con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in before}

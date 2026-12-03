@@ -14,7 +14,7 @@ from __future__ import annotations
 from core.graph.paths import propose_attack_paths
 from core.graph.store import AttackGraph
 from core.planner.hypothesis import Hypothesis
-from core.probes import choose_probe_parameter
+from core.probes import MAX_PROBED_PARAMETERS, probe_parameters
 from core.redaction import is_sensitive_name
 
 FAMILIES = {
@@ -56,9 +56,10 @@ def _endpoint_parameters(graph: AttackGraph, endpoint_id: str) -> list[dict]:
 
 
 def _hyp(engagement_id, category, endpoint, *, required_identity=None, proposed_test, expected,
-         supporting=(), state_changing=False, confidence=0.2, preconditions=()):
+         supporting=(), state_changing=False, confidence=0.2, preconditions=(), parameter=None):
     meta = FAMILIES[category]
     return Hypothesis(
+        parameter=parameter,
         engagement_id=engagement_id, category=category, test_class=meta["test_class"],
         skill=meta["skill"], risk=meta["risk"], target_node_id=endpoint["node_id"],
         target_label=endpoint.get("label") or endpoint.get("key"),
@@ -113,18 +114,58 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # idor_bola families, so an injection or reflection probe against a POST/PUT/PATCH/
             # DELETE endpoint reached READY without the operator approval that
             # `PolicyValidator.validate` exists to require.
-            candidates.append(_hyp(
-                engagement_id, "sqli", endpoint, required_identity=identity,
-                proposed_test=f"Send non-destructive SQL-injection probes to parameters [{names}] of {endpoint['key']}.",
-                expected="Differential or error behavior indicating unsafe query construction.",
-                supporting=[f"endpoint accepts parameters: {names}"],
-                state_changing=state_changing, confidence=0.25))
-            candidates.append(_hyp(
-                engagement_id, "xss", endpoint, required_identity=identity,
-                proposed_test=f"Probe parameters [{names}] of {endpoint['key']} for reflected/stored XSS with browser evidence.",
-                expected="Injected marker reaches an executable sink.",
-                supporting=[f"endpoint accepts parameters: {names}"],
-                state_changing=state_changing, confidence=0.2))
+            # Injection has no name signal either: any parameter reaching a query is a candidate,
+            # so each non-sensitive one is its own hypothesis under the same cap. Probing the
+            # alphabetically first was the documented narrowness of this class -- one parameter
+            # per endpoint, chosen by sort order, with no reason behind the choice.
+            injectable = [label for label in (str(p.get("label") or p["key"]) for p in params)
+                          if not is_sensitive_name(label)][:MAX_PROBED_PARAMETERS]
+            for label in injectable:
+                candidates.append(_hyp(
+                    engagement_id, "sqli", endpoint, required_identity=identity, parameter=label,
+                    proposed_test=f"Send a non-destructive quote-delimited boolean pair to "
+                                  f"'{label}' of {endpoint['key']}, with a baseline to control "
+                                  "for a parameter that simply echoes its input.",
+                    expected="Differential or error behavior indicating unsafe query construction.",
+                    supporting=[f"endpoint accepts parameter: {label}"],
+                    state_changing=state_changing, confidence=0.25))
+            if not injectable:
+                candidates.append(_hyp(
+                    engagement_id, "sqli", endpoint, required_identity=identity,
+                    proposed_test=f"Probe {endpoint['key']} for SQL injection; no parameter it "
+                                  "accepts can safely carry a probe.",
+                    expected="Differential or error behavior indicating unsafe query construction.",
+                    supporting=[f"endpoint accepts parameters: {names}"],
+                    state_changing=state_changing, confidence=0.25))
+            # Reflection has no name signal -- any parameter rendered back into a page is a
+            # candidate sink -- so every non-sensitive one is its own hypothesis, capped by
+            # `MAX_PROBED_PARAMETERS`. Probing only the alphabetically first was a recall ceiling
+            # with nothing behind it: the parameter that happened to sort first is not the one
+            # most likely to reflect.
+            reflectable = [label for label in (str(p.get("label") or p["key"]) for p in params)
+                           if not is_sensitive_name(label)][:MAX_PROBED_PARAMETERS]
+            for label in reflectable:
+                candidates.append(_hyp(
+                    engagement_id, "xss", endpoint, required_identity=identity, parameter=label,
+                    proposed_test=f"Probe parameter '{label}' of {endpoint['key']} for reflected "
+                                  "XSS, confirmed only by observed browser execution.",
+                    expected="Injected marker reaches an executable sink.",
+                    supporting=[f"endpoint accepts parameter: {label}"],
+                    state_changing=state_changing, confidence=0.2))
+            if not reflectable:
+                # Every parameter here is sensitive, so none can carry a probe. Propose the class
+                # anyway, without a parameter: the executor then records `no_probeable_parameter`
+                # against it. Proposing nothing would be quieter and worse -- the operator would
+                # see no evidence that reflection had been considered at this endpoint at all,
+                # and coverage reporting would count the endpoint as untested rather than as
+                # tested-and-not-probeable.
+                candidates.append(_hyp(
+                    engagement_id, "xss", endpoint, required_identity=identity,
+                    proposed_test=f"Probe {endpoint['key']} for reflected XSS; no parameter it "
+                                  "accepts can safely carry a probe.",
+                    expected="Injected marker reaches an executable sink.",
+                    supporting=[f"endpoint accepts parameters: {names}"],
+                    state_changing=state_changing, confidence=0.2))
             for param in params:
                 label = str(param.get("label") or param["key"])
                 name = label.lower()
@@ -136,12 +177,13 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                         supporting=[f"url-like parameter: {param.get('label')}"],
                         state_changing=state_changing, confidence=0.3))
 
-            # -- parameter-shaped classes. One hypothesis per (class, endpoint): the hypothesis id
-            # deduplicates on (category, target, identity), so a candidate per parameter would
-            # collapse anyway and leave the probed parameter decided by upsert order. The shared
-            # chooser in core.probes picks it deterministically, and the executor applies the same
-            # rule, so the hypothesis and the request agree without persisting a new column.
-            labels = [str(p.get("label") or p["key"]) for p in params]
+            # -- parameter-shaped classes. One hypothesis per (class, PARAMETER): the hypothesis
+            # id now includes the parameter (migration 015), so candidates no longer collapse into
+            # one per endpoint with the probed parameter decided by ranking alone. Each parameter
+            # is its own test with its own evidence and its own finding; `probe_parameters` ranks
+            # them and caps how many of a wide endpoint get probed.
+            labels = [label for label in (str(p.get("label") or p["key"]) for p in params)
+                      if not is_sensitive_name(label)]
             for category, test, expectation in (
                 ("open_redirect",
                  "Send a reserved .invalid destination in '{param}' of {endpoint} without "
@@ -156,18 +198,16 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                  "fenced per template-engine family.",
                  "The product replaces the expression in the response."),
             ):
-                chosen = choose_probe_parameter(
-                    [label for label in labels if not is_sensitive_name(label)], category)
-                if chosen is None:
-                    continue
-                param, hint = chosen
-                candidates.append(_hyp(
-                    engagement_id, category, endpoint, required_identity=identity,
-                    proposed_test=test.format(param=param, endpoint=endpoint["key"]),
-                    expected=expectation,
-                    supporting=[f"parameter '{param}' selected for {category} (matched '{hint}')"],
-                    state_changing=state_changing,
-                    confidence=0.3 if category != "ssti" else 0.2))
+                for param, hint in probe_parameters(labels, category):
+                    candidates.append(_hyp(
+                        engagement_id, category, endpoint, required_identity=identity,
+                        parameter=param,
+                        proposed_test=test.format(param=param, endpoint=endpoint["key"]),
+                        expected=expectation,
+                        supporting=[f"parameter '{param}' selected for {category} "
+                                    f"(matched '{hint}')"],
+                        state_changing=state_changing,
+                        confidence=0.3 if category != "ssti" else 0.2))
 
         references_object = bool(graph.edges("REFERENCES", src_id=eid))
         if references_object or "{id}" in path_text:

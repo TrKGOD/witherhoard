@@ -20,7 +20,8 @@ from core.benchmark.discovery import (GROUND_TRUTH, ROUTES, ClassResult,
                                       route_of, run_discovery_benchmark)
 from core.benchmark.scenarios import ALLOWED_TEST_CLASSES
 from core.benchmark.vulnerable_lab import (SCORED_CLASSES, TRAPS, VULNERABLE_CLASSES,
-                                           VulnerableLabHandler)
+                                           VulnerableLabHandler, route_parameters)
+from core.probes import MAX_PROBED_PARAMETERS, choose_probe_parameter, probe_parameters
 from core.planner import PlannerBudget
 from tests.lab import LabEngagement
 from tests.support import require_browser_or_skip
@@ -497,3 +498,130 @@ class RecallAccountingTests(unittest.TestCase):
         self.assertIsNone(metrics["precision"])
         self.assertIsNone(metrics["recall"])
         self.assertIsNone(metrics["f1"])
+
+
+class ParameterCoverageTests(unittest.TestCase):
+    """Probing one parameter per endpoint was a recall ceiling with nothing behind it.
+
+    The ranking decided which parameter carried the probe, and whichever name lost was never
+    tested at all -- so a vulnerability in the second-ranked parameter of an endpoint was
+    invisible no matter how good the oracle was. These pin the ranking, the cap, and the fact that
+    both answers come from one definition.
+    """
+
+    def test_every_matching_parameter_is_offered_best_first(self):
+        ranked = probe_parameters(["page", "file", "q", "id"], "path_traversal")
+        self.assertEqual([name for name, _hint in ranked], ["file", "page"],
+                         "both traversal-shaped names, and `file` outranks `page`")
+
+    def test_the_single_pick_is_the_first_of_the_ranking(self):
+        """One definition, two views: `choose_probe_parameter` must not disagree with the list."""
+        for names in (["page", "file"], ["download", "report"], ["q"], []):
+            with self.subTest(names=names):
+                ranked = probe_parameters(names, "path_traversal")
+                self.assertEqual(choose_probe_parameter(names, "path_traversal"),
+                                 ranked[0] if ranked else None)
+
+    def test_a_wide_endpoint_cannot_flood_the_budget(self):
+        many = [f"file{index}" for index in range(20)]
+        self.assertEqual(len(probe_parameters(many, "path_traversal")), MAX_PROBED_PARAMETERS)
+
+    def test_a_parameter_carrying_no_signal_is_not_offered(self):
+        self.assertEqual(probe_parameters(["id", "limit", "offset"], "path_traversal"), [])
+
+
+class CellAggregationTests(unittest.TestCase):
+    """One ground-truth cell is one question, however many parameters answer it."""
+
+    def setUp(self):
+        self.lab = LabEngagement(VulnerableLabHandler,
+                                 allowed_classes=list(ALLOWED_TEST_CLASSES)).open()
+        self.addCleanup(self.lab.close)
+
+    def statuses_for(self, route, category):
+        rows = self.lab.workflow.store.connection.execute(
+            "SELECT parameter,status,target_label FROM planner_hypotheses "
+            "WHERE engagement_id=? AND category=?",
+            (self.lab.engagement_id, category)).fetchall()
+        origin = self.lab.server.origin
+        return {row["parameter"]: row["status"] for row in rows
+                if route_of(row["target_label"], origin) == route}
+
+    def test_a_vulnerability_in_a_second_ranked_parameter_is_found(self):
+        """`/report` is the case the old one-parameter-per-endpoint planner could not reach.
+
+        Its traversal sink is `page`; `file` is allowlisted and refutes. Every name-ranked chooser
+        puts `file` first, so probing a single parameter tested the safe one and concluded the
+        route was clean. The assertion below is on the ranking as much as on the finding: if
+        `page` ever became the top pick, this test would stop proving anything.
+        """
+        ranked = [name for name, _hint in probe_parameters(list(route_parameters("/report")),
+                                                           "path_traversal")]
+        self.assertEqual(ranked[0], "file", "the safe parameter must still rank first")
+        self.assertIn("page", ranked[1:], "the vulnerable one must still be reached only by depth")
+
+        report = run_discovery_benchmark(
+            self.lab, categories=("path_traversal",),
+            budget=PlannerBudget(max_cycles=6, max_tasks=200, select_per_cycle=40))
+        per_class = {item["category"]: item for item in report["per_class"]}["path_traversal"]
+        self.assertEqual(per_class["false_negatives"], 0, per_class["errors"])
+        self.assertEqual(per_class["true_positives"], 2,
+                         "both /download and /report must be found")
+        self.assertIn("page", per_class["parameters_probed"])
+        self.assertIn("file", per_class["parameters_probed"])
+
+    def test_each_parameter_is_a_distinct_hypothesis_sending_a_distinct_request(self):
+        run_discovery_benchmark(
+            self.lab, categories=("path_traversal",),
+            budget=PlannerBudget(max_cycles=6, max_tasks=200, select_per_cycle=40))
+        statuses = self.statuses_for("/report", "path_traversal")
+        self.assertEqual(set(statuses), {"file", "page"},
+                         "one hypothesis per parameter, each naming its own")
+        # The dispositions differing IS the proof that the requests differed: the same URL against
+        # a deterministic handler cannot come back disclosed once and refuted once. This is what
+        # failed while `HypothesisStore._row` did not read the column back -- both hypotheses then
+        # probed the top-ranked parameter and both refuted, duplicating the work and finding
+        # nothing. `active_request_log` deliberately stores no URL, so there is nothing to compare
+        # directly, and the distinct executions below are the second half of the evidence.
+        self.assertEqual(statuses["page"], "SUPPORTED")
+        self.assertEqual(statuses["file"], "REFUTED")
+        executions = [row["last_execution_id"] for row in
+                      self.lab.workflow.store.connection.execute(
+                          "SELECT parameter,last_execution_id,target_label FROM planner_hypotheses "
+                          "WHERE engagement_id=? AND category='path_traversal'",
+                          (self.lab.engagement_id,))
+                      if route_of(row["target_label"], self.lab.server.origin) == "/report"]
+        self.assertEqual(len(executions), len(set(executions)),
+                         "each parameter must be its own execution, not a shared one")
+        self.assertTrue(all(executions), "both parameters must actually have executed")
+
+
+class CellPrecedenceTests(unittest.TestCase):
+    """How several parameters' verdicts fold into one cell verdict, which decides the score."""
+
+    def fold(self, statuses):
+        # The same precedence `run_discovery_benchmark` applies, exercised directly so each rule
+        # is pinned without standing up a lab for every combination.
+        resolved = {"SUPPORTED", "REFUTED", "INCONCLUSIVE"}
+        statuses = set(statuses)
+        if "SUPPORTED" in statuses:
+            return "SUPPORTED"
+        if "INCONCLUSIVE" in statuses:
+            return "INCONCLUSIVE"
+        if statuses - resolved:
+            return "NOT_EXECUTED"
+        return "REFUTED" if "REFUTED" in statuses else "NOT_EXECUTED"
+
+    def test_a_confirmation_on_any_parameter_answers_the_cell(self):
+        self.assertEqual(self.fold(["REFUTED", "SUPPORTED"]), "SUPPORTED")
+        self.assertEqual(self.fold(["INCONCLUSIVE", "SUPPORTED"]), "SUPPORTED")
+
+    def test_anything_undecided_outranks_a_refutation(self):
+        """"Absent" is a claim about the route; it is not established while a parameter is open."""
+        self.assertEqual(self.fold(["REFUTED", "INCONCLUSIVE"]), "INCONCLUSIVE")
+        self.assertEqual(self.fold(["REFUTED", "PROPOSED"]), "NOT_EXECUTED",
+                         "a parameter never attempted must not be scored as a true negative")
+
+    def test_a_refutation_needs_every_parameter_refuted(self):
+        self.assertEqual(self.fold(["REFUTED", "REFUTED"]), "REFUTED")
+        self.assertEqual(self.fold(["REFUTED"]), "REFUTED")

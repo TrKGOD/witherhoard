@@ -67,6 +67,9 @@ VULNERABLE_CLASSES = {
     "/echo":           ("xss",),             # reflected unescaped into an HTML body
     "/safe/echo":      (),                   # escaped
     "/trap/echo":      (),                   # unencoded, but into a JSON body no browser parses
+    # multi-parameter route: text/plain, nothing reflected, and the traversal sink is the
+    # parameter a name-ranked chooser puts SECOND
+    "/report":         ("path_traversal",),  # `page` reaches the fixture; `file` is allowlisted
 }
 
 # The routes shaped exactly like a finding that are not one. These are what make the precision
@@ -86,6 +89,10 @@ GROUND_TRUTH = {
 # The parameter each route reads, so the benchmark can register the same surface the crawler would
 # have discovered. The names are chosen to match the planner's hint lists, which is realistic:
 # these are the names real applications use.
+#: Every route accepts a tuple of parameters, because a real endpoint takes more than one and
+#: that turned out to be the difference between finding a bug and missing it: with one hypothesis
+#: per endpoint, only the best-ranked name was ever probed. `/report` below is the case that
+#: proves it -- its traversal sink is `page`, which every name-ranked chooser puts behind `file`.
 ROUTES = {
     "/go": "next",
     "/safe/go": "next",
@@ -96,10 +103,17 @@ ROUTES = {
     "/download": "filename",
     "/safe/download": "filename",
     "/trap/file": "filename",
+    "/report": ("file", "page"),
     "/echo": "q",
     "/safe/echo": "q",
     "/trap/echo": "q",
 }
+
+
+def route_parameters(route: str) -> tuple:
+    """Every parameter a lab route accepts, as a tuple, whichever form the table used."""
+    declared = ROUTES.get(route, "q")
+    return (declared,) if isinstance(declared, str) else tuple(declared)
 
 # A fixture standing in for the file a traversal would reach. It carries the signature the oracle
 # recognises and nothing else: the lab never touches the host's real files.
@@ -147,7 +161,9 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query, keep_blank_values=True)
-        value = (query.get(ROUTES.get(path, "q")) or [""])[0]
+        names = route_parameters(path)
+        value = (query.get(names[0]) or [""])[0]
+        values = {name: (query.get(name) or [""])[0] for name in names}
 
         # -- open redirect ---------------------------------------------------------------
         if path == "/go":
@@ -191,6 +207,19 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
                 self._send(_ALLOWED_DOWNLOADS[name], content_type="text/plain; charset=utf-8")
             else:
                 self._send("not found\n", status=404, content_type="text/plain; charset=utf-8")
+        elif path == "/report":
+            # Multi-parameter, and deliberately asymmetric. `file` is allowlisted by basename, so
+            # traversal through it goes nowhere; `page` reaches the fixture. Every name-ranked
+            # chooser puts `file` first, so a tester that probes one parameter per endpoint tests
+            # the safe one, concludes REFUTED, and misses a real vulnerability. Nothing is
+            # reflected on any branch, so this route is only ever about path traversal.
+            if "etc/passwd" in values.get("page", ""):
+                self._send(_PASSWD_FIXTURE, content_type="text/plain; charset=utf-8")
+            else:
+                name = values.get("file", "").rsplit("/", 1)[-1]
+                self._send(_ALLOWED_DOWNLOADS.get(name, 'not found\n'),
+                           status=200 if name in _ALLOWED_DOWNLOADS else 404,
+                           content_type="text/plain; charset=utf-8")
         elif path == "/trap/file":
             # Trap: 200 and the path echoed back, with no file content. An oracle that trusts the
             # status and the echo "confirms" traversal; nothing was read.
@@ -208,7 +237,8 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
 
         elif path == "/":
             links = "".join(
-                f'<a href="{route}?{param}=x">{route}</a> ' for route, param in sorted(ROUTES.items()))
+                f'<a href="{route}?{route_parameters(route)[0]}=x">{route}</a> '
+                for route in sorted(ROUTES))
             self._page("<h1>Synthetic vulnerable lab</h1>" + links)
         else:
             self._send("not found\n", status=404, content_type="text/plain; charset=utf-8")

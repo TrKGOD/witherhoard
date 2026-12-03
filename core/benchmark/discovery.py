@@ -27,7 +27,8 @@ from dataclasses import dataclass, field
 
 from urllib.parse import urlsplit
 
-from core.benchmark.vulnerable_lab import GROUND_TRUTH, ROUTES, VulnerableLabHandler
+from core.benchmark.vulnerable_lab import (GROUND_TRUTH, ROUTES, VulnerableLabHandler,
+                                           route_parameters)
 from core.browser.scope import OriginScope
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory
@@ -92,6 +93,10 @@ class ClassResult:
     refuted_real: int = 0
     inconclusive_on_real: int = 0
     not_executed_on_real: int = 0
+    #: Distinct parameter names this class actually carried a probe to. Reported because a class
+    #: can score a perfect recall while having tested one parameter per endpoint: the number says
+    #: how much of the surface the score was measured over.
+    parameters_probed: set = field(default_factory=set)
     errors: list = field(default_factory=list)
 
     @property
@@ -115,6 +120,8 @@ class ClassResult:
             "not_executed_on_real": self.not_executed_on_real,
             "precision": precision, "recall": recall, "f1": f1,
             "inconclusive_rate": _ratio(self.inconclusive, self.scored),
+            "parameters_probed": sorted(self.parameters_probed),
+            "parameter_count": len(self.parameters_probed),
             "errors": list(self.errors),
         }
 
@@ -162,14 +169,18 @@ def register_surface(ingestor: GraphIngestor, origin: str, routes=None) -> dict:
     """
     graph = ingestor.graph
     registered = {}
-    for route, parameter in sorted((routes or ROUTES).items()):
+    for route, declared in sorted((routes or ROUTES).items()):
         node = ingestor.register_endpoint("GET", origin, route, trust="observed",
                                           provenance="benchmark-surface")
-        key = f"GET {origin}{route}?{parameter}"
-        param = graph.upsert_node("parameter", key, label=parameter, trust="observed",
-                                  provenance=[{"source": "benchmark-surface"}], confidence=0.5)
-        graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
-                          provenance=[{"source": "benchmark-surface"}], confidence=0.5)
+        # Every parameter the route accepts, not just the first: registering one would hide the
+        # very gap the multi-parameter route exists to measure.
+        names = (declared,) if isinstance(declared, str) else tuple(declared)
+        for parameter in names:
+            key = f"GET {origin}{route}?{parameter}"
+            param = graph.upsert_node("parameter", key, label=parameter, trust="observed",
+                                      provenance=[{"source": "benchmark-surface"}], confidence=0.5)
+            graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                              provenance=[{"source": "benchmark-surface"}], confidence=0.5)
         registered[route] = node
     return registered
 
@@ -198,23 +209,56 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
     rows = [dict(row) for row in connection.execute(
         "SELECT * FROM planner_hypotheses WHERE engagement_id=?", (lab.engagement_id,))]
     origin = lab.server.origin
+
+    # One ground-truth cell is one question -- "is this class present at this route?" -- and since
+    # migration 015 it can be answered by SEVERAL hypotheses, one per parameter. Scoring per row
+    # would count one cell two or three times, inflating whichever column the extra parameters
+    # landed in and measuring precision and recall over denominators the answer sheet never
+    # declared. So rows are folded into their cell first, and each cell is scored exactly once.
+    cells: dict = {}
     for row in rows:
         category = row["category"]
         if category not in results:
             continue
         route = route_of(row.get("target_label"), origin)
-        truth = GROUND_TRUTH.get((category, route))
-        if truth is None:
+        if (category, route) not in GROUND_TRUTH:
             continue                               # not a scored row for this class
+        cells.setdefault((category, route), []).append(row)
 
-        result, status = results[category], str(row.get("status") or "")
+    for (category, route), group in sorted(cells.items()):
+        truth = GROUND_TRUTH[(category, route)]
+        result = results[category]
+        statuses = {str(row.get("status") or "") for row in group}
+        # Fail-closed precedence, and REFUTED is deliberately last. A confirmation on ANY
+        # parameter answers the cell: the class IS present at this route, and finding it on one
+        # parameter is finding it. Short of that, anything undecided -- an INCONCLUSIVE, or a
+        # parameter never attempted at all -- outranks a refutation, because "absent" is a claim
+        # about the whole route and it has not been established while any parameter is still
+        # unanswered. Scoring such a cell as a true negative would be exactly the overclaim this
+        # benchmark exists to catch, and it would quietly inflate precision.
+        resolved = {"SUPPORTED", "REFUTED", "INCONCLUSIVE"}
+        if "SUPPORTED" in statuses:
+            status = "SUPPORTED"
+        elif "INCONCLUSIVE" in statuses:
+            status = "INCONCLUSIVE"
+        elif statuses - resolved:
+            status = "NOT_EXECUTED"
+        elif "REFUTED" in statuses:
+            status = "REFUTED"
+        else:
+            status = "NOT_EXECUTED"
+        reason = next((row.get("status_reason") for row in group
+                       if str(row.get("status") or "") == status), None)
+        probed = sorted({str(row.get("parameter") or "") for row in group} - {""})
+        result.parameters_probed.update(probed)
+
         if status == "SUPPORTED":
             if truth == "SUPPORTED":
                 result.true_positives += 1
             else:
                 result.false_positives += 1
                 result.errors.append({"route": route, "expected": truth, "got": status,
-                                      "reason": row.get("status_reason")})
+                                      "reason": reason, "parameters": probed})
         elif status == "REFUTED":
             if truth == "REFUTED":
                 result.true_negatives += 1
@@ -223,7 +267,7 @@ def run_discovery_benchmark(lab, *, budget: PlannerBudget | None = None,
                 result.refuted_real += 1
                 result.false_negatives += 1
                 result.errors.append({"route": route, "expected": truth, "got": status,
-                                      "reason": row.get("status_reason")})
+                                      "reason": reason, "parameters": probed})
         elif status == "INCONCLUSIVE":
             result.inconclusive += 1
             if truth == "SUPPORTED":
