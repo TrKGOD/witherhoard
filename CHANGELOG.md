@@ -1,6 +1,62 @@
 # Changelog
 
 ## Unreleased
+- **The benchmark's measurement, corrected; `xss` measured with a real browser; the capability
+  audit reconciled with the code** (`core/benchmark/discovery.py`,
+  `core/benchmark/vulnerable_lab.py`, `scripts/run_discovery_benchmark.py`,
+  `docs/CAPABILITY_AUDIT.md`). Found by reading the benchmark and the audit against the code and
+  the run's own output rather than against their summaries. Every defect flattered the result.
+  - *Route coverage was overstated.* Scoring and coverage derived a route from a hypothesis's
+    `target_label` two different ways and the coverage one matched by **suffix**:
+    `"/safe/go".endswith("/go")` is true, and `/go`, `/render`, `/download` and `/echo` are each a
+    suffix of another registered route, so up to four of twelve routes could be reported as covered
+    without ever being requested. One `route_of` now serves both.
+  - *The answer sheet covered a quarter of the surface.* `GROUND_TRUTH` declared three cells per
+    class, leaving 36 of 48 `(class, route)` cells undeclared. `/render` injects its parameter
+    unescaped as well as evaluating it, so it is really vulnerable to **both** SSTI and XSS, and a
+    browser-confirmed XSS finding there scored as nothing; a *false* positive on any undeclared
+    cell would have been equally invisible. The table is exhaustive now, built from a per-route
+    declaration of what is really present, and the run reports `unscored_confirmations` — any
+    confirmation still outside it — which a test requires to be empty.
+  - *A real vulnerability never attempted did not count against recall.* `not_executed` was
+    reported but excluded from false negatives, so a class the planner never reached would show a
+    flattering recall over the few cases it did attempt. It is a miss now, still reported
+    separately as `not_executed_on_real`.
+  - *Overall F1 used truthiness*, so a measured precision of `0.000` was printed as undefined
+    (`-`) rather than as the fact it is. The per-class metric already used `is not None`.
+  - **`--browser` / `--require-browser`.** The benchmark function always accepted an
+    `execution_driver` and nothing ever passed one, so `xss` could not exceed INCONCLUSIVE and its
+    recall of 0.000 was a property of the configuration, not of the detector. A real headless
+    Chromium is now supplied, confined to the lab's own loopback host and ephemeral port by the
+    same allowlist the HTTP broker enforces, and `--require-browser` exits non-zero when none can
+    launch so a run that quietly skipped it is never reported green. Measured with it: precision
+    1.000, recall 1.000, F1 1.000, 5 of 5 real defects confirmed, 23 correct refutations, **zero
+    false positives on all four traps**, route coverage 12/12. `docs/DISCOVERY_BENCHMARK.md` states
+    what the number does and does not establish; the container-based corpora (Juice Shop, DVWA,
+    crAPI, WebGoat) still could not be run, and that is recorded rather than worked around.
+  - *Two oracles were more confident than their evidence.* Open redirect confirmed when the probe's
+    marker appeared *anywhere* in the redirect hostname, which would also confirm
+    `Location: https://wh….invalid.cdn.example.com/` — a name the application built around the
+    input that resolves under its own domain; it now requires hostname **equality** with the probe's
+    host and reports partial influence as INCONCLUSIVE. Path traversal refuted on an echoed path
+    even when the response body had been truncated at the broker's size limit, where disclosure
+    further down was not ruled out; truncation is now checked first and fails closed.
+  - *The capability audit contradicted the code in four places.* SQL injection was recorded
+    `implemented_disconnected` with "**none** (`strategies.py` `automated=False`)" as its executor
+    and SSRF `partial` with "**no oracle**", both months out of date; a row listed SSTI and open
+    redirect as `missing` three rows below the ones declaring them `lab_verified`; and security
+    misconfiguration was `operational` when nothing reaches its oracle at all — there is no planner
+    family and no strategy for it, and `active_surface.py` records a missing header as
+    `status="configuration_observation"`, explicitly not a finding. Every row now matches the
+    registries, DOM XSS is listed as the `partial` capability it is, and
+    `tests/test_capability_audit_doc.py` fails the build on each of those claims returning.
+  - *One integration regression, in the measurement rather than the pipeline.*
+    `tests/test_pipeline_metrics.py` counted a hypothesis the deterministic policy **refused** as
+    `hypotheses_without_automated_executor`, reporting a correct authorization decision as a
+    missing capability once the planner began proposing `ssti` against a fixture whose rules of
+    engagement do not list `web-ssti`. The two are separated now, and the refusal and its reason
+    are asserted so the gate's behaviour is pinned.
+
 - **Three new vulnerability classes with complete execution paths, and a benchmark that measures
   them** (`docs/DISCOVERY_BENCHMARK.md`). Each is one brokered read-only probe judged by a
   deterministic oracle, and each oracle is built around the specific false positive its class
