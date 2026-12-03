@@ -1,6 +1,250 @@
 # Changelog
 
 ## Unreleased
+- **Three defects found by the pre-merge review of this branch, each with a test that fails
+  without the fix** (`templates/active-http-request.schema.json`, `core/active_executor.py`,
+  `core/planner/candidates.py`, `core/validation_engine/oracles.py`).
+  - *An identity label narrower than an identity key.* `identity_label` shipped with the
+    pattern `^[A-Za-z0-9][A-Za-z0-9._@:-]{0,119}$`, which looks reasonable and rejects names
+    real engagements use: the value is an identity key from the engagement's own directory,
+    and that is any non-empty string. `alice+test@example.com`, `svc account`, `_internal`,
+    `tenant/alice` and any non-ASCII name made the SHA-256-pinned manifest unvalidatable, so
+    *every* object- and function-level authorization comparison at that engagement ended as
+    INCONCLUSIVE `plan_refused` -- the whole `lab_verified` vertical, silently, for a reason
+    the operator had no way to connect to the identity's name. The label is now **bounded
+    rather than shaped** (single line, at most 512 characters, control characters refused)
+    and recorded **verbatim**: the resolver compares it for equality with the identity a
+    comparison is attributed to, so the old `strip()[:200]` could itself have broken a
+    comparison (`" alice "` and `"alice"` are two different keys). A manifest whose label
+    could not be recorded is refused in `_validate_request`, before anything is sent, rather
+    than dropped when the evidence is written.
+  - *A nondeterministic parameter subset.* `sqli` and `xss` sliced `[:MAX_PROBED_PARAMETERS]`
+    off `_endpoint_parameters`, whose rows come from `graph.edges("ACCEPTS", ...)` -- a query
+    that orders by `edge_type` alone, a constant when filtering on one type, so the order is
+    whatever SQLite returns. Since migration 015 put the parameter in the hypothesis id, that
+    left both the tested subset and the ids depending on the order discovery happened to
+    register the parameters in: a re-crawl could mint ids for a different subset, the planner
+    would stop recognising tests it had already run, and the target would be probed again for
+    parameters already covered. Both classes now sort (and de-duplicate) before the cap, and
+    share one list, since they select on the same rule. `probe_parameters` already sorted for
+    exactly this reason; it returns nothing for these two, which have no hint list.
+  - *A raw response header in a validation record.* `open_redirect` put the `Location` header
+    into its comparison, which `ValidationRecordStore.persist` writes verbatim while
+    `core/validation_engine/records.py` states a record holds "a comparison summary -- never
+    raw bodies, secrets or tokens". A redirect-shaped parameter (`next`, `returnTo`,
+    `redirect_uri`) names an authentication endpoint more often than not, so on the common
+    REFUTED path -- the application ignores the probe and redirects to its real destination
+    -- that header routinely carries an OAuth authorization code, a `state`, or a
+    password-reset token, and a query parameter is not redacted. It now records the redirect
+    **hostname** and whether a `Location` was present, which is what the verdict turns on
+    and what distinguishes "no Location" from "a relative Location"; every sibling oracle
+    already held that line.
+- **An authorization comparison can no longer be attributed to an identity that did not make it**
+  (`core/active_executor.py`, `core/validation_engine/{resolver,facts}.py`,
+  `core/pipeline/executor.py`, `core/authorization_execution.py`, `core/security_testing.py`,
+  `templates/active-http-request.schema.json`, `core/benchmark/synthetic.py`). The last row of the
+  resolver sweep, and the only one that needed the broker rather than the resolver.
+  `owner_identity` / `other_identity` and the two role names were caller context, and a vaulted
+  *response* recorded nothing about who fetched it. The policy facts already came from the control
+  plane, so nothing could be confirmed from nothing -- but two responses that were both the owner's
+  own could be labelled as a cross-identity pair and reach SUPPORTED.
+  - The broker records, in the vaulted **request** artifact, the identity the SHA-256-pinned
+    manifest declared (`identity_label`, a new *declared* property of the closed request schema, so
+    the schema stays closed) and a fingerprint of the credential *references* used -- environment
+    variable names only, no secret value read. The label never reaches the wire: only `headers` and
+    `secret_headers` do, which is also why the two pair-equivalence checks now exempt it.
+  - Both authorization specs require that request artifact beside each response, and the resolver
+    refuses the comparison unless each side's request and response share one brokered execution,
+    the two sides are different executions, each recorded identity equals the one the caller names,
+    and the two credential fingerprints differ.
+  - Function level additionally asks the control plane which roles each *recorded* identity holds
+    (`GraphFacts.identity_roles`, control-plane trust only): the privileged side must hold the
+    restricted role and the other side must not, so two role holders cannot be read as a privilege
+    boundary. `HAS_ROLE` is an authorization edge the graph already refuses below control-plane
+    trust, so this rests on an existing control rather than adding a new trust assumption.
+  - Ten adversarial tests in `AuthorizationAttributionTests`, each with a positive control
+    alongside; neutering any single check makes exactly one of them fail. Two existing assertions
+    were *strengthened* to require all four evidence roles and the execution links, not relaxed.
+- **Oracles no longer accept a caller's description of what counts as proof; they derive it from
+  the executed probe** (`core/probes.py`, `core/validation_engine/resolver.py`,
+  `core/pipeline/executor.py`). The previous pass required every value an oracle compares against
+  to be *fenced by the marker*, which was necessary and not sufficient: the SSTI fence wraps the
+  literal expression as well as the product, so a caller could nominate the literal form as
+  `expected` and confirm template injection from pure reflection — exactly the confound the fence
+  exists to catch — and the traversal `target` still only had to be a known target name, not the
+  one the executed payload actually asks for. Validation of caller input is replaced by derivation:
+  - `probes.ssti_expectations(marker)`, `probes.traversal_target_for_payload(payload)` and
+    `probes.open_redirect_probe_host(marker)` are pure functions, and the probe builder and the
+    evidence resolver both call them. One definition, two readers, no way for them to disagree.
+  - `SPECS` now lists `expected`, `literals`, `product`, `factors`, `target` and `probe_host` as
+    `inline` keys, which the resolver **refuses** rather than filters: a caller that supplies one
+    gets an error, not a weaker check. `validation_context_keys()` exposes the per-class allowlist
+    and `_execute_single` filters the probe detail through it, so the executor cannot smuggle a
+    value in either.
+  - Every SSTI literal expression must be proved present in the stored request (`_sent`), so a
+    REFUTED verdict rests on an expression the probe really sent.
+  - Adversarial tests call `ExploitValidationEngine.validate` directly with manipulated inputs:
+    a caller cannot describe what counts as evaluated, reflection alone cannot confirm SSTI, a
+    Windows `win.ini` body cannot answer a `/etc/passwd` probe, and an SSRF marker absent from the
+    executed request is refused. INCONCLUSIVE on a truncated traversal body is preserved.
+- **Every probeable parameter of an endpoint is now its own test** (`database/migrations/
+  015_hypothesis_parameter.sql`, `core/planner/hypothesis.py`, `core/planner/candidates.py`,
+  `core/probes.py`, `core/pipeline/executor.py`, `core/benchmark/*`). A hypothesis was one per
+  (class, endpoint), so exactly one parameter per endpoint was ever probed and whichever parameter
+  lost the ranking was never tested at all — a recall ceiling with nothing behind it, since the
+  parameter that happens to rank first is not the one most likely to be vulnerable.
+  - `parameter` is a column on `planner_hypotheses` and part of the hypothesis's content-hashed
+    identity, so two parameters of one endpoint are two hypotheses with their own evidence and
+    their own disposition rather than one row overwriting the other.
+  - `probes.probe_parameters()` ranks and returns every parameter worth probing, capped by
+    `MAX_PROBED_PARAMETERS` (4) so a wide endpoint cannot flood the request budget;
+    `choose_probe_parameter` remains as the single-parameter case.
+  - The executor honours the parameter its hypothesis names. `HypothesisStore._row()` built its
+    dict explicitly and did not expose the new column, so both of a route's hypotheses fell back to
+    the ranking and **sent the identical request** — duplicate work and a missed bug. Caught by the
+    benchmark scoring the new route as a false negative.
+  - Benchmark scoring is **per ground-truth cell, not per hypothesis**, and aggregates fail-closed
+    (SUPPORTED > INCONCLUSIVE > NOT_EXECUTED > REFUTED): without this, one cell answered by three
+    parameters counted three times, and a cell with one parameter refuted and another never
+    executed would have scored as a confident true negative.
+  - The lab gained `/report`, whose traversal sink is in the parameter a name-ranked chooser puts
+    **second**. It is a measured +1 true positive that was unreachable before: 6 of 6 real defects
+    found, 0 false positives, over 52 declared cells. The report now prints `parameters_probed`
+    per class, because a class can score a perfect recall having tested one parameter per endpoint.
+- **The SSRF marker is now tied to the executed request** (`core/validation_engine/resolver.py`,
+  `core/pipeline/executor.py`). A sweep of what every oracle trusts that its evidence does not
+  establish left one row outstanding: `_build_ssrf` was the only builder that did not call
+  `_sent()`. `callback_matched` is recomputed from the vaulted log's own bytes, so the log itself
+  could not be faked -- but the marker it is matched against was caller context and was never
+  compared with the request, so a callback genuinely earned by one probe could be presented as
+  evidence for a different hypothesis whose own request never carried that marker. `SPECS["ssrf"]`
+  now requires the `request` role, which the executor already vaulted and already refused to
+  validate without, and the builder checks the marker really was sent. Three tests cover it: the
+  misattribution is refused, a real probe still confirms, and dropping the request role fails
+  resolution rather than skipping the check.
+- **Two false-positive paths closed in the validation contract** (`core/validation_engine/
+  resolver.py`, `core/validation_engine/oracles.py`). Found in the independent review pass, by
+  asking what each oracle trusts that evidence does not establish. `EvidenceResolver` is documented
+  as the boundary where "a caller cannot describe a probe it did not execute", and that held for
+  the marker and the payload — which are compared against the stored request — but not for the two
+  values the new oracles compare *against*:
+  - `open_redirect` took `probe_host` from the caller and compared the response's `Location`
+    hostname to it. A request declaring the **application's own host** as its probe host confirmed
+    a benign same-origin redirect as an open redirect, because the equality check is reached before
+    the same-origin refutation. The host must now carry the probe's marker, must itself appear in
+    the executed request, and must not be the application's own host.
+  - `ssti` took `expected` from the caller and searched the body for each value. `{"jinja":
+    "Welcome"}` confirmed template injection from any page containing the word "Welcome" — the
+    fence exists precisely to prevent that and was never enforced. Every expected *and* literal
+    form must now be fenced by the marker; the literal forms decide a REFUTED verdict, so they are
+    held to the same rule.
+
+  Neither was reachable through the pipeline, whose only caller builds both from `core.probes`, but
+  `ExploitValidationEngine.validate` is the API this layer exists to make safe. The marker is the
+  one value confirmed to have been in the executed request, so everything the oracles trust is now
+  tied to it — enforced at the resolver *and* at the oracle, so a direct call is equally safe.
+  `path_traversal` was already sound: its signatures come from `core.probes`, never the caller, and
+  its payload was already checked against the request. 19 new tests, 12 of them driving the whole
+  chain from vaulted evidence (`tests/test_validation_evidence_chain.py`), including each of the
+  lab's three traps resolved from stored artifacts rather than handed to the oracle.
+
+- **The benchmark's measurement, corrected; `xss` measured with a real browser; the capability
+  audit reconciled with the code** (`core/benchmark/discovery.py`,
+  `core/benchmark/vulnerable_lab.py`, `scripts/run_discovery_benchmark.py`,
+  `docs/CAPABILITY_AUDIT.md`). Found by reading the benchmark and the audit against the code and
+  the run's own output rather than against their summaries. Every defect flattered the result.
+  - *Route coverage was overstated.* Scoring and coverage derived a route from a hypothesis's
+    `target_label` two different ways and the coverage one matched by **suffix**:
+    `"/safe/go".endswith("/go")` is true, and `/go`, `/render`, `/download` and `/echo` are each a
+    suffix of another registered route, so up to four of twelve routes could be reported as covered
+    without ever being requested. One `route_of` now serves both.
+  - *The answer sheet covered a quarter of the surface.* `GROUND_TRUTH` declared three cells per
+    class, leaving 36 of 48 `(class, route)` cells undeclared. `/render` injects its parameter
+    unescaped as well as evaluating it, so it is really vulnerable to **both** SSTI and XSS, and a
+    browser-confirmed XSS finding there scored as nothing; a *false* positive on any undeclared
+    cell would have been equally invisible. The table is exhaustive now, built from a per-route
+    declaration of what is really present, and the run reports `unscored_confirmations` — any
+    confirmation still outside it — which a test requires to be empty.
+  - *A real vulnerability never attempted did not count against recall.* `not_executed` was
+    reported but excluded from false negatives, so a class the planner never reached would show a
+    flattering recall over the few cases it did attempt. It is a miss now, still reported
+    separately as `not_executed_on_real`.
+  - *Overall F1 used truthiness*, so a measured precision of `0.000` was printed as undefined
+    (`-`) rather than as the fact it is. The per-class metric already used `is not None`.
+  - **`--browser` / `--require-browser`.** The benchmark function always accepted an
+    `execution_driver` and nothing ever passed one, so `xss` could not exceed INCONCLUSIVE and its
+    recall of 0.000 was a property of the configuration, not of the detector. A real headless
+    Chromium is now supplied, confined to the lab's own loopback host and ephemeral port by the
+    same allowlist the HTTP broker enforces, and `--require-browser` exits non-zero when none can
+    launch so a run that quietly skipped it is never reported green. Measured with it: precision
+    1.000, recall 1.000, F1 1.000, 5 of 5 real defects confirmed, 23 correct refutations, **zero
+    false positives on all four traps**, route coverage 12/12. `docs/DISCOVERY_BENCHMARK.md` states
+    what the number does and does not establish; the container-based corpora (Juice Shop, DVWA,
+    crAPI, WebGoat) still could not be run, and that is recorded rather than worked around.
+  - *Two oracles were more confident than their evidence.* Open redirect confirmed when the probe's
+    marker appeared *anywhere* in the redirect hostname, which would also confirm
+    `Location: https://wh….invalid.cdn.example.com/` — a name the application built around the
+    input that resolves under its own domain; it now requires hostname **equality** with the probe's
+    host and reports partial influence as INCONCLUSIVE. Path traversal refuted on an echoed path
+    even when the response body had been truncated at the broker's size limit, where disclosure
+    further down was not ruled out; truncation is now checked first and fails closed.
+  - *The capability audit contradicted the code in four places.* SQL injection was recorded
+    `implemented_disconnected` with "**none** (`strategies.py` `automated=False`)" as its executor
+    and SSRF `partial` with "**no oracle**", both months out of date; a row listed SSTI and open
+    redirect as `missing` three rows below the ones declaring them `lab_verified`; and security
+    misconfiguration was `operational` when nothing reaches its oracle at all — there is no planner
+    family and no strategy for it, and `active_surface.py` records a missing header as
+    `status="configuration_observation"`, explicitly not a finding. Every row now matches the
+    registries, DOM XSS is listed as the `partial` capability it is, and
+    `tests/test_capability_audit_doc.py` fails the build on each of those claims returning.
+  - *One integration regression, in the measurement rather than the pipeline.*
+    `tests/test_pipeline_metrics.py` counted a hypothesis the deterministic policy **refused** as
+    `hypotheses_without_automated_executor`, reporting a correct authorization decision as a
+    missing capability once the planner began proposing `ssti` against a fixture whose rules of
+    engagement do not list `web-ssti`. The two are separated now, and the refusal and its reason
+    are asserted so the gate's behaviour is pinned.
+
+- **Three new vulnerability classes with complete execution paths, and a benchmark that measures
+  them** (`docs/DISCOVERY_BENCHMARK.md`). Each is one brokered read-only probe judged by a
+  deterministic oracle, and each oracle is built around the specific false positive its class
+  attracts rather than around its happy path:
+  - **Open redirect** — the probe names a reserved `.invalid` host and the request does not follow
+    redirects. Confirmed only when the response's `Location` **hostname** becomes that host. The
+    rejected false positive is the common one: the supplied URL echoed *inside* a same-origin
+    `Location`, where the payload is in the header, the status is a redirect, and the browser never
+    leaves the origin. A substring check confirms it; parsing the header does not.
+  - **Server-side template injection** — the probe asks the server to multiply two caller-chosen
+    primes, one expression per engine family, each fenced by its own marker. Confirmed only when
+    the product replaces the expression *between its fences*; the product appearing elsewhere in
+    the page is not a confirmation, and an echoed expression is an explicit refutation. Reflected
+    sinks only: blind SSTI is named as uncovered rather than silently missed.
+  - **Path traversal** — confirmed only by the target file's **content signature**, never by a
+    status code or by the path being echoed back, so an application that reports the path it
+    refused is refuted. The record keeps the signature's name, never the file's content.
+  - Added `core/probes.py` (payloads plus the shared, deterministic parameter chooser both the
+    planner and the executor use, so the request probes the parameter the hypothesis was proposed
+    about without persisting a new column), three oracles, three resolver specs that refuse inline
+    response data and re-check that the probe really was in the executed request, three registry
+    tools, and discovery signals in `core/planner/candidates.py` keyed on parameter names.
+  - `core/pipeline/executor.py`'s single-request path is now generic: `_plan_xss` became
+    `_plan_parameter_probe`, shared by every `single` strategy, so adding a class is a declaration
+    in `strategies.py` plus a probe and an oracle rather than a new executor. The existing
+    read-only, concrete-path and no-credential-parameter guards apply to all of them.
+- **A vulnerability-discovery benchmark that actually executes** (`core/benchmark/discovery.py`,
+  `core/benchmark/vulnerable_lab.py`, `scripts/run_discovery_benchmark.py`). The full pipeline runs
+  against a purpose-built vulnerable application over loopback — Juice Shop, DVWA, crAPI and
+  WebGoat all need a container runtime this environment does not have — with `GROUND_TRUTH`
+  declaring the correct conclusion for each of twelve routes. Four of those are traps shaped
+  exactly like a finding, which is what makes the precision number mean anything.
+  - Measured: **precision 1.000, recall 1.000, zero false positives** for each of the three new
+    classes; overall precision 1.000, recall 0.750, F1 0.857, route coverage 12/12, three validated
+    findings, 30 requests, ~6 s. All four trap routes were refuted.
+  - `xss` recall stays 0.000 here *by design*: confirming reflected XSS needs an observed
+    execution, the Playwright driver is absent in this environment, and the benchmark is
+    deliberately not given a test double to score with.
+  - Reports the inconclusive rate separately, distinguishes a real vulnerability *refuted* from one
+    left *undecided*, and prints `-` for an undefined metric instead of a flattering `0.0`/`1.0`.
+    `--compare` marks per-class regressions; `--fail-on-false-positive` gates CI.
 - **SQL injection and SSRF: automated executors, each deliberately narrower than "test this
   endpoint"** (`core/pipeline/executor.py`, `core/validation_engine/oracles.py`,
   `core/validation_engine/resolver.py`, `core/security_testing.py`). Closes the remaining gap the

@@ -250,6 +250,14 @@ def _safe_headers(headers):
     return result
 
 
+# An identity label is recorded, never sent, and the schema bounds it rather than shaping it: a
+# narrower rule here would make a legitimately named identity (`alice+test@example.com`,
+# `svc account`, `_internal`) unable to run a single authorization comparison. Control characters
+# are the one thing refused -- they have no place in an identity key and are the only way this
+# value could disturb an audit line -- and `fullmatch` admits no trailing newline, which the
+# schema's own `$` would.
+_IDENTITY_LABEL = re.compile(r"[^\x00-\x1f\x7f]{1,512}")
+
 _AUTH_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
 _AUTH_FORBIDDEN_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "upgrade",
                            "te", "trailer", "proxy-authorization", "proxy-connection", "accept-encoding"}
@@ -278,6 +286,13 @@ def _validate_request(request):
     errors = list(Draft202012Validator(REQUEST_SCHEMA).iter_errors(request))
     if errors:
         raise ActiveExecutionError("Invalid request file: " + "; ".join(error.message for error in errors))
+    # Refused here, before the request is sent, rather than dropped when the evidence is written:
+    # a label the broker cannot record verbatim would leave the response unattributable, and the
+    # comparison would fail only later, as an inconclusive result with no explanation of why.
+    if request.get("identity_label") is not None and _identity_label(request) is None:
+        raise ActiveExecutionError(
+            "identity_label must be a single-line string of at most 512 characters: it is recorded "
+            "verbatim and compared for equality with the identity the comparison is attributed to")
     method = request["method"].upper()
     if method not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}:
         raise ActiveExecutionError("HTTP method is not permitted by the active broker")
@@ -340,6 +355,41 @@ def _resolve_request_headers(request):
         headers[header_name] = value
     headers["Accept-Encoding"] = "identity"
     return headers
+
+
+def _identity_label(request) -> str | None:
+    """The identity label the pinned manifest declared, verbatim, or ``None`` if unusable.
+
+    A label, not a credential: it names which synthetic identity the operator approved this
+    request for. It is recorded in evidence so that an authorization comparison cannot be
+    attributed to an identity that did not make the request. It never reaches the wire -- only
+    ``headers`` and ``secret_headers`` do.
+
+    Returned unchanged or not at all. The resolver compares this recorded value for EQUALITY with
+    the identity key a comparison is attributed to, so trimming or truncating it here would not
+    narrow the label, it would silently break the comparison: an identity directory key is any
+    non-empty string, and ``" alice "`` and ``"alice"`` are two different keys. The only
+    requirements are therefore that it be a single-line string and bounded; ``_validate_request``
+    refuses a manifest whose label fails them, before anything is sent.
+    """
+    label = request.get("identity_label")
+    if not isinstance(label, str) or not _IDENTITY_LABEL.fullmatch(label):
+        return None
+    return label
+
+
+def _credential_fingerprint(request) -> str | None:
+    """SHA-256 over the sorted ``header: env-var-name`` pairs this request authenticated with.
+
+    Names only. The point is comparability, not disclosure: two requests whose fingerprints are
+    equal used the same credential references, so they cannot be two different identities however
+    they are labelled.
+    """
+    refs = request.get("secret_headers") or {}
+    if not isinstance(refs, dict) or not refs:
+        return None
+    material = chr(0).join(f"{name}={refs[name]}" for name in sorted(refs))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _check_window(rules):
@@ -663,6 +713,15 @@ class ActiveHTTPExecutor:
                 "request_id": request_id, "method": method, "url": _safe_url(url),
                 "headers": _safe_headers(headers),
                 "body": _redact_text(body) if isinstance(body, str) else ({"upload": True, "filename": upload["filename"], "content_type": upload["content_type"], "size_bytes": len(file_bytes)} if upload is not None else None),
+                # Which identity this request went out as, and a fingerprint of the credential
+                # references it used. Both come from the SHA-256-pinned manifest, never from a
+                # later caller, so the validation layer can require that the response it is about
+                # to compare really was fetched as the identity it is being attributed to. The
+                # fingerprint is over the environment-variable *names* only -- no secret value is
+                # read here, and two identities that share credentials produce the same
+                # fingerprint, which is what lets the resolver refuse such a pair.
+                "identity": _identity_label(request),
+                "credential_fingerprint": _credential_fingerprint(request),
             }
             safe_response = {
                 "url": _safe_url(current_url), "status": status,

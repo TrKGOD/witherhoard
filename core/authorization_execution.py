@@ -33,12 +33,20 @@ def _validate_pair(owner: dict[str, Any], other: dict[str, Any]) -> None:
     if owner.get("request_id") == other.get("request_id"):
         raise ActiveExecutionError("Paired authorization manifests require distinct request IDs")
 
-    # The only permitted differences are request ID and secret environment refs.
-    owner_context = {k: v for k, v in owner.items() if k not in {"request_id", "secret_headers"}}
-    other_context = {k: v for k, v in other.items() if k not in {"request_id", "secret_headers"}}
+    # The only permitted differences are request ID, secret environment refs, and the identity
+    # label. The label is exempt because it is not part of the request: only ``headers`` and
+    # ``secret_headers`` reach the wire, so two manifests differing in nothing else still send
+    # equivalent requests -- which is the property this check exists to guarantee. The label is
+    # recorded in the vaulted request artifact so a later comparison cannot be attributed to an
+    # identity that did not make the request, and the validation layer checks it against the
+    # control plane rather than trusting it.
+    _IGNORED = {"request_id", "secret_headers", "identity_label"}
+    owner_context = {k: v for k, v in owner.items() if k not in _IGNORED}
+    other_context = {k: v for k, v in other.items() if k not in _IGNORED}
     if owner_context != other_context:
         raise ActiveExecutionError(
-            "Paired requests must be equivalent; only request_id and secret_headers may differ"
+            "Paired requests must be equivalent; only request_id, secret_headers and "
+            "identity_label may differ"
         )
 
     owner_secrets = owner.get("secret_headers") or {}

@@ -78,6 +78,25 @@ Create a JSON manifest under .local/requests/. Example:
 }
 ~~~
 
+An optional `identity_label` names which synthetic identity the request goes out as. It is
+never sent -- only `headers` and `secret_headers` reach the wire -- but the broker records it,
+with a fingerprint of the credential *references* used, in the vaulted request artifact. That
+is what lets the validation layer refuse to attribute an authorization comparison to an
+identity that did not make the request (`docs/EXPLOIT_VALIDATION.md`). The label is a label:
+a manifest declaring one proves nothing on its own, and the validator checks it against the
+control plane.
+
+The label is **bounded rather than shaped**: any single-line string of at most 512
+characters, control characters refused. It has to be, because the value is an identity key
+from the engagement's own directory and that is any non-empty string -- a tighter pattern
+here does not sanitise anything, it makes a legitimately named identity
+(`alice+test@example.com`, `svc account`, `_internal`) unable to run a single authorization
+comparison, reported only as a generic `plan_refused`. The broker records it **verbatim**,
+and refuses a manifest whose label it could not record, before anything is sent: the
+validator compares the recorded label for *equality* with the identity a comparison is
+attributed to, so trimming or truncating it would not narrow the label, it would silently
+break the comparison.
+
 Do not use the example hostname as a target. Replace it only with an exact target listed in the engagement allowlist. Never store credentials, cookies, or API keys as literal values in a request manifest. Use secret_headers to reference environment variables set in the operator's shell before launching the dispatcher. Active agents do not receive secret values; the broker resolves environment variables at execution time and redacts sensitive headers from captured evidence. Request and response body redaction is best-effort; review evidence manually. Do not put secrets in URLs or request bodies.
 
 The task plan must pin the manifest by SHA-256:

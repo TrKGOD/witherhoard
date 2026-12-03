@@ -34,6 +34,13 @@
       "minLength": 10,
       "maxLength": 500
     },
+    "identity_label": {
+      "description": "Which synthetic identity this request goes out as. Not part of the request: it is never sent, and only headers and secret_headers reach the wire. The broker records it in the vaulted request artifact so an authorization comparison cannot be attributed to an identity that did not make the request. The label alone proves nothing; the validation layer checks it against the control plane. The value is an identity key from the engagement's own directory, which is any non-empty string, so this is bounded rather than shaped: a narrower pattern here would make a legitimately named identity unable to run a single comparison. Control characters are refused, and core/active_executor.py requires the label to round-trip byte-for-byte, because the resolver compares it for equality with the identity the comparison is attributed to.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^\u0000-\u001f\u007f]{1,512}$"
+    },
     "headers": {
       "type": "object",
       "maxProperties": 30,

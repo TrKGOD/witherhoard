@@ -19,18 +19,33 @@ The honest state of this release:
   callback listener (``rules_of_engagement.ssrf_callback_url``, scope-validated) already running
   outside this framework — it never stands up or hosts one itself. Absence of a callback never
   reaches REFUTED: it does not rule out blind or asynchronous SSRF.
+* **Open redirect, template injection and path traversal** have automated executors and
+  deterministic oracles that judge one verified response each, and can reach a confirmed finding.
+  Each oracle is built around the specific false positive its class attracts; see
+  ``core/validation_engine/oracles.py``.
 
-Each of the three above is deliberately narrower than "test this endpoint": only the first
-(alphabetically) query-string or GET-form parameter, GET/HEAD only, and the exact techniques
-named above. Form POST bodies, JSON bodies, headers and a second query parameter on the same
-endpoint are not probed.
+Every automated class above is deliberately narrower than "test this endpoint": one parameter of
+one read-only endpoint, GET/HEAD only, and the exact technique named with it. SQL injection,
+reflection and SSRF take the first (alphabetically) query-string or GET-form parameter; the three
+probe classes take the first parameter whose *name* carries their signal (``core.probes``). Form
+POST bodies, JSON bodies, headers and a second query parameter on the same endpoint are not
+probed, and no class tries a second technique or an encoding variant.
 
-``shape`` says how the executor drives a strategy: ``pair`` sends the same request as two
-identities and compares; ``single`` sends one request and judges the response on its own
-(reflection, escalating to a browser as above); ``single_response`` sends one request and judges
-it with no escalation and no "was this request itself echoed" check (SSRF, which judges an
-out-of-band callback log instead); ``triple`` sends three requests (a baseline and a true/false
-boolean pair) and compares them (SQL injection).
+``shape`` says how the executor drives a strategy:
+
+* ``pair`` — send the same request as two approved identities and compare.
+* ``single`` — send one request and judge the response on its own. ``probe`` names the builder in
+  :mod:`core.probes` that supplies the payload, and the executor plans every ``single`` strategy
+  the same way: one probe, in one non-sensitive query parameter, of one read-only endpoint.
+  Reflection (``probe=""``) is the one that escalates to a real browser execution observation, as
+  described above; the probe classes judge their one response and stop.
+* ``single_response`` — send one request and judge it with no escalation and no "was this request
+  itself echoed" check (SSRF, which judges an out-of-band callback log instead).
+* ``triple`` — send three requests (a baseline and a true/false boolean pair) and compare them
+  (SQL injection).
+
+Adding a ``single`` class is therefore a declaration here plus a probe and an oracle — not a new
+executor.
 """
 from __future__ import annotations
 
@@ -47,6 +62,7 @@ class Strategy:
     title: str
     note: str = ""
     shape: str = "pair"           # "pair" | "single" | "single_response" | "triple" -- see above
+    probe: str = ""               # core.probes builder for a "single" strategy; "" = reflection
 
 
 STRATEGIES = {
@@ -78,4 +94,25 @@ STRATEGIES = {
         "rules_of_engagement.ssrf_callback_url; this framework never hosts the listener itself. "
         "Only targets a query parameter whose name matches a URL-fetch hint. Absence of a "
         "callback never reaches REFUTED.", shape="single_response"),
+    "open_redirect": Strategy(
+        "open_redirect", "redirect_testing", "open_redirect", "active_controlled", True,
+        "Open redirect",
+        "One probe naming a reserved .invalid host in a redirect-like parameter, sent without "
+        "following redirects. Confirmed only when the response's Location HOSTNAME becomes that "
+        "host; the payload echoed inside a same-origin Location is a refutation.",
+        shape="single", probe="open_redirect"),
+    "ssti": Strategy(
+        "ssti", "template_injection_testing", "ssti", "active_controlled", True,
+        "Server-side template injection",
+        "One probe asking the server to multiply two caller-chosen primes, fenced per engine "
+        "family. Confirmed only when the product replaces the expression; an echoed expression is "
+        "a refutation. Reflected sinks only -- blind template injection is not covered.",
+        shape="single", probe="ssti"),
+    "path_traversal": Strategy(
+        "path_traversal", "traversal_testing", "path_traversal", "active_controlled", True,
+        "Path traversal",
+        "One read-only traversal probe in a path-like parameter. Confirmed only by the target "
+        "file's content signature, never by status code or by the path being echoed back. One "
+        "canonical ../ form only: no encoding or filter-bypass variants.",
+        shape="single", probe="path_traversal"),
 }

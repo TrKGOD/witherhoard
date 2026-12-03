@@ -8,8 +8,11 @@ security-header oracles are added here. Every oracle returns
 """
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from core.authorization_testing import compare_function_access, compare_object_access
 from core.html_context import analyze
+from core.probes import ProbeError, traversal_signatures
 from core.protocol_testing import analyze_sqli_pair
 from core.validation_engine.records import INCONCLUSIVE, REFUTED, SUPPORTED
 
@@ -249,6 +252,214 @@ def ssrf(request: dict) -> dict:
             "evidence_requests": requests}
 
 
+def open_redirect(request: dict) -> dict:
+    """Open redirect: the response's ``Location`` *hostname* must become the probe's host.
+
+    The false positive this oracle exists to reject is the common one: an application that echoes
+    the supplied URL back inside its own redirect, as in
+    ``Location: /login?next=https://wh….invalid/``. The payload is present in the header, the
+    status is a redirect, and nothing is wrong — the browser stays on the application's origin.
+    Substring matching on the header would confirm it. So the header is parsed and the hostname is
+    compared for EQUALITY with the probe's host -- not for containing the marker, which would also
+    confirm ``Location: https://wh….invalid.cdn.example.com/``, a name the application built around
+    the input that resolves under its own domain and not the probe's.
+    """
+    marker = str(request.get("marker", "")).strip()
+    if not marker:
+        raise OracleError("open_redirect requires a unique marker")
+    status = request.get("status_code")
+    headers = {str(k).lower(): str(v) for k, v in (request.get("response_headers") or {}).items()}
+    location = headers.get("location", "")
+    probe_host = str(request.get("probe_host") or (marker + ".invalid")).lower()
+    application_host = (urlsplit(str(request.get("request_url") or "")).hostname or "").lower()
+    # The verdict turns on comparing the redirect's host with this one, so an unrelated value here
+    # decides the answer by itself. The resolver ties it to the executed request; this is the same
+    # check at the oracle, so a direct call cannot be given the application's own host and have a
+    # benign same-origin redirect confirmed.
+    if marker not in probe_host:
+        raise OracleError("open_redirect requires a probe host carrying the probe's marker")
+    if probe_host == application_host:
+        raise OracleError("the probe host cannot be the application's own host")
+    try:
+        target = urlsplit(location)
+        target_host = (target.hostname or "").lower()
+    except ValueError:
+        target, target_host = None, ""
+    # Deliberately NOT the raw Location header. `ValidationRecordStore.persist` writes this dict
+    # verbatim, and `core/validation_engine/records.py` states that a record stores "references
+    # and a comparison summary -- never raw bodies, secrets or tokens". A redirect-shaped
+    # parameter (`next`, `returnTo`, `redirect_uri`) is overwhelmingly part of an authentication
+    # flow, so when the application ignores the probe and redirects to its real destination the
+    # header routinely carries an OAuth authorization code, a `state`, or a password-reset token
+    # -- and `core/redaction.py` does not strip a query parameter, so storing the header would
+    # put that in the engagement database permanently. Nothing is lost: the verdict turns on the
+    # hostname and on where the marker landed, which is all recorded below. `location_present`
+    # separates "a 3xx with no Location at all" from "a relative Location", which both leave
+    # `redirect_host` empty. Every sibling oracle holds the same line -- ssti records engine
+    # tags, path_traversal records signature names, never the content that matched.
+    comparison = {"status_code": status, "location_present": bool(location),
+                  "probe_host": probe_host,
+                  "redirect_host": target_host, "application_host": application_host,
+                  "marker_in_location": marker in location,
+                  "marker_in_redirect_host": bool(target_host) and marker in target_host}
+    requests: list = []
+
+    if not isinstance(status, int) or not 300 <= status < 400:
+        disposition = REFUTED
+        explanation = (f"The response was {status}, not a redirect; the parameter does not drive a "
+                       "redirect at all.")
+    elif not location:
+        disposition = INCONCLUSIVE
+        explanation = "The response is a redirect but carries no Location header to judge."
+        requests = [evidence_request("capture_redirect_header",
+                                     "a 3xx without a Location header settles nothing", status=status)]
+    elif target_host == probe_host:
+        disposition = SUPPORTED
+        explanation = (f"The application redirected to '{target_host}', the host supplied entirely "
+                       "by the probe — the redirect destination is attacker-controlled.")
+    elif marker in target_host:
+        # The marker reached the hostname but the hostname is not the probe's host, so the
+        # application built a name of its own around the input -- as in
+        # ``Location: https://wh….invalid.cdn.example.com/``, which resolves under the
+        # application's own domain, not the probe's. Partial influence over a hostname is not a
+        # redirect to a host the attacker chooses, so this is never a confirmation.
+        disposition = INCONCLUSIVE
+        explanation = (f"The probe's marker reached the redirect hostname ('{target_host}') but the "
+                       f"host is not the probe's own ('{probe_host}'): the application embedded the "
+                       "input in a name it constructed, so the destination is not attacker-chosen.")
+        requests = [evidence_request(
+            "probe_redirect_with_a_second_host",
+            "the marker influences the hostname without becoming it; a second, differently shaped "
+            "probe host distinguishes a prefix/suffix template from a controllable destination",
+            observed_host=target_host, probe_host=probe_host)]
+    elif not target_host:
+        disposition = REFUTED
+        explanation = ("The redirect target is relative, so it stays on the application's own "
+                       "origin however the parameter is echoed.")
+    elif target_host == application_host:
+        disposition = REFUTED
+        explanation = (f"The redirect stays on the application's own host ('{target_host}'); the "
+                       "probe URL is only echoed inside it, which is not a redirect to it.")
+    else:
+        disposition = INCONCLUSIVE
+        explanation = (f"The application redirects off-origin to '{target_host}', which the probe "
+                       "did not supply; the destination may be fixed rather than controllable.")
+        requests = [evidence_request(
+            "probe_redirect_with_a_second_host",
+            "the redirect leaves the origin but not to the probe's host; a second, different probe "
+            "host distinguishes a fixed destination from a controllable one",
+            observed_host=target_host)]
+    return {"disposition": disposition, "explanation": explanation, "comparison": comparison,
+            "evidence_requests": requests}
+
+
+def ssti(request: dict) -> dict:
+    """Server-side template injection: the server returned arithmetic the probe asked for.
+
+    Decided by *evaluation*, never by reflection. Each expression is fenced by its own marker, so
+    the product has to appear exactly where the expression was; a page that merely contains the
+    number elsewhere does not match, and an expression echoed back unchanged is an explicit
+    refutation rather than a weak signal.
+    """
+    marker = str(request.get("marker", "")).strip()
+    body = str(request.get("response_body", ""))
+    expected = request.get("expected") or {}
+    literals = request.get("literals") or {}
+    if not isinstance(literals, dict):
+        raise OracleError("ssti literal forms must be a mapping of engine to expression")
+    if not marker or not isinstance(expected, dict) or not expected:
+        raise OracleError("ssti requires a marker and the expected evaluated forms")
+    # Every needle must be fenced by the marker, or a response merely containing some common word
+    # would confirm evaluation. The fence is the whole reason this class is decidable from one
+    # response, so it is enforced rather than assumed.
+    if any(marker not in str(needle) for needle in list(expected.values()) + list(literals.values())):
+        raise OracleError("every ssti expected and literal form must be fenced by the marker")
+    evaluated = sorted(tag for tag, needle in expected.items() if str(needle) in body)
+    echoed = sorted(tag for tag, needle in (literals or {}).items() if str(needle) in body)
+    comparison = {"marker_present": marker in body, "evaluated_engines": evaluated,
+                  "echoed_engines": echoed, "product": request.get("product"),
+                  "factors": request.get("factors")}
+    requests: list = []
+
+    if evaluated:
+        disposition = SUPPORTED
+        explanation = ("The server evaluated an expression the probe supplied and returned its "
+                       f"product in place of the expression ({', '.join(evaluated)} syntax) — "
+                       "server-side template injection.")
+    elif echoed:
+        disposition = REFUTED
+        explanation = (f"The expression came back unchanged ({', '.join(echoed)} syntax): the input "
+                       "reaches the output but is not evaluated as a template.")
+    elif marker not in body:
+        disposition = REFUTED
+        explanation = ("The probe was not reflected, so no template sink is observable here. This "
+                       "oracle judges reflected output only and does not cover blind SSTI.")
+        requests = [evidence_request(
+            "blind_template_injection_requires_a_side_channel",
+            "nothing was reflected; a blind template sink needs a timing or out-of-band probe",
+            marker=marker)]
+    else:
+        disposition = INCONCLUSIVE
+        explanation = ("The probe was reflected but neither the evaluated nor the literal form "
+                       "survived intact, so the expression was transformed in transit or on "
+                       "output; nothing about evaluation is established.")
+        requests = [evidence_request(
+            "probe_template_sink_with_engine_specific_syntax",
+            "the fence was broken by output transformation; a syntax matched to the observed "
+            "engine is required", marker=marker)]
+    return {"disposition": disposition, "explanation": explanation, "comparison": comparison,
+            "evidence_requests": requests}
+
+
+def path_traversal(request: dict) -> dict:
+    """Path traversal: the response body carries the *content signature* of the target file.
+
+    The false positive this rejects is an application that reports the path it refused, as in
+    ``404: ../../../../../../etc/passwd not found``. The payload is in the body and the request
+    looks accepted; nothing was read. Only a signature of the file's content counts, and the
+    record keeps the signature's name, never the content.
+    """
+    body = str(request.get("response_body", ""))
+    target = str(request.get("target") or "")
+    payload = str(request.get("payload") or "")
+    try:
+        patterns = traversal_signatures(target)
+    except ProbeError as exc:
+        raise OracleError(str(exc)) from exc
+    matched = [pattern.pattern for pattern in patterns if pattern.search(body)]
+    truncated = bool(request.get("response_body_truncated"))
+    echoed = bool(payload) and payload in body
+    comparison = {"target": target, "signature_matched": bool(matched),
+                  "signatures": matched, "payload_echoed": echoed,
+                  "response_truncated": truncated, "status_code": request.get("status_code")}
+    requests: list = []
+
+    if matched:
+        disposition = SUPPORTED
+        explanation = (f"The response carries the content signature of '{target}', so the "
+                       "application read a file outside its document root.")
+    elif truncated:
+        # Checked BEFORE the echo, because a body the oracle only partly saw cannot support a
+        # confident "no file was read" either way: an application can echo the path it was given
+        # and still disclose the file further down, past the broker's size limit. Fail closed.
+        disposition = INCONCLUSIVE
+        explanation = ("No signature matched, but the response body was truncated before the "
+                       "oracle could see all of it, so nothing is established — an echoed path in "
+                       "the part that was captured does not rule out disclosure in the rest.")
+        requests = [evidence_request("retest_with_complete_response",
+                                     "the body was truncated at the broker's size limit",
+                                     target=target, payload_echoed=echoed)]
+    elif echoed:
+        disposition = REFUTED
+        explanation = ("The traversal path was echoed back without the target file's content — the "
+                       "application reported the path rather than reading it.")
+    else:
+        disposition = REFUTED
+        explanation = f"The response carries no content signature for '{target}'; no file was read."
+    return {"disposition": disposition, "explanation": explanation, "comparison": comparison,
+            "evidence_requests": requests}
+
+
 _SECURITY_HEADERS = {
     "content-security-policy", "strict-transport-security", "x-content-type-options",
     "referrer-policy", "permissions-policy", "x-frame-options",
@@ -278,5 +489,8 @@ ORACLES = {
     "sqli": sqli,
     "reflected_input": reflected_input,
     "ssrf": ssrf,
+    "open_redirect": open_redirect,
+    "ssti": ssti,
+    "path_traversal": path_traversal,
     "security_header": security_header,
 }

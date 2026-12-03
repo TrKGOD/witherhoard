@@ -39,9 +39,18 @@ def can_transition(current: str, new: str) -> bool:
 
 
 def hypothesis_id(engagement_id: str, category: str, target_node_id: str | None,
-                  required_identity: str | None) -> str:
-    raw = "\x00".join([engagement_id, category, target_node_id or "", required_identity or ""])
-    return "hyp_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+                  required_identity: str | None, parameter: str | None = None) -> str:
+    """The identity of a hypothesis: a hash of what it is a hypothesis *about*.
+
+    `parameter` is appended only when set, so every id minted before this column existed
+    hashes to exactly the same value and historical engagements keep their rows. When it is
+    set, two parameters of one endpoint become two hypotheses instead of colliding into one
+    -- which is what lets both actually be tested.
+    """
+    parts = [engagement_id, category, target_node_id or "", required_identity or ""]
+    if parameter:
+        parts.append(str(parameter))
+    return "hyp_" + hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
 @dataclass
@@ -62,10 +71,13 @@ class Hypothesis:
     risk: str = "medium"
     state_changing: bool = False
     confidence: float = 0.0
+    #: The request parameter this hypothesis is about, when it is about one. Part of its identity.
+    parameter: str | None = None
 
     @property
     def id(self) -> str:
-        return hypothesis_id(self.engagement_id, self.category, self.target_node_id, self.required_identity)
+        return hypothesis_id(self.engagement_id, self.category, self.target_node_id,
+                             self.required_identity, self.parameter)
 
 
 class HypothesisStore:
@@ -85,13 +97,15 @@ class HypothesisStore:
                     "INSERT INTO planner_hypotheses(hypothesis_id,engagement_id,category,test_class,skill,"
                     "target_node_id,target_label,required_identity,required_state,preconditions_json,"
                     "supporting_evidence_json,contradictory_evidence_json,proposed_test,expected_outcomes,"
-                    "risk,state_changing,confidence,score,score_breakdown_json,status,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'{}','PROPOSED',?,?)",
+                    "risk,state_changing,confidence,parameter,score,score_breakdown_json,status,"
+                    "created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'{}','PROPOSED',?,?)",
                     (hid, self.engagement_id, hyp.category, hyp.test_class, hyp.skill,
                      hyp.target_node_id, hyp.target_label, hyp.required_identity, hyp.required_state,
                      json.dumps(hyp.preconditions), json.dumps(hyp.supporting_evidence),
                      json.dumps(hyp.contradictory_evidence), hyp.proposed_test, hyp.expected_outcomes,
-                     hyp.risk, 1 if hyp.state_changing else 0, float(hyp.confidence), now, now))
+                     hyp.risk, 1 if hyp.state_changing else 0, float(hyp.confidence),
+                     hyp.parameter, now, now))
             else:
                 # Refresh evidence/confidence without disturbing the lifecycle status.
                 self.connection.execute(
@@ -187,6 +201,10 @@ class HypothesisStore:
             "test_class": row["test_class"], "skill": row["skill"],
             "target_node_id": row["target_node_id"], "target_label": row["target_label"],
             "required_identity": row["required_identity"], "required_state": row["required_state"],
+            # Read back explicitly: without this the executor cannot see which parameter the
+            # hypothesis is about, falls back to the shared ranking, and every parameter of an
+            # endpoint sends the SAME request -- duplicated work that also hides the gap.
+            "parameter": row["parameter"],
             "preconditions": json.loads(row["preconditions_json"]),
             "supporting_evidence": json.loads(row["supporting_evidence_json"]),
             "contradictory_evidence": json.loads(row["contradictory_evidence_json"]),

@@ -7,13 +7,18 @@ control plane; and an unverifiable request can never degrade a finding that is a
 import json
 import tempfile
 import unittest
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 from core.authorization_testing import response_fingerprint
-from core.benchmark.synthetic import (bola_request, capture_callback_log, capture_dom_execution,
-                                      capture_http_request, capture_http_response)
+from core.benchmark.synthetic import (authorization_pair, bola_request, capture_callback_log,
+                                      capture_dom_execution, capture_http_request,
+                                      capture_http_response)
 from core.evidence import EvidenceVault
 from core.graph import AttackGraph, GraphIngestor
+from core.graph.schema import GraphError
+from core.probes import (SSTI_PRODUCT, open_redirect_probe, path_traversal_probe, ssti_probe)
 from core.protocol_testing import analyze_sqli_pair
 from core.store import StateStore
 from core.validation_engine import (EvidenceResolutionError, EvidenceResolver, ExploitValidationEngine,
@@ -48,6 +53,28 @@ class ChainBase(unittest.TestCase):
     def response(self, name, status=200, body="", headers=None, engagement="eng"):
         return capture_http_response(self.vault, engagement, name, status=status, body=body, headers=headers)
 
+    def ssrf_request(self, name, marker, engagement="eng"):
+        """The request ``_plan_ssrf`` really sends: the marker rides in an operator-run callback
+        URL, which is itself percent-encoded as a query parameter value."""
+        return capture_http_request(
+            self.vault, engagement, name,
+            url="https://app.local/fetch?url=https%3A%2F%2Fcb.operator.test%2Fhook%3Fwh%3D" + marker)
+
+    def bfla_evidence(self, tag, *, privileged="admin-svc", lower="plain-user",
+                      url="https://app.local/api/admin/users", privileged_body=(200, "[]"),
+                      lower_body=(200, "[]"), credentials=("fp-admin", "fp-user")):
+        """The four artifacts a real function-level comparison vaults, as the resolver now wants
+        them: a request and a response per side, each pair from one execution, the two sides on
+        different credentials."""
+        sides = authorization_pair(self.vault, "eng", tag, first_label=privileged,
+                                   second_label=lower, first=privileged_body, second=lower_body,
+                                   url=url, first_credentials=credentials[0],
+                                   second_credentials=credentials[1])
+        return {"baseline_request": sides["first"]["request"],
+                "baseline_response": sides["first"]["response"],
+                "lower_privilege_request": sides["second"]["request"],
+                "lower_privilege_response": sides["second"]["response"]}
+
     def finding(self, fid="f1"):
         ev = self.vault.capture("eng", "http_exchange", fid + "-x.txt", b"synthetic " + fid.encode(),
                                 "recon-agent", redacted=True)
@@ -65,7 +92,12 @@ class ResolutionTests(ChainBase):
         self.assertEqual(record.disposition, SUPPORTED)
         self.assertTrue(record.evidence_verified)
         roles = {d["role"]: d for d in record.evidence_hashes}
-        self.assertEqual(set(roles), {"owner_response", "other_response"})
+        # The requests are evidence too: without them the record cannot say which identity made
+        # each call, and a comparison that cannot be attributed cannot be trusted.
+        self.assertEqual(set(roles), {"owner_request", "owner_response",
+                                      "other_request", "other_response"})
+        self.assertEqual(roles["owner_request"]["execution_id"], roles["owner_response"]["execution_id"])
+        self.assertNotEqual(roles["owner_request"]["execution_id"], roles["other_request"]["execution_id"])
         for role, descriptor in roles.items():
             stored = self.store.connection.execute(
                 "SELECT sha256 FROM evidence WHERE evidence_id=?", (descriptor["evidence_id"],)).fetchone()
@@ -148,16 +180,16 @@ class ControlPlaneFactsTests(ChainBase):
     def test_function_restriction_comes_from_the_graph_not_the_request(self):
         endpoint = self.ingest.register_endpoint("GET", "https://app.local", "/api/admin/users")
         key = "GET https://app.local/api/admin/users"
+        self.ingest.grant_role("admin-svc", "admin")                    # who holds the role: control plane
+        self.ingest.register_identity("plain-user")
         request = {"vulnerability_class": "function_authorization", "baseline_role": "admin",
                    "comparison_role": "user", "function_reference": key,
-                   "evidence": {"baseline_response": self.response("adm", 200, "[]"),
-                                "lower_privilege_response": self.response("usr", 200, "[]")}}
+                   "evidence": self.bfla_evidence("facts-a", url="https://app.local/api/admin/users")}
         first = self.engine().validate(request)
         self.assertEqual(first.disposition, INCONCLUSIVE)
         self.assertEqual(first.evidence_requests[0]["kind"], "confirm_function_role_restriction")
         self.ingest.authorize_role_access("admin", endpoint)            # operator declares the restriction
-        request["evidence"] = {"baseline_response": self.response("adm2", 200, "[]"),
-                               "lower_privilege_response": self.response("usr2", 200, "[]")}
+        request["evidence"] = self.bfla_evidence("facts-b", url="https://app.local/api/admin/users")
         self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
 
     def test_a_restriction_that_also_grants_the_lower_role_is_not_a_restriction(self):
@@ -165,6 +197,136 @@ class ControlPlaneFactsTests(ChainBase):
         self.ingest.authorize_role_access("admin", endpoint)
         self.ingest.authorize_role_access("user", endpoint)
         self.assertFalse(GraphFacts(self.graph).role_restriction("GET https://app.local/api/shared", "admin", "user"))
+
+
+class AuthorizationAttributionTests(ChainBase):
+    """A comparison may only be attributed to the identities that actually made the requests.
+
+    Before this, `owner_identity` / `other_identity` and the two role names were caller context,
+    and a vaulted response recorded nothing about who fetched it. The oracles' policy facts came
+    from the control plane, so nothing could be confirmed *from nothing* -- but two responses that
+    were both the owner's own could be labelled as a cross-identity pair and reach SUPPORTED. The
+    requests are evidence now, and these tests drive the manipulations that used to work.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ingest.declare_object_owner("order-7", "bob")
+
+    def bola(self, tag, **kwargs):
+        sides = authorization_pair(self.vault, "eng", tag, first_label=kwargs.pop("owner", "bob"),
+                                   second_label=kwargs.pop("other", "alice"),
+                                   first=(200, '{"id":7,"owner":"bob"}'),
+                                   second=(200, '{"id":7,"owner":"bob"}'), **kwargs)
+        return sides, {"vulnerability_class": "object_authorization",
+                       "owner_identity": "bob", "other_identity": "alice",
+                       "object_reference": "order-7",
+                       "evidence": {"owner_request": sides["first"]["request"],
+                                    "owner_response": sides["first"]["response"],
+                                    "other_request": sides["second"]["request"],
+                                    "other_response": sides["second"]["response"]}}
+
+    # -- the positive control, so the refusals below are not just "everything is refused" --------
+    def test_a_genuine_cross_identity_pair_still_confirms(self):
+        _sides, request = self.bola("genuine")
+        self.assertEqual(self.engine().validate(request).disposition, SUPPORTED)
+
+    def test_a_response_cannot_be_attributed_to_an_identity_that_did_not_fetch_it(self):
+        """The second side really went out as 'bob'; the caller presents it as 'alice'."""
+        _sides, request = self.bola("mislabelled", other="bob", second_credentials="fp-second")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("was made as 'bob', not as 'alice'", str(caught.exception))
+
+    def test_two_sides_on_the_same_credentials_are_not_two_identities(self):
+        """The labels say bob and alice; both requests authenticated identically."""
+        _sides, request = self.bola("same-creds", first_credentials="fp-one",
+                                    second_credentials="fp-one")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("same credentials", str(caught.exception))
+
+    def test_a_request_and_a_response_from_different_executions_cannot_be_paired(self):
+        """Four genuine artifacts of this engagement, just not two brokered calls.
+
+        The resolver already refuses the *same* artifact in two roles, so the manipulation that
+        matters is subtler: take the non-owner's request from one real comparison and pair it with
+        a non-owner response from another. Both are distinct, vault-verified artifacts; only the
+        execution link says they do not belong together.
+        """
+        _sides, request = self.bola("crossed-a")
+        other_sides, _ = self.bola("crossed-b")
+        request["evidence"]["other_response"] = other_sides["second"]["response"]
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("different executions", str(caught.exception))
+
+    def test_an_artifact_that_records_no_identity_cannot_attribute_a_comparison(self):
+        """A request captured before the broker recorded identities is refused, not assumed."""
+        sides, request = self.bola("legacy")
+        anonymous = capture_http_request(
+            self.vault, "eng", "legacy-anon", url="https://app.local/api/orders/7")
+        request["evidence"]["other_request"] = anonymous
+        with self.assertRaises(ValidationError):
+            self.engine().validate(request)
+
+    def test_the_owner_side_is_checked_as_well_as_the_non_owner_side(self):
+        _sides, request = self.bola("owner-swap", owner="carol")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(request)
+        self.assertIn("was made as 'carol', not as 'bob'", str(caught.exception))
+
+    # -- function level -------------------------------------------------------------------------
+    def _bfla(self, evidence):
+        return {"vulnerability_class": "function_authorization", "baseline_role": "admin",
+                "comparison_role": "user",
+                "function_reference": "GET https://app.local/api/admin/users",
+                "evidence": evidence}
+
+    def _restricted_endpoint(self):
+        endpoint = self.ingest.register_endpoint("GET", "https://app.local", "/api/admin/users")
+        self.ingest.authorize_role_access("admin", endpoint)
+        return endpoint
+
+    def test_a_genuine_privilege_comparison_still_confirms(self):
+        self._restricted_endpoint()
+        self.ingest.grant_role("admin-svc", "admin")
+        self.ingest.register_identity("plain-user")
+        self.assertEqual(self.engine().validate(self._bfla(self.bfla_evidence("bfla-ok"))).disposition,
+                         SUPPORTED)
+
+    def test_the_privileged_side_must_hold_the_role_the_control_plane_declared(self):
+        self._restricted_endpoint()
+        self.ingest.register_identity("admin-svc")      # registered, but granted no role
+        self.ingest.register_identity("plain-user")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-norole")))
+        self.assertIn("does not declare as holding 'admin'", str(caught.exception))
+
+    def test_a_lower_privilege_side_that_also_holds_the_role_is_not_a_comparison(self):
+        """Both sides were fetched by role holders, so there is no privilege boundary crossed."""
+        self._restricted_endpoint()
+        self.ingest.grant_role("admin-svc", "admin")
+        self.ingest.grant_role("plain-user", "admin")
+        with self.assertRaises(ValidationError) as caught:
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-both")))
+        self.assertIn("are not a privilege comparison", str(caught.exception))
+
+    def test_an_observed_role_can_never_reach_the_graph_in_the_first_place(self):
+        """The new fact rests on an existing control: HAS_ROLE is authorization, so the graph
+        refuses to record one at anything below control-plane trust. A crawler therefore cannot
+        make a response look privileged, and `identity_roles` has nothing to filter out."""
+        self._restricted_endpoint()
+        identity = self.ingest.register_identity("admin-svc")
+        role = self.graph.upsert_node("role", "admin", trust="control_plane",
+                                      provenance={"source": "operator"}, confidence=1.0)
+        with self.assertRaises(GraphError):
+            self.graph.upsert_edge(identity, "HAS_ROLE", role, trust="observed",
+                                   provenance={"source": "crawler"}, confidence=0.5)
+        self.ingest.register_identity("plain-user")
+        self.assertEqual(GraphFacts(self.graph).identity_roles("admin-svc"), frozenset())
+        with self.assertRaises(ValidationError):
+            self.engine().validate(self._bfla(self.bfla_evidence("bfla-observed")))
 
 
 class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
@@ -297,12 +459,12 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         marker = "a1b2c3d4e5f6a1b2c3d4"
         no_reflection = self.response("ssrf-r1", 200, "<p>queued</p>")
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": no_reflection}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q1", marker), "response": no_reflection}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
         self.assertEqual(record.evidence_requests[0]["kind"], "extend_observation_window")
         reflecting = self.response("ssrf-r2", 200, "<p>fetching " + marker + "</p>")
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": reflecting}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q2", marker), "response": reflecting}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
         self.assertEqual(record.evidence_requests[0]["kind"], "confirm_outbound_fetch")
 
@@ -312,7 +474,8 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         callback_log = capture_callback_log(self.vault, "eng", "ssrf-match-cb",
                                             events=[{"marker": marker, "source_ip": "203.0.113.9"}])
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": response, "callback_log": callback_log}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q3", marker),
+                                                      "response": response, "callback_log": callback_log}})
         self.assertEqual(record.disposition, SUPPORTED)
         self.assertIn("other", [d["evidence_type"] for d in record.evidence_hashes])
 
@@ -324,7 +487,8 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         callback_log = capture_callback_log(self.vault, "eng", "ssrf-nomatch-cb",
                                             events=[{"marker": "a-different-marker"}])
         record = self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                         "evidence": {"response": response, "callback_log": callback_log}})
+                                         "evidence": {"request": self.ssrf_request("ssrf-q4", marker),
+                                                      "response": response, "callback_log": callback_log}})
         self.assertEqual(record.disposition, INCONCLUSIVE)
 
     def test_the_callback_log_role_must_carry_the_other_evidence_type(self):
@@ -333,7 +497,238 @@ class OtherOraclesOnVerifiedEvidenceTests(ChainBase):
         not_a_callback_log = self.response("ssrf-ty-wrong", 200, "x")
         with self.assertRaisesRegex(EvidenceResolutionError, "other"):
             self.engine().validate({"vulnerability_class": "ssrf", "marker": marker,
-                                    "evidence": {"response": response, "callback_log": not_a_callback_log}})
+                                    "evidence": {"request": self.ssrf_request("ssrf-q5", marker),
+                                             "response": response, "callback_log": not_a_callback_log}})
+
+
+class ProbeContextIsTiedToTheExecutedRequestTests(ChainBase):
+    """The resolver is where "a caller cannot describe a probe it did not execute" is enforced.
+
+    It held for the marker and the payload, which are compared against the stored request, and did
+    NOT hold for the two values the oracles compare *against*: the redirect probe's host and the
+    template probe's expected/literal forms. Each decides a verdict on its own, so an
+    unconstrained one is a false-positive path through the validation contract -- not reachable
+    from the pipeline, whose only caller builds both from `core.probes`, but reachable through
+    `ExploitValidationEngine.validate`, which is the API this layer exists to make safe.
+
+    The marker is the one value confirmed to have been in the executed request, so every trusted
+    value is now tied to it -- and the marker itself, which ``ssrf`` alone used to take on trust,
+    is now checked for that class too.
+    """
+
+    def probe_request(self, name, marker, *, url=None, payload=None):
+        return capture_http_request(
+            self.vault, "eng", name,
+            url=url or ("https://app.local/go?next=" + quote(payload or marker, safe="")))
+
+    # -- ssrf ----------------------------------------------------------------------------
+    def test_an_ssrf_marker_not_in_the_executed_request_is_refused(self):
+        """A callback genuinely earned by one probe must not confirm a different one.
+
+        ``callback_matched`` is recomputed from the vaulted log, so the log cannot be faked -- but
+        the marker it is matched against was caller context and was never compared with the
+        request. A caller could therefore present another probe's real callback as evidence for a
+        hypothesis whose own request never carried that marker.
+        """
+        earned, claimed = "a1b2c3d4e5f6a1b2c3d4", "ffffffffffffffffffff"
+        # the request that was really sent carried `claimed`; the callback log belongs to `earned`
+        sent = self.ssrf_request("ssrf-mis-req", claimed)
+        response = self.response("ssrf-mis-r", 200, "<p>queued</p>")
+        log = capture_callback_log(self.vault, "eng", "ssrf-mis-cb",
+                                   events=[{"marker": earned, "source_ip": "203.0.113.9"}])
+        with self.assertRaisesRegex(ValidationError, "callback marker"):
+            self.engine().validate({"vulnerability_class": "ssrf", "marker": earned,
+                                    "evidence": {"request": sent, "response": response,
+                                                 "callback_log": log}})
+
+    def test_an_ssrf_marker_that_was_sent_still_confirms(self):
+        """The positive control for the check above: nothing about a real probe changed."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        log = capture_callback_log(self.vault, "eng", "ssrf-ok-cb", events=[{"marker": marker}])
+        record = self.engine().validate({
+            "vulnerability_class": "ssrf", "marker": marker,
+            "evidence": {"request": self.ssrf_request("ssrf-ok-req", marker),
+                         "response": self.response("ssrf-ok-r", 200, "<p>queued</p>"),
+                         "callback_log": log}})
+        self.assertEqual(record.disposition, SUPPORTED)
+
+    def test_the_ssrf_request_role_is_required_so_the_marker_can_be_checked(self):
+        """Dropping the request is not a way around the check -- resolution fails without it."""
+        marker = "a1b2c3d4e5f6a1b2c3d4"
+        log = capture_callback_log(self.vault, "eng", "ssrf-norole-cb", events=[{"marker": marker}])
+        with self.assertRaisesRegex(ValidationError, r"missing: \['request'\]"):
+            self.engine().validate({
+                "vulnerability_class": "ssrf", "marker": marker,
+                "evidence": {"response": self.response("ssrf-norole-r", 200, "x"),
+                             "callback_log": log}})
+
+    # -- open redirect -------------------------------------------------------------------
+    def redirect_request(self, name, probe, location, **extra):
+        return {"vulnerability_class": "open_redirect", "marker": probe.marker, **extra,
+                "evidence": {"request": self.probe_request(name, probe.marker,
+                                                           payload=probe.payload),
+                             "response": self.response(name + "r", 302, "",
+                                                       headers={"Location": location})}}
+
+    def test_a_caller_cannot_declare_the_host_the_location_is_compared_against(self):
+        """`probe_host` is derived from the marker, so offering one is refused.
+
+        As caller context it decided the verdict on its own: declaring the application's own host
+        confirmed a benign same-origin redirect, because the oracle's equality check runs before
+        its same-origin refutation.
+        """
+        probe = open_redirect_probe()
+        for host in ("app.local", probe.marker + ".example.net"):
+            with self.subTest(host=host), self.assertRaisesRegex(ValidationError, "Inline 'probe_host"):
+                self.engine().validate(self.redirect_request(
+                    "or-1", probe, "https://" + host + "/x", probe_host=host))
+
+    def test_a_derived_host_that_was_never_sent_is_refused(self):
+        """The derived host still has to appear in the request that actually ran."""
+        probe = open_redirect_probe()
+        request = self.redirect_request("or-2", probe, "https://" + probe.marker + ".invalid/x")
+        request["evidence"]["request"] = self.probe_request(
+            "or-2b", probe.marker, url="https://app.local/go?next=/dashboard")
+        with self.assertRaisesRegex(ValidationError, "redirect probe host"):
+            self.engine().validate(request)
+
+    def test_the_real_redirect_probe_resolves_and_confirms(self):
+        probe = open_redirect_probe()
+        record = self.engine().validate(self.redirect_request("or-3", probe, probe.payload))
+        self.assertEqual(record.disposition, SUPPORTED)
+        self.assertEqual(record.comparison["probe_host"], probe.detail["probe_host"])
+
+    def test_a_same_origin_location_echo_is_refuted_through_the_whole_chain(self):
+        """The lab's trap, resolved from stored evidence rather than handed to the oracle."""
+        probe = open_redirect_probe()
+        echo = "/login?next=" + quote(probe.payload, safe="")
+        self.assertEqual(self.engine().validate(
+            self.redirect_request("or-4", probe, echo)).disposition, REFUTED)
+
+    # -- SSTI ----------------------------------------------------------------------------
+    def ssti_request(self, name, probe, body, status=200, **extra):
+        return {"vulnerability_class": "ssti", "marker": probe.marker, "payload": probe.payload,
+                **extra,
+                "evidence": {"request": self.probe_request(name, probe.marker,
+                                                           payload=probe.payload),
+                             "response": self.response(name + "r", status, body)}}
+
+    def test_a_caller_cannot_describe_what_counts_as_evaluated(self):
+        """The forms the oracle compares against are derived, so offering them is refused.
+
+        This replaces an earlier, weaker rule that merely required each caller-supplied form to be
+        fenced by the marker. Fencing was necessary but not sufficient: the LITERAL form is fenced
+        too, so nominating it as the *expected* form passed the check, and any page that echoed the
+        payload then matched it -- pure reflection confirmed as template injection, with the
+        product nowhere in the body. There is now nothing left to nominate.
+        """
+        probe = ssti_probe()
+        for key, value in (("expected", probe.detail["literals"]),
+                           ("literals", {"jinja": "Welcome"}),
+                           ("product", 1), ("factors", [2, 3])):
+            with self.subTest(key=key), self.assertRaisesRegex(ValidationError, "Inline '" + key):
+                self.engine().validate(self.ssti_request(
+                    "ssx-" + key, probe, "<p>" + probe.payload + "</p>", **{key: value}))
+
+    def test_reflection_alone_refutes_template_injection(self):
+        """The exact case the old contract could be made to confirm."""
+        probe = ssti_probe()
+        self.assertNotIn(str(SSTI_PRODUCT), probe.payload,
+                         "the un-evaluated payload must not already contain the product")
+        record = self.engine().validate(
+            self.ssti_request("ss-1", probe, "<p>You searched for: " + probe.payload + "</p>"))
+        self.assertEqual(record.disposition, REFUTED)
+
+    def test_the_real_template_probe_resolves_and_confirms(self):
+        probe = ssti_probe()
+        body = "<h1>Hello</h1><p>" + probe.detail["expected"]["jinja"] + "</p>"
+        self.assertEqual(self.engine().validate(
+            self.ssti_request("ss-3", probe, body)).disposition, SUPPORTED)
+
+    def test_a_marker_from_another_probe_cannot_borrow_this_response(self):
+        """Every engine expression must be in the stored request, so the marker cannot be swapped."""
+        sent, other = ssti_probe(), ssti_probe()
+        request = self.ssti_request("ss-6", sent,
+                                    "<p>" + other.detail["expected"]["jinja"] + "</p>")
+        request["marker"] = other.marker
+        with self.assertRaisesRegex(ValidationError, "expression was not part of"):
+            self.engine().validate(request)
+
+    def test_the_product_printed_elsewhere_is_refuted_through_the_whole_chain(self):
+        """The lab's `/trap/render`: the number is on the page, outside its fence."""
+        probe = ssti_probe()
+        body = f"<p>Order total: {SSTI_PRODUCT}</p><p>{escape(probe.payload)}</p>"
+        self.assertNotEqual(self.engine().validate(
+            self.ssti_request("ss-4", probe, body)).disposition, SUPPORTED)
+
+    # -- path traversal ------------------------------------------------------------------
+    def traversal_request(self, name, probe, body, *, url=None, **extra):
+        return {"vulnerability_class": "path_traversal", "marker": probe.marker,
+                "payload": probe.payload, **extra,
+                "evidence": {"request": self.probe_request(name, probe.marker, url=url,
+                                                           payload=probe.payload),
+                             "response": self.response(name + "r", 200, body)}}
+
+    def test_a_traversal_payload_never_sent_is_refused(self):
+        probe = path_traversal_probe()
+        with self.assertRaisesRegex(ValidationError, "traversal payload"):
+            self.engine().validate(self.traversal_request(
+                "pt-1", probe, "root:x:0:0:lab:/root:/bin/sh",
+                url="https://app.local/download?file=x"))
+
+    def test_a_caller_cannot_choose_which_file_the_signature_is_judged_against(self):
+        """The target is derived from the payload, so offering one is refused.
+
+        It used to be caller context, checked only for naming a *known* target. A payload asking
+        for `etc/passwd` could therefore be judged against the Windows-ini signature, so any page
+        carrying a line like `[fonts]` confirmed disclosure of a file never requested.
+        """
+        probe = path_traversal_probe("unix_passwd")
+        with self.assertRaisesRegex(ValidationError, "Inline 'target"):
+            self.engine().validate(self.traversal_request(
+                "pt-4", probe, "<h1>Sections</h1>\n[fonts]\n", target="windows_ini"))
+
+    def test_windows_ini_content_does_not_confirm_a_unix_passwd_probe(self):
+        """The same page without the caller's claim: judged against the file truly requested."""
+        probe = path_traversal_probe("unix_passwd")
+        record = self.engine().validate(self.traversal_request(
+            "pt-5", probe, "<h1>Supported sections</h1>\n[fonts]\nUse these in your theme.\n"))
+        self.assertEqual(record.disposition, REFUTED)
+        self.assertEqual(record.comparison["target"], "unix_passwd")
+
+    def test_a_payload_naming_no_known_target_is_refused(self):
+        probe = path_traversal_probe()
+        request = self.traversal_request("pt-6", probe, "x")
+        request["payload"] = "../../etc/shadow"
+        request["evidence"]["request"] = self.probe_request(
+            "pt-6b", probe.marker, url="https://app.local/d?f=../../etc/shadow")
+        with self.assertRaisesRegex(ValidationError, "known target"):
+            self.engine().validate(request)
+
+    def test_the_real_traversal_probe_resolves_and_confirms_on_the_signature(self):
+        probe = path_traversal_probe()
+        record = self.engine().validate(self.traversal_request(
+            "pt-2", probe, "root:x:0:0:lab:/root:/bin/sh"))
+        self.assertEqual(record.disposition, SUPPORTED)
+        self.assertEqual(record.comparison["target"], "unix_passwd")
+        self.assertNotIn("/bin/sh", str(record.comparison),
+                         "the file's content must not enter the record")
+
+    def test_the_echoed_path_trap_is_refuted_through_the_whole_chain(self):
+        probe = path_traversal_probe()
+        self.assertEqual(self.engine().validate(self.traversal_request(
+            "pt-3", probe, "Could not open requested file: " + probe.payload)).disposition,
+            REFUTED)
+
+    def test_none_of_the_three_accepts_inline_response_data(self):
+        """Each spec refuses a caller-supplied body or header: the vault is the only source."""
+        probe = ssti_probe()
+        base = {"vulnerability_class": "ssti", "marker": probe.marker, "payload": probe.payload,
+                "evidence": {"request": self.probe_request("ss-5", probe.marker,
+                                                           payload=probe.payload),
+                             "response": self.response("ss-5r", 200, "<p>nothing</p>")}}
+        with self.assertRaisesRegex(ValidationError, "Inline"):
+            self.engine().validate({**base, "response_body": probe.detail["expected"]["jinja"]})
 
 
 class LifecycleGateTests(ChainBase):

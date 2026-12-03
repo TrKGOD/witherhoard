@@ -19,11 +19,11 @@ from core.validation_engine.oracles import ORACLES, OracleError
 from core.validation_engine.records import (DISPOSITIONS, INCONCLUSIVE, REFUTED, SUPPORTED,
                                             ValidationRecord, ValidationRecordStore)
 from core.validation_engine.report import ReportError, build_finding_report
-from core.validation_engine.resolver import EvidenceResolver
+from core.validation_engine.resolver import EvidenceResolver, validation_context_keys
 
 __all__ = [
     "ExploitValidationEngine", "ValidationError", "EvidenceResolutionError", "FindingValidator",
-    "EvidenceResolver", "GraphFacts", "ORACLES", "OracleError",
+    "EvidenceResolver", "validation_context_keys", "GraphFacts", "ORACLES", "OracleError",
     "ValidationRecord", "ValidationRecordStore", "DISPOSITIONS", "SUPPORTED", "REFUTED",
     "INCONCLUSIVE", "build_finding_report", "ReportError",
 ]

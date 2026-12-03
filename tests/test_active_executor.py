@@ -11,8 +11,13 @@ from unittest.mock import patch
 
 from core.active_executor import ActiveExecutionError, ActiveHTTPExecutor, _validate_request, _strip_sensitive_query
 from core.execution_policy import validate_execution_limits
+from core.pipeline import IdentityDirectory
 from core.orchestration import Workflow, WorkflowError
 from scripts.migrate import migrate
+
+# Written with chr() so the control characters these tests refuse are unmistakable in the
+# source rather than an escape a reader has to decode.
+_NEWLINE, _TAB, _NUL, _NTILDE = chr(10), chr(9), chr(0), chr(241)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -213,6 +218,52 @@ class ActiveHTTPExecutorTests(unittest.TestCase):
         request_evidence = ActiveHTTPExecutor(self.workflow, self.root).vault.read(result["evidence_refs"][0])
         self.assertNotIn(b"synthetic-private-token", request_evidence)
         self.assertIn(b"[REDACTED]", request_evidence)
+
+    def test_an_identity_label_is_bounded_but_not_shaped(self):
+        """An identity directory key is any non-empty string, so the label must not be narrower.
+
+        The label was first declared with the pattern ``^[A-Za-z0-9][A-Za-z0-9._@:-]{0,119}$``,
+        which looks reasonable and rejects names real engagements use. Every one of these is a
+        key ``IdentityDirectory`` accepts, and the manifest carries the key verbatim, so a
+        narrower rule here does not sanitise anything -- it makes every authorization comparison
+        at that engagement unexecutable, reported only as a generic ``plan_refused``.
+        """
+        for label in ("alice", "alice@example.com", "alice+test@example.com", "svc account",
+                      "_internal", "tenant/alice", "user#1", "cliente-espa" + _NTILDE + "ol",
+                      "x" * 512):
+            with self.subTest(label=label):
+                self.assertIn(label, IdentityDirectory(
+                    {label: {"Authorization": "PTF_LOCAL_TEST_AUTH"}}).known())
+                _validate_request(self._request(
+                    identity_label=label,
+                    secret_headers={"Authorization": "PTF_LOCAL_TEST_AUTH"}))
+
+    def test_an_unrecordable_identity_label_is_refused_before_anything_is_sent(self):
+        """Refused at validation, not dropped when the evidence is written.
+
+        A label the broker cannot record verbatim leaves the response unattributable, so the
+        comparison would fail later as an inconclusive result that says nothing about why. The
+        trailing-newline case is the one the schema's own ``$`` admits: Python's ``$`` matches
+        before a final newline, so only ``fullmatch`` in the broker rejects it.
+        """
+        for label in ("alice" + _NEWLINE, "a" + _TAB + "b", "a" + _NUL + "b", "x" * 513, ""):
+            with self.subTest(label=repr(label)):
+                with self.assertRaises(ActiveExecutionError):
+                    _validate_request(self._request(identity_label=label))
+
+    def test_the_identity_label_is_recorded_byte_for_byte(self):
+        """The resolver compares the recorded label for EQUALITY with the identity a comparison
+        is attributed to, so trimming or truncating it here would not narrow the label -- it would
+        silently break the comparison. ``" alice "`` and ``"alice"`` are two different keys."""
+        label = " alice+test@example.com "
+        self._approve()
+        task_id, manifest = self._plan_and_start(self._request(identity_label=label))
+        executor = ActiveHTTPExecutor(self.workflow, self.root)
+        result = executor.execute_request_file(self.engagement_id, task_id, manifest)
+        artifact = json.loads(executor.vault.read(result["evidence_refs"][0]))
+        self.assertEqual(artifact["identity"], label)
+        # And it is a label, not a header: it must never reach the wire.
+        self.assertNotIn("identity_label", artifact["headers"])
 
     def test_sensitive_headers_cannot_be_stored_as_plaintext(self):
         request = self._request(headers={"Authorization": "Bearer literal-secret"})
