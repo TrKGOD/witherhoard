@@ -1,9 +1,14 @@
 # Operational Capability Audit
 
-**Date:** 2026-11-30. **Method:** runtime inspection of `core/`, `scripts/`, `hooks/`,
-`.claude/` and `tests/` on branch `claude/witherhoard-capability-overhaul-qwnghy`, plus a full
-local run of the test suite. Claims below were read off the implementation, not the
-documentation. Where a document and the code disagreed, the code is reported.
+**First written:** 2026-11-30. **Last revised:** 2026-12-02. **Method:** runtime inspection of
+`core/`, `scripts/`, `hooks/`, `.claude/` and `tests/`, plus a full local run of the test suite.
+Claims below were read off the implementation, not the documentation. Where a document and the
+code disagreed, the code is reported.
+
+This document is **both** a point-in-time audit and a live record. §1, §2 and §5 are kept current;
+§3 and §5 mark closed items rather than deleting them; §4, §6, §7 and §10 are the history of
+individual passes and are not rewritten. `tests/test_capability_audit_doc.py` fails the build if
+§2.2 contradicts the registries in `core/`.
 
 This audit answers one question per capability: **is the whole path connected?** A capability is
 `operational` only when an agent can reach it, a tool or analyzer actually runs, the output is
@@ -26,28 +31,64 @@ that is named for what it is.
 
 ## 1. The honest summary
 
-Witherhoard's **Web/API authorization vertical is real**: two vulnerability classes
-(object-level and function-level access control) run end to end — hypothesis → deterministic
-policy → tool selection → brokered paired requests → vault evidence → independent oracle →
-finding lifecycle → graph. That path is genuinely connected and tested
-(`tests/test_pipeline_e2e.py`).
+**Current as of 2026-12-02.** The original 2026-11-30 finding is kept verbatim at the end of this
+section, because the gap it named is what the work since then set out to close, and a reader
+comparing the two can see exactly how much of it was closed.
 
-Almost everything else is one of two things:
+**Eight web/API vulnerability classes now run end to end** — hypothesis → deterministic policy →
+tool selection → brokered request(s) → vault evidence → independent oracle → finding lifecycle →
+graph: `idor_bola`, `bfla`, `sqli`, `xss`, `ssrf`, `open_redirect`, `ssti` and `path_traversal`
+(`core/pipeline/strategies.py`; every one is `automated=True`, and
+`tests/test_capability_audit_doc.py` fails if this document says otherwise). Six of them are
+measured against a target whose answers are written down: precision 1.000, recall 1.000, zero
+false positives over the declared ground-truth cells of `core/benchmark/vulnerable_lab.py` and the
+four scenarios of `tests/test_pipeline_metrics.py`. `sqli` is `connected_unproven` (no lab route
+has SQL) and `ssrf` is `needs_operator_config` (it needs an operator-run listener this framework
+never hosts). §2.2 is the per-class detail and `docs/DISCOVERY_BENCHMARK.md` states the limits of
+those numbers, which are evidence about the oracles and **not** a claim about production
+effectiveness.
 
-1. **A sound analyzer with nothing feeding it.** The SQLi oracle, the reflected-input oracle, the
-   SSRF probe analyzer, the cache/auth/framing analyzers and the whole tool catalog are
-   implemented and tested — but no executor in the pipeline produces the evidence they judge.
-2. **A methodology with no runtime at all.** Mobile, Cloud and Active Directory exist as agent
-   contracts and Skills. Grepping `core/` for those domains returns three files, and all three
-   only *name* the domains (`llm_orchestrator.py` validates a plan's `domain` string,
-   `netpolicy.py`, `benchmark/intelligence.py`). There is no mobile, cloud or directory
-   execution code of any kind.
+What has **not** changed:
 
-The gap between the architecture and the capability is therefore not mostly missing
-architecture. It is **missing executors**: the component that turns a validated hypothesis into
-an authorized request and captures what came back. There is exactly one
-(`core/authorization_execution.py`, reached via `core/pipeline/executor.py`), and it only does
-read-only paired comparisons.
+1. **Analyzers with nothing feeding them, still.** The `security_header` oracle, the HTTP-framing
+   and race-capture analyzers and the OAuth/OIDC artifact analyzer are implemented and tested, and
+   no executor in the pipeline produces the evidence they judge. §2.2 records each as
+   `implemented_disconnected` or `needs_operator_config`.
+2. **A methodology with no runtime at all.** Mobile, Cloud and Active Directory still exist only as
+   agent contracts and Skills. There is no mobile, cloud or directory execution code of any kind.
+3. **Classes with no code.** XXE, NoSQL injection, file upload, mass assignment, rate limiting and
+   the authentication/session and JWT classes have no hypothesis family, no executor and no oracle.
+   They are named in the request and are `missing`.
+
+So the gap is no longer *mostly* missing executors for the injection and redirection classes — it
+is now the classes and input locations those executors do not reach. Every probe in the pipeline
+travels in a **query parameter of a GET request**: a POST body, a JSON document, a header and a
+cookie are all untested surfaces, and that is the largest remaining coverage gap in the
+Web/API vertical.
+
+<details><summary>The original 2026-11-30 summary, kept for comparison</summary>
+
+> Witherhoard's **Web/API authorization vertical is real**: two vulnerability classes
+> (object-level and function-level access control) run end to end — hypothesis → deterministic
+> policy → tool selection → brokered paired requests → vault evidence → independent oracle →
+> finding lifecycle → graph. That path is genuinely connected and tested
+> (`tests/test_pipeline_e2e.py`).
+>
+> Almost everything else is one of two things:
+>
+> 1. **A sound analyzer with nothing feeding it.** The SQLi oracle, the reflected-input oracle, the
+>    SSRF probe analyzer, the cache/auth/framing analyzers and the whole tool catalog are
+>    implemented and tested — but no executor in the pipeline produces the evidence they judge.
+> 2. **A methodology with no runtime at all.** Mobile, Cloud and Active Directory exist as agent
+>    contracts and Skills. [...] There is no mobile, cloud or directory execution code of any kind.
+>
+> The gap between the architecture and the capability is therefore not mostly missing
+> architecture. It is **missing executors**: the component that turns a validated hypothesis into
+> an authorized request and captures what came back. There is exactly one
+> (`core/authorization_execution.py`, reached via `core/pipeline/executor.py`), and it only does
+> read-only paired comparisons.
+
+</details>
 
 ## 2. Capability matrix
 
@@ -73,11 +114,11 @@ capability; a named file means it does.
 |---|---|---|---|---|---|---|---|
 | **BOLA / IDOR** | `planner/candidates.py` | `planner/policy.py` | `executor.py::_plan_idor_bola` + `_execute_pair` → `security_testing.execute_readonly_pair` | `oracles.object_authorization` → `authorization_testing.compare_object_access` | vault, re-hashed | `test_pipeline_e2e.py`, `test_pipeline_metrics.py` | **`lab_verified`** — precision 1.000, recall 1.000 over the four ground-truth scenarios of `test_pipeline_metrics.py`, whose fixture switches *are* the truth |
 | **BFLA** | `candidates.py` | `policy.py` | `executor.py::_plan_bfla` + `_execute_pair` → `security_testing.execute_readonly_pair` | `oracles.function_authorization` → `authorization_testing.compare_function_access` | vault | `test_pipeline_e2e.py`, `test_pipeline_metrics.py` | **`lab_verified`** — same four scenarios; the function-level switch is the second half of that ground truth |
-| **Open redirect** | `candidates.py` (redirect-named parameter) | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.open_redirect` | vault | `test_probe_oracles.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000 |
-| **Server-side template injection** | `candidates.py` (any rendered parameter) | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.ssti` | vault | `test_probe_oracles.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000; reflected sinks only |
-| **Path traversal** | `candidates.py` (path-named parameter) | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.path_traversal` | vault | `test_probe_oracles.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000; one canonical `../` form only |
-| SQL injection | `candidates.py` | `policy.py` | `executor.py::_plan_sqli` + `_execute_sqli` (`shape="triple"`) | `oracles.sqli` → `protocol_testing.analyze_sqli_pair`, plus a reflection-confound check in the executor | vault | `test_exploit_validation.py`, `test_pipeline_e2e.py::SqliProbeTests` | **`connected_unproven`** — one quote-delimited boolean pair, GET-only, first query parameter. No lab route exercises it: the discovery lab has no SQL, so precision and recall are unmeasured |
-| Reflected XSS | `candidates.py` | `policy.py` | `executor.py::_plan_parameter_probe` + `_execute_single` + `_observe_execution` | `oracles.reflected_input` + `core/html_context.py` + `core/browser/execution.py` | vault (3 artifacts, association-checked) | `test_html_context.py`, `test_dom_execution.py`, `test_pipeline_e2e.py::ReflectionProbeTests`, `test_discovery_benchmark.py::BrowserDiscoveryBenchmarkTests` | **`lab_verified`** — precision 1.000, recall 1.000 over 11 declared lab cells **with a real Chromium** (`--browser`). Without an execution driver it cannot exceed INCONCLUSIVE, and its recall is then 0.000 by construction, not by measurement |
+| **Open redirect** | `candidates.py` — one hypothesis per redirect-named parameter, capped at `MAX_PROBED_PARAMETERS` | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.open_redirect` | vault: request + response. The probe host the `Location` is compared against is **derived** from the stored marker (`probes.open_redirect_probe_host`); the resolver refuses a caller-supplied `probe_host` | `test_probe_oracles.py`, `test_validation_evidence_chain.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000 |
+| **Server-side template injection** | `candidates.py` — one hypothesis per non-structural parameter (`SSTI_EXCLUDED`), capped at `MAX_PROBED_PARAMETERS` | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.ssti` | vault: request + response. The expected product, the factors and the literal expressions are **derived** from the stored marker (`probes.ssti_expectations`) and each literal is proved present in the executed request; the resolver refuses a caller-supplied `expected`, `literals`, `product` or `factors` | `test_probe_oracles.py`, `test_validation_evidence_chain.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000; reflected sinks only |
+| **Path traversal** | `candidates.py` — one hypothesis per path-named parameter, capped at `MAX_PROBED_PARAMETERS` | `policy.py` | `executor.py::_plan_parameter_probe` | `oracles.path_traversal` | vault: request + response. The file signature the body is judged against is **derived** from the executed payload (`probes.traversal_target_for_payload`); the resolver refuses a caller-supplied `target`, so a Windows body cannot answer a `/etc/passwd` probe | `test_probe_oracles.py`, `test_validation_evidence_chain.py`, `test_discovery_benchmark.py` | **`lab_verified`** — precision 1.000, recall 1.000; one canonical `../` form only |
+| SQL injection | `candidates.py` — one hypothesis per non-sensitive parameter, capped at `MAX_PROBED_PARAMETERS` | `policy.py` | `executor.py::_plan_sqli` + `_execute_sqli` (`shape="triple"`) | `oracles.sqli` → `protocol_testing.analyze_sqli_pair`, plus a reflection-confound check in the executor | vault | `test_exploit_validation.py`, `test_pipeline_e2e.py::SqliProbeTests` | **`connected_unproven`** — one quote-delimited boolean pair, GET-only, query parameters only (up to four per endpoint). No lab route exercises it: the discovery lab has no SQL, so precision and recall are unmeasured |
+| Reflected XSS | `candidates.py` — one hypothesis per non-sensitive parameter, capped at `MAX_PROBED_PARAMETERS` | `policy.py` | `executor.py::_plan_parameter_probe` + `_execute_single` + `_observe_execution` | `oracles.reflected_input` + `core/html_context.py` + `core/browser/execution.py` | vault (3 artifacts, association-checked) | `test_html_context.py`, `test_dom_execution.py`, `test_pipeline_e2e.py::ReflectionProbeTests`, `test_discovery_benchmark.py::BrowserDiscoveryBenchmarkTests` | **`lab_verified`** — precision 1.000, recall 1.000 over 13 declared lab cells **with a real Chromium** (`--browser`). Without an execution driver it cannot exceed INCONCLUSIVE, and its recall is then 0.000 by construction, not by measurement |
 | SSRF | `candidates.py` (url-fetch-named parameter) | `policy.py` | `executor.py::_plan_ssrf` + `_execute_ssrf` (`shape="single_response"`) | `oracles.ssrf` — no REFUTED outcome at all | vault: request + response, plus an optional marker-matched `callback_log` role. The marker a callback is matched against is checked against the executed request, so one probe's callback cannot be presented as another's | `test_exploit_validation.py`, `test_pipeline_e2e.py::SsrfProbeTests`, `SsrfWithoutConfiguredCallbackTests` | **`needs_operator_config`** — requires an operator-run listener at `rules_of_engagement.ssrf_callback_url`; this framework never hosts one. Without it the class reaches INCONCLUSIVE, never REFUTED |
 | Security misconfiguration | **none** — no `FAMILIES` entry and no `Strategy`, so no hypothesis is ever generated | — | **none** | `oracles.security_header` + a resolver spec, both unit-tested | — | `test_exploit_validation.py`, `test_validation_evidence_chain.py` | **`implemented_disconnected`** — `scripts/active_surface.py` records a missing header as `status="configuration_observation"`, explicitly *not* a finding, and nothing converts it into a validation request. The oracle judges evidence nothing produces |
 | DOM XSS (client-side source → sink, no server reflection) | **none** — no `FAMILIES` entry; `core/browser/` observes routes and sinks but no hypothesis is generated from them | — | **none** as a class of its own | the browser *execution* observation in `core/browser/execution.py` is what confirms **reflected** XSS; it is not a DOM-XSS oracle | vault | `test_dom_execution.py` (execution observation), `test_browser_intelligence.py` (sink indicators) | **`partial`** — the browser can observe execution and static JS sink indicators are recorded, but nothing proposes or judges a DOM-only sink |
@@ -126,11 +167,17 @@ this audit confirms there is no partial implementation to build on either.
 ## 3. Specific disconnections found
 
 Each of these is a case where a component is correct in isolation but unreachable in practice.
+Items marked **RESOLVED** were closed after this audit was written and are kept so the register
+can be read against the work; the rest are open.
 
-1. **Oracles without producers.** `sqli`, `reflected_input` and the framing/race/protocol
-   analyzers judge evidence that no pipeline executor creates. `core/pipeline/strategies.py` is
-   honest about this (`automated=False` carries a note), which is the right behaviour — but it
-   means three of the five hypothesis families the planner generates can never be executed.
+1. ~~**Oracles without producers.**~~ **RESOLVED for `sqli` and `reflected_input`, open for the
+   rest.** `sqli` is produced by `executor.py::_plan_sqli` + `_execute_sqli` and `reflected_input`
+   by `_plan_parameter_probe` + `_execute_single` + `_observe_execution`; every entry in
+   `core/pipeline/strategies.py` is now `automated=True`, and
+   `tests/test_capability_audit_doc.py::test_every_strategy_is_reachable_from_discovery` fails if a
+   family ever becomes unreachable again. The framing, race and protocol analyzers **still** judge
+   evidence no executor creates, and `security_header` is the one oracle with no strategy at all
+   (asserted as the sole orphan by that same test file).
 2. **The whole tool catalog is unreachable in a default install.** Seven adapters
    (subfinder/dnsx/httpx/katana/ffuf/nuclei/dalfox) with real parsers, correctly reporting
    `requires_operator_configuration`. Honest, but it means recon beyond the same-origin HTTP
@@ -141,8 +188,11 @@ Each of these is a case where a component is correct in isolation but unreachabl
    stage dispatches the engine, so it is reachable only from tests. The package is not entirely
    dead: `core/pipeline/discovery.py` reuses `core.browser.routes.normalize_route` to project the
    HTTP discovery runner's report. That is a shared helper, not the engine.
-4. **No SSRF oracle.** `scripts/active_ssrf_probe.py` captures callback evidence and
-   `ORACLES` has no `ssrf` entry, so an SSRF result cannot be validated by the engine at all.
+4. ~~**No SSRF oracle.**~~ **RESOLVED.** `ORACLES["ssrf"]` exists, `_plan_ssrf` + `_execute_ssrf`
+   produce its evidence, and the marker a callback event is matched against is proved present in
+   the executed request, so one probe's callback cannot be presented as another's
+   (`tests/test_validation_evidence_chain.py`). The class still has **no REFUTED outcome at all**:
+   a missing listener reaches INCONCLUSIVE, which is deliberate and recorded in §2.2.
 
 ---
 
@@ -222,23 +272,36 @@ Nothing about the active-execution path changed.
 ## 5. Prioritized gap register
 
 Ordered by capability gained per unit of risk. Each item names the stage that is actually
-missing, not the feature.
+missing, not the feature. **Rows marked DONE were closed after this register was written**; they
+are kept with their original wording so the register can be audited rather than trusted.
 
-| # | Gap | Why it is the bottleneck | Effort |
-|---|---|---|---|
-| 1 | **A SQLi executor** | Same shape as the reflection executor, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M |
-| 2 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S |
-| 3 | **Dispatch the Browser Intelligence *discovery* engine** | `core/browser/runner.py` still has no caller. `core/browser/execution.py` is now reached from the pipeline, but discovery is not; wiring it is a plan stage, not new capability. | S |
-| 4 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S |
-| 5 | **A second probed parameter, and non-query sinks** | The reflection executor probes one non-sensitive query parameter of one read-only endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested; so does stored XSS. | M |
-| 6 | **Coverage- and budget-based stopping criteria** | §5.4 of the original request; the loop is bounded by cycle/task count only. | M |
-| 7 | **Concurrency** | One thread, one SQLite connection. Priority queue and dead-letter handling depend on it. | L |
-| 8 | **Mobile / Cloud / AD executors** | No runtime at all; each is a vertical from scratch, and each needs artifacts or credentials the repo cannot ship. | XL each |
+| # | Gap | Why it is the bottleneck | Effort | State |
+|---|---|---|---|---|
+| 1 | **A SQLi executor** | Same shape as the reflection executor, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M | **DONE** — `_plan_sqli` + `_execute_sqli`, `shape="triple"`, with the reflection-confound check in the executor |
+| 2 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S | **DONE** — `oracles.ssrf`, no REFUTED outcome, callback marker bound to the executed request |
+| 3 | **Dispatch the Browser Intelligence *discovery* engine** | `core/browser/runner.py` still has no caller. `core/browser/execution.py` is now reached from the pipeline, but discovery is not; wiring it is a plan stage, not new capability. | S | open |
+| 4 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S | open |
+| 5 | **A second probed parameter, and non-query sinks** | The reflection executor probes one non-sensitive query parameter of one read-only endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested; so does stored XSS. | M | **PARTLY DONE** — the planner now proposes one hypothesis per parameter, capped at `MAX_PROBED_PARAMETERS` (4), and `/report` in the lab measures a true positive in a second-ranked parameter that was previously unreachable. POST bodies, JSON documents, headers, cookies and stored XSS are still untested: see #9 |
+| 6 | **Coverage- and budget-based stopping criteria** | §5.4 of the original request; the loop is bounded by cycle/task count only. | M | open |
+| 7 | **Concurrency** | One thread, one SQLite connection. Priority queue and dead-letter handling depend on it. | L | open |
+| 8 | **Mobile / Cloud / AD executors** | No runtime at all; each is a vertical from scratch, and each needs artifacts or credentials the repo cannot ship. | XL each | open |
+
+Added after the classes above were connected, and now the top of the list:
+
+| # | Gap | Why it is the bottleneck | Effort | State |
+|---|---|---|---|---|
+| 9 | **Non-query input locations** | Every probe in the pipeline travels in a query parameter of a GET request. A POST body, a JSON document, a header and a cookie are each a distinct transport the broker, the probe builders and the `_sent` evidence check would all have to handle, and together they are where most modern API input arrives. Closing this multiplies the reach of all eight existing classes without adding one. | M | open |
+| 10 | **Technique breadth inside the connected classes** | One quote-delimited boolean pair for SQLi (no error-based, time-based, UNION or numeric-context variant); one canonical `../` form for traversal (no encoding or filter-bypass variant); three template syntaxes and no blind oracle for SSTI. A target that needs a variant is REFUTED, and that is a recall limit the lab cannot show because its routes accept the canonical form. | M each | open |
+| 11 | **XXE, NoSQL injection, file upload, mass assignment, authentication/session, OAuth/OIDC and JWT** | Named in the request; no hypothesis family, no executor, no oracle. Each needs the full path — probe, broker transport, evidence spec, deterministic oracle, lab route and ground truth — and adding any of them as a prompt or a placeholder would be exactly the failure mode this audit exists to prevent. | M–L each | open |
+| 12 | **A container-based benchmark against a real application** | Juice Shop, DVWA, crAPI and WebGoat all need a container runtime, which the environment this work was done in does not have. The purpose-built lab measures the oracles; it cannot estimate behaviour against framework routing, WAFs, authentication flows or multi-step state. This is the single largest gap in the benchmark. | M | open — blocked on a container runtime |
 
 **Not recommended:** adding further tool-registry entries (amass, nmap, MobSF, BloodHound,
-Prowler, …) before #1–#6. Seven adapters already exist that nothing can reach in a default
-install; more entries would increase the registry's apparent breadth without adding a single
-executable capability, which is the specific failure mode this audit exists to prevent.
+Prowler, …) before #3–#4 and #9–#11. Seven adapters already exist that nothing can reach in a
+default install; more entries would increase the registry's apparent breadth without adding a
+single executable capability, which is the specific failure mode this audit exists to prevent.
+The same objection applies to adding a ninth vulnerability class before #9: a new class reaches
+one more kind of bug in the one input location already covered, while #9 reaches every bug the
+eight existing classes already detect in four input locations they cannot currently see.
 
 ---
 
@@ -248,7 +311,8 @@ Beyond the six defects in §4:
 
 - **`core/html_context.py`** — sink classification and markup-injection detection, built on
   parser behaviour pinned against the real parser.
-- **A reflection executor** (`core/pipeline/executor.py::_plan_xss` / `_execute_single`), so the
+- **A reflection executor** (`core/pipeline/executor.py::_plan_xss`, since generalised and
+  renamed `_plan_parameter_probe`, / `_execute_single`), so the
   `xss` family is executed rather than only planned. It sends one *inert* probe — an unknown
   element, which a browser builds as an `HTMLUnknownElement` that runs no script, fires no
   handler and issues no request — because a pentest framework must not fire a payload to find out
@@ -405,6 +469,30 @@ Python versions, or about anything needing a browser or a container runtime.** F
 the authority, and a claim of verification has to name which environment produced it.
 
 ## 9. What was verified, and how
+
+**2026-12-03, the remediation pass (`integration/discovery-classes-benchmark`).** Newest first;
+the entries below it are the record of earlier passes and are not rewritten.
+
+- Full suite: **1010 tests, 0 failures, 16 skipped** (`python -m unittest discover -s tests`) with
+  `WITHERHOARD_REQUIRE_BROWSER=1`, so the real-Chromium tests **raised rather than skipped** if a
+  browser were missing. The 16 skips are the container-runtime tests (14) and two
+  browser-authentication tests.
+- `compileall`, `validate_config`, `validate_contracts`, `validate_agent_tools`,
+  `validate_agent_contracts --check-docs` and `skill_registry validate` all pass locally.
+  Gitleaks runs in CI only.
+- Discovery benchmark, real headless Chromium, `--fail-on-false-positive` exit 0: precision 1.000,
+  recall 1.000, F1 1.000, **6 TP / 0 FP / 0 FN / 25 TN / 2 INCONCLUSIVE** over 52 declared cells,
+  route coverage 13/13, 77 requests, ~18 s. Without a browser: 4 TP / 0 FP / 2 FN, `xss` recall
+  0.000 *by construction* — the report says so in its own output.
+- **Container tests could not be executed locally.** Neither `docker` nor `podman` is installed on
+  this machine, so the 14 gated tests in `tests/test_container_integration.py` did not run here.
+  CI's `container-isolation` job sets `WITHERHOARD_CONTAINER_TESTS=1` and is the only environment
+  that has verified them.
+- **No container-based application benchmark was run.** Juice Shop, DVWA, crAPI and WebGoat all
+  need a container runtime; none was available, and nothing is claimed about them.
+- Nothing in this pass was run against a live target.
+
+---
 
 - Full suite: **839 tests, 0 failures, 24 skipped** (`python -m unittest discover -s tests`).
   Before any of this work: 757 tests with 6 errors/failures, all from §4.5.

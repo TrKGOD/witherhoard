@@ -105,3 +105,10 @@ After a safety stop during this work I did **not** build exploit-oriented probe 
 2. Try the container isolation tests on rootless Docker or Podman, and apply the egress ruleset on a host.
 3. Decide whether to enable Dependabot for the pinned actions and whether hash-locking the CI tools is worth the upkeep; run the gated agent-benchmark job once and reconcile its Node version with the package's `engines`.
 4. Commit and open PRs only when asked (no AI attribution lines, per the project's convention).
+5. The capability gaps that are now the top of the list are registered in
+   [`CAPABILITY_AUDIT.md`](CAPABILITY_AUDIT.md) §5, items 9–12, rather than duplicated here:
+   input locations other than the query string (#9, the largest — it bounds all eight
+   automated classes at once), technique breadth inside the connected classes (#10), the
+   classes with no code at all — XXE, NoSQL, file upload, mass assignment,
+   authentication/session, OAuth/OIDC, JWT (#11), and a container-based benchmark against a
+   real application, which is blocked on a container runtime (#12).

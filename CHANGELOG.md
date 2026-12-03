@@ -1,6 +1,52 @@
 # Changelog
 
 ## Unreleased
+- **Oracles no longer accept a caller's description of what counts as proof; they derive it from
+  the executed probe** (`core/probes.py`, `core/validation_engine/resolver.py`,
+  `core/pipeline/executor.py`). The previous pass required every value an oracle compares against
+  to be *fenced by the marker*, which was necessary and not sufficient: the SSTI fence wraps the
+  literal expression as well as the product, so a caller could nominate the literal form as
+  `expected` and confirm template injection from pure reflection — exactly the confound the fence
+  exists to catch — and the traversal `target` still only had to be a known target name, not the
+  one the executed payload actually asks for. Validation of caller input is replaced by derivation:
+  - `probes.ssti_expectations(marker)`, `probes.traversal_target_for_payload(payload)` and
+    `probes.open_redirect_probe_host(marker)` are pure functions, and the probe builder and the
+    evidence resolver both call them. One definition, two readers, no way for them to disagree.
+  - `SPECS` now lists `expected`, `literals`, `product`, `factors`, `target` and `probe_host` as
+    `inline` keys, which the resolver **refuses** rather than filters: a caller that supplies one
+    gets an error, not a weaker check. `validation_context_keys()` exposes the per-class allowlist
+    and `_execute_single` filters the probe detail through it, so the executor cannot smuggle a
+    value in either.
+  - Every SSTI literal expression must be proved present in the stored request (`_sent`), so a
+    REFUTED verdict rests on an expression the probe really sent.
+  - Adversarial tests call `ExploitValidationEngine.validate` directly with manipulated inputs:
+    a caller cannot describe what counts as evaluated, reflection alone cannot confirm SSTI, a
+    Windows `win.ini` body cannot answer a `/etc/passwd` probe, and an SSRF marker absent from the
+    executed request is refused. INCONCLUSIVE on a truncated traversal body is preserved.
+- **Every probeable parameter of an endpoint is now its own test** (`database/migrations/
+  015_hypothesis_parameter.sql`, `core/planner/hypothesis.py`, `core/planner/candidates.py`,
+  `core/probes.py`, `core/pipeline/executor.py`, `core/benchmark/*`). A hypothesis was one per
+  (class, endpoint), so exactly one parameter per endpoint was ever probed and whichever parameter
+  lost the ranking was never tested at all — a recall ceiling with nothing behind it, since the
+  parameter that happens to rank first is not the one most likely to be vulnerable.
+  - `parameter` is a column on `planner_hypotheses` and part of the hypothesis's content-hashed
+    identity, so two parameters of one endpoint are two hypotheses with their own evidence and
+    their own disposition rather than one row overwriting the other.
+  - `probes.probe_parameters()` ranks and returns every parameter worth probing, capped by
+    `MAX_PROBED_PARAMETERS` (4) so a wide endpoint cannot flood the request budget;
+    `choose_probe_parameter` remains as the single-parameter case.
+  - The executor honours the parameter its hypothesis names. `HypothesisStore._row()` built its
+    dict explicitly and did not expose the new column, so both of a route's hypotheses fell back to
+    the ranking and **sent the identical request** — duplicate work and a missed bug. Caught by the
+    benchmark scoring the new route as a false negative.
+  - Benchmark scoring is **per ground-truth cell, not per hypothesis**, and aggregates fail-closed
+    (SUPPORTED > INCONCLUSIVE > NOT_EXECUTED > REFUTED): without this, one cell answered by three
+    parameters counted three times, and a cell with one parameter refuted and another never
+    executed would have scored as a confident true negative.
+  - The lab gained `/report`, whose traversal sink is in the parameter a name-ranked chooser puts
+    **second**. It is a measured +1 true positive that was unreachable before: 6 of 6 real defects
+    found, 0 false positives, over 52 declared cells. The report now prints `parameters_probed`
+    per class, because a class can score a perfect recall having tested one parameter per endpoint.
 - **The SSRF marker is now tied to the executed request** (`core/validation_engine/resolver.py`,
   `core/pipeline/executor.py`). A sweep of what every oracle trusts that its evidence does not
   establish left one row outstanding: `_build_ssrf` was the only builder that did not call
