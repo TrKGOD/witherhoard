@@ -78,6 +78,14 @@ Create a JSON manifest under .local/requests/. Example:
 }
 ~~~
 
+An optional `identity_label` names which synthetic identity the request goes out as. It is
+never sent -- only `headers` and `secret_headers` reach the wire -- but the broker records it,
+with a fingerprint of the credential *references* used, in the vaulted request artifact. That
+is what lets the validation layer refuse to attribute an authorization comparison to an
+identity that did not make the request (`docs/EXPLOIT_VALIDATION.md`). The label is a label:
+a manifest declaring one proves nothing on its own, and the validator checks it against the
+control plane.
+
 Do not use the example hostname as a target. Replace it only with an exact target listed in the engagement allowlist. Never store credentials, cookies, or API keys as literal values in a request manifest. Use secret_headers to reference environment variables set in the operator's shell before launching the dispatcher. Active agents do not receive secret values; the broker resolves environment variables at execution time and redacts sensitive headers from captured evidence. Request and response body redaction is best-effort; review evidence manually. Do not put secrets in URLs or request bodies.
 
 The task plan must pin the manifest by SHA-256:

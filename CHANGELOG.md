@@ -1,6 +1,32 @@
 # Changelog
 
 ## Unreleased
+- **An authorization comparison can no longer be attributed to an identity that did not make it**
+  (`core/active_executor.py`, `core/validation_engine/{resolver,facts}.py`,
+  `core/pipeline/executor.py`, `core/authorization_execution.py`, `core/security_testing.py`,
+  `templates/active-http-request.schema.json`, `core/benchmark/synthetic.py`). The last row of the
+  resolver sweep, and the only one that needed the broker rather than the resolver.
+  `owner_identity` / `other_identity` and the two role names were caller context, and a vaulted
+  *response* recorded nothing about who fetched it. The policy facts already came from the control
+  plane, so nothing could be confirmed from nothing -- but two responses that were both the owner's
+  own could be labelled as a cross-identity pair and reach SUPPORTED.
+  - The broker records, in the vaulted **request** artifact, the identity the SHA-256-pinned
+    manifest declared (`identity_label`, a new *declared* property of the closed request schema, so
+    the schema stays closed) and a fingerprint of the credential *references* used -- environment
+    variable names only, no secret value read. The label never reaches the wire: only `headers` and
+    `secret_headers` do, which is also why the two pair-equivalence checks now exempt it.
+  - Both authorization specs require that request artifact beside each response, and the resolver
+    refuses the comparison unless each side's request and response share one brokered execution,
+    the two sides are different executions, each recorded identity equals the one the caller names,
+    and the two credential fingerprints differ.
+  - Function level additionally asks the control plane which roles each *recorded* identity holds
+    (`GraphFacts.identity_roles`, control-plane trust only): the privileged side must hold the
+    restricted role and the other side must not, so two role holders cannot be read as a privilege
+    boundary. `HAS_ROLE` is an authorization edge the graph already refuses below control-plane
+    trust, so this rests on an existing control rather than adding a new trust assumption.
+  - Ten adversarial tests in `AuthorizationAttributionTests`, each with a positive control
+    alongside; neutering any single check makes exactly one of them fail. Two existing assertions
+    were *strengthened* to require all four evidence roles and the execution links, not relaxed.
 - **Oracles no longer accept a caller's description of what counts as proof; they derive it from
   the executed probe** (`core/probes.py`, `core/validation_engine/resolver.py`,
   `core/pipeline/executor.py`). The previous pass required every value an oracle compares against
