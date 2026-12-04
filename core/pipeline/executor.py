@@ -23,7 +23,6 @@ import hashlib
 import html
 import json
 import os
-import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -40,13 +39,13 @@ from core.graph.ingest import GraphIngestor, IngestError
 from core.html_context import new_probe
 from core.orchestration import WorkflowError, _scope_assets
 from core.pathsafe import is_link_like
-from core.probes import PROBES, ProbeError, choose_probe_parameter
+from core.probes import PROBES, ProbeError, choose_probe_parameter, probeable_parameter
 from core.pipeline.identities import IdentityDirectory
 from core.pipeline.strategies import STRATEGIES
 from core.pipeline.tools import build_pipeline_registry
 from core.planner.candidates import _SSRF_HINTS
 from core.planner.hypothesis import HypothesisStore
-from core.redaction import is_sensitive_name, redact
+from core.redaction import redact
 from core.security_testing import (execute_readonly_pair, load_marker_matched_callback_events,
                                    redact_callback_events, validate_scoped_callback_url)
 from core.store import new_id
@@ -58,8 +57,6 @@ from core.validation_engine import (EvidenceResolver, ExploitValidationEngine, F
 from core.validation_engine.oracles import evidence_request
 
 _READ_METHODS = ("GET", "HEAD")
-# A parameter name that can be put in a query string without needing its own escaping rules.
-_SAFE_PARAMETER = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
 # One well-known, non-destructive boolean-pair technique -- see core.pipeline.strategies for what
 # this executor can and cannot establish with it.
 _SQLI_BASELINE_VALUE = "1"
@@ -213,22 +210,26 @@ class PipelineExecutor:
             return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
                 "operator_pinned_manifests", "only read-only comparisons run automatically", method=method)]}
 
-        def role_names(identity_key, edge_filter):
-            ident = self.graph.get_node("identity", identity_key) or self.graph.get_node("user", identity_key)
-            if ident is None:
-                return []
-            names = []
-            for edge in self.graph.edges("HAS_ROLE", src_id=ident["node_id"]):
-                role = self.graph.get_node_by_id(edge["dst"])
-                if role and edge["trust"] == "control_plane":
-                    names.append(role["key"])
-            return sorted(names)
+        # One definition of which roles an identity holds, shared with the validator that has
+        # to agree with it (`GraphFacts.identity_roles`). They did not: this planner checked
+        # the HAS_ROLE *edge*'s trust, while the validator also requires the identity NODE to
+        # be control-plane and the destination to really be a role. `core/graph/schema.py`
+        # constrains the edge and says nothing about the node, so a control-plane HAS_ROLE out
+        # of an `observed` identity is a legal graph state -- and one that let a plan be built
+        # and two live requests be sent to the target, only for the comparison to be refused
+        # at validation with an evidence request asking the operator to reproduce evidence
+        # that would be refused again. The stricter rule is the right one, and it belongs
+        # here, at the front: an identity the control plane does not describe now holds no
+        # roles, so planning stops at `no_baseline_identity`, which names what to declare.
+        roles_of = self.facts.identity_roles
 
         granted = sorted({self.graph.get_node_by_id(e["src"])["key"]
                           for e in self.graph.edges("CAN_ACCESS", dst_id=node["node_id"])
                           if e["trust"] == "control_plane" and self.graph.get_node_by_id(e["src"])
                           and self.graph.get_node_by_id(e["src"])["node_type"] == "role"})
-        actor_roles = role_names(actor, None)
+        # Sorted here, not in `identity_roles`: a set is the right type for the membership
+        # tests above, and `comparison_role` below needs ONE name, deterministically.
+        actor_roles = sorted(roles_of(actor))
         restricted = [role for role in granted if role not in actor_roles]
         if not restricted:
             return {"reason": "function_restriction_not_declared", "needs": [evidence_request(
@@ -236,7 +237,8 @@ class PipelineExecutor:
                 "the actor lacks", function=node["key"], actor=actor)]}
         baseline_role = restricted[0]
         baseline = next((i["key"] for i in self.graph.nodes("identity") + self.graph.nodes("user")
-                         if baseline_role in role_names(i["key"], None) and self.identities.secret_headers(i["key"])), None)
+                         if baseline_role in roles_of(i["key"])
+                         and self.identities.secret_headers(i["key"])), None)
         if baseline is None:
             return {"reason": "no_baseline_identity", "needs": [evidence_request(
                 "provision_identity_credentials", "no identity holding the restricted role has credentials",
@@ -286,7 +288,7 @@ class PipelineExecutor:
             if parameter is None or parameter["node_type"] != "parameter":
                 continue
             name = str(parameter.get("label") or "").strip()
-            if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
+            if probeable_parameter(name):
                 names.append(name)
         parameter, failure = self._select_parameter(
             hypothesis, node, names, kind=strategy.probe,
@@ -337,8 +339,11 @@ class PipelineExecutor:
                 return None, {"reason": "hypothesis_parameter_not_observed", "needs": [
                     evidence_request(
                         "identify_candidate_parameter",
-                        "the parameter this hypothesis is about is no longer an observed, "
-                        "non-sensitive parameter of the endpoint",
+                        "the parameter this hypothesis is about is not one of the endpoint's "
+                        "observed parameters that can carry a probe: it is no longer observed, "
+                        "or its value is redacted, or its name cannot be placed in a query "
+                        "string. The planner applies the same rule, so a hypothesis it "
+                        "proposed reaching this means the surface changed under it",
                         endpoint=node["key"], parameter=wanted, observed=sorted(names))]}
             return wanted, None
         if kind:
@@ -381,7 +386,7 @@ class PipelineExecutor:
             if parameter is None or parameter["node_type"] != "parameter":
                 continue
             name = str(parameter.get("label") or "").strip()
-            if name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name):
+            if probeable_parameter(name):
                 names.append(name)
         parameter, failure = self._select_parameter(
             hypothesis, node, names, kind="", request_kind="identify_injectable_parameter")
@@ -440,8 +445,7 @@ class PipelineExecutor:
             if parameter is None or parameter["node_type"] != "parameter":
                 continue
             name = str(parameter.get("label") or "").strip()
-            if (name and _SAFE_PARAMETER.fullmatch(name) and not is_sensitive_name(name)
-                    and any(hint in name.lower() for hint in _SSRF_HINTS)):
+            if probeable_parameter(name) and any(hint in name.lower() for hint in _SSRF_HINTS):
                 names.append(name)
         if not names:
             return {"reason": "no_probeable_parameter", "needs": [evidence_request(

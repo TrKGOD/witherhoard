@@ -45,6 +45,11 @@ So an *observation* that identity A reached endpoint E is recorded as `OBSERVED_
 mutate authorization relationships or invent identities — directly satisfying the roadmap
 invariant.
 
+The rule is about the **edge**. A node's own trust is separate, so a control-plane `HAS_ROLE`
+out of an `observed` identity node is a legal graph state: use `validation_engine.facts.GraphFacts.
+identity_roles`, never a raw `HAS_ROLE` walk, to ask which roles an identity holds — it requires
+the identity node at control-plane trust as well, and every consumer must give the same answer.
+
 ## Ingestion (`core/graph/ingest.py`)
 
 - **Control plane** (operator facts): `register_identity`, `register_role`,

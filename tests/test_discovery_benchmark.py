@@ -13,7 +13,11 @@ interpretation:
 * ``/trap/file``     -- the refused path echoed back with no file content.
 """
 import json
+import contextlib
+import io
+import sys
 import unittest
+from unittest.mock import patch
 
 from core.benchmark.discovery import (GROUND_TRUTH, ROUTES, ClassResult,
                                       browser_execution_driver, format_report, lab_origin_scope,
@@ -23,6 +27,8 @@ from core.benchmark.vulnerable_lab import (SCORED_CLASSES, TRAPS, VULNERABLE_CLA
                                            VulnerableLabHandler, route_parameters)
 from core.probes import MAX_PROBED_PARAMETERS, choose_probe_parameter, probe_parameters
 from core.planner import PlannerBudget
+from scripts.run_discovery_benchmark import gate_failures
+from scripts.run_discovery_benchmark import main as benchmark_main
 from tests.lab import LabEngagement
 from tests.support import require_browser_or_skip
 
@@ -529,6 +535,24 @@ class ParameterCoverageTests(unittest.TestCase):
     def test_a_parameter_carrying_no_signal_is_not_offered(self):
         self.assertEqual(probe_parameters(["id", "limit", "offset"], "path_traversal"), [])
 
+    def test_a_name_no_probe_could_be_sent_in_is_never_ranked(self):
+        """The rule lives in the ranking, so a caller cannot rank a name it then cannot use.
+
+        `ssti` is why this matters most: `parameter_hint` answers "rendered-parameter" for every
+        name outside `SSTI_EXCLUDED`, so the ranking has no hint table to fall back on and this
+        filter is the only thing between a discovered name and a hypothesis naming it. Each name
+        below matches a hint and is still unsendable: a space, a redacted value, a non-ASCII
+        character, 80 characters.
+        """
+        unsendable = ["file path", "session_file", "doc" + chr(233), "page" * 20]
+        for kind in ("path_traversal", "ssti"):
+            with self.subTest(kind=kind):
+                ranked = probe_parameters(unsendable + ["file"], kind)
+                self.assertEqual([name for name, _hint in ranked], ["file"],
+                                 "only the one name a probe can actually be carried in")
+                self.assertEqual(choose_probe_parameter(unsendable, kind), None,
+                                 "and the single-pick view agrees rather than picking one")
+
 
 class CellAggregationTests(unittest.TestCase):
     """One ground-truth cell is one question, however many parameters answer it."""
@@ -625,3 +649,57 @@ class CellPrecedenceTests(unittest.TestCase):
     def test_a_refutation_needs_every_parameter_refuted(self):
         self.assertEqual(self.fold(["REFUTED", "REFUTED"]), "REFUTED")
         self.assertEqual(self.fold(["REFUTED"]), "REFUTED")
+
+
+class BenchmarkGateTests(unittest.TestCase):
+    """`--fail-on-false-positive` is documented as the way to break a build on a regression.
+
+    It read one number, so a run that measured nothing passed it: `--categories path-traversal`
+    (a hyphen where the category has an underscore) produced an all-zero ClassResult, printed a
+    clean table and exited 0. `--categories` is now closed to the scored set, an empty list is
+    refused, and the gate also fails on the two outcomes that are worse than a false positive
+    but were invisible to it.
+    """
+
+    def report(self, **overrides):
+        base = {"overall": {"false_positives": 0}, "unscored_confirmations": [],
+                "per_class": [{"refuted_real": 0}]}
+        base.update(overrides)
+        return base
+
+    def test_a_clean_report_passes(self):
+        self.assertEqual(gate_failures(self.report(), fail_on_false_positive=True), [])
+
+    def test_the_gate_is_off_unless_asked_for(self):
+        self.assertEqual(
+            gate_failures(self.report(overall={"false_positives": 3}),
+                          fail_on_false_positive=False), [])
+
+    def test_a_false_positive_fails(self):
+        self.assertEqual(len(gate_failures(self.report(overall={"false_positives": 1}),
+                                           fail_on_false_positive=True)), 1)
+
+    def test_a_confirmation_outside_the_answer_sheet_fails(self):
+        """Scored as neither a hit nor a false positive, so precision was measured over less than
+        the whole surface -- the one outcome the printed report named and the gate did not."""
+        failures = gate_failures(self.report(unscored_confirmations=[["ssti", "/render"]]),
+                                 fail_on_false_positive=True)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("answer sheet", failures[0])
+
+    def test_a_refuted_real_vulnerability_fails(self):
+        failures = gate_failures(self.report(per_class=[{"refuted_real": 0}, {"refuted_real": 2}]),
+                                 fail_on_false_positive=True)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("REFUTED", failures[0])
+
+    def test_the_categories_flag_is_closed_to_the_scored_set(self):
+        """argparse exits 2 before the lab is ever started, so this costs nothing."""
+        for argv in (["--categories", "path-traversal"], ["--categories"],
+                     ["--categories", "sqli"]):
+            with self.subTest(argv=argv):
+                with patch.object(sys, "argv", ["run_discovery_benchmark.py"] + argv):
+                    with self.assertRaises(SystemExit) as caught:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            benchmark_main()
+                self.assertEqual(caught.exception.code, 2)

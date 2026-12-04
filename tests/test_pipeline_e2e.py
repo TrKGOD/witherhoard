@@ -23,7 +23,8 @@ from core.browser.execution import EXECUTED, NOT_EXECUTED, ExecutionObservation
 from core.execution_ledger import ExecutionLedger
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory, build_pipeline_registry
-from core.pipeline.executor import _SQLI_BASELINE_VALUE, _SQLI_FALSE_VALUE, _SQLI_TRUE_VALUE
+from core.pipeline.executor import (PipelineExecutor, _SQLI_BASELINE_VALUE,
+                                   _SQLI_FALSE_VALUE, _SQLI_TRUE_VALUE)
 from core.planner import PlannerBudget
 from core.validation_engine import ValidationRecordStore
 from tests.lab import LabEngagement
@@ -898,6 +899,65 @@ class CrashRecoveryTests(PipelineBase):
         restarted.run()
         self.assertEqual(self.hypothesis(category="idor_bola")["status"], "SUPPORTED")
         self.assertEqual(len(self.target_requests("/api/orders/7")), hits_before + 2)
+
+
+class BflaRoleTrustTests(PipelineBase):
+    """The planner's "which roles does this identity hold" must match the validator's.
+
+    `GraphFacts.identity_roles` requires the identity NODE to be control-plane; the planner used
+    to check only the HAS_ROLE edge's trust, and `core/graph/schema.py` constrains the edge while
+    saying nothing about the node -- so a control-plane HAS_ROLE out of an `observed` identity is
+    a legal graph state. It let a plan be built and two live requests be sent to the target, only
+    for the comparison to be refused at validation with an evidence request telling the operator
+    to reproduce evidence that would be refused again. One definition now, applied at the front.
+    """
+    protect_admin = True
+
+    def executor(self):
+        return PipelineExecutor(self.lab.workflow, self.lab.engagement_id, self.graph,
+                                IdentityDirectory(IDENTITIES), project_root=self.lab.root)
+
+    def seed(self, *, declare_admin: bool):
+        self.ingest.register_endpoint("GET", self.origin, "/api/admin/users", trust="observed",
+                                      provenance="discovery")
+        endpoint = self.endpoint_id("/api/admin/users")
+        self.ingest.grant_role("alice", "user-role")
+        role = self.graph.upsert_node("role", "admin-role", trust="control_plane",
+                                      provenance=[{"source": "operator"}], confidence=1.0)
+        if declare_admin:
+            self.ingest.grant_role("admin", "admin-role")
+        else:
+            # Legal, and exactly the state that used to slip through: the ROLE EDGE is
+            # control-plane while the identity node it starts at is only observed.
+            node = self.graph.upsert_node("identity", "admin", trust="observed",
+                                          provenance=[{"source": "discovery"}], confidence=0.5)
+            self.graph.upsert_edge(node, "HAS_ROLE", role, trust="control_plane",
+                                   provenance=[{"source": "operator"}], confidence=1.0)
+        self.ingest.authorize_role_access("admin-role", endpoint)
+        self.ingest.observe_access("alice", endpoint)
+        return endpoint
+
+    def hypothesis(self, endpoint):
+        return {"hypothesis_id": "hyp-" + "a" * 12, "category": "bfla",
+                "target_node_id": endpoint, "required_identity": "alice", "parameter": None}
+
+    def test_an_identity_the_control_plane_does_not_declare_holds_no_roles(self):
+        endpoint = self.seed(declare_admin=False)
+        self.assertEqual(self.executor().facts.identity_roles("admin"), frozenset())
+        plan = self.executor()._plan_bfla(self.hypothesis(endpoint))
+        self.assertEqual(plan.get("reason"), "no_baseline_identity")
+        self.assertNotIn("url", plan)
+        self.assertEqual(AccessPolicyFixture.hits, [],
+                         "a plan that could not be validated must not reach the target")
+
+    def test_a_declared_identity_still_plans_the_comparison(self):
+        endpoint = self.seed(declare_admin=True)
+        self.assertEqual(self.executor().facts.identity_roles("admin"), frozenset({"admin-role"}))
+        plan = self.executor()._plan_bfla(self.hypothesis(endpoint))
+        self.assertNotIn("reason", plan)
+        self.assertEqual(plan["first_identity"], "admin")
+        self.assertEqual(plan["second_identity"], "alice")
+        self.assertEqual(plan["baseline_role"], "admin-role")
 
 
 if __name__ == "__main__":

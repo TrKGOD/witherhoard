@@ -14,8 +14,7 @@ from __future__ import annotations
 from core.graph.paths import propose_attack_paths
 from core.graph.store import AttackGraph
 from core.planner.hypothesis import Hypothesis
-from core.probes import MAX_PROBED_PARAMETERS, probe_parameters
-from core.redaction import is_sensitive_name
+from core.probes import MAX_PROBED_PARAMETERS, probe_parameters, probeable_parameter
 
 FAMILIES = {
     "idor_bola": {"test_class": "web-authorization-idor", "skill": "web-authorization-idor", "risk": "high"},
@@ -130,10 +129,11 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # the tests it had already run, and the target would be probed again for parameters
             # already covered. `probe_parameters` sorts for exactly this reason; sqli and xss have
             # no hint list, so it returns nothing for them and they sort here instead. The two
-            # classes share one list because they select on the same rule -- any non-sensitive
-            # parameter -- and two copies of it could only ever drift apart.
+            # classes share one list because they select on the same rule -- and that rule is
+            # `probeable_parameter`, the executor's own, so a hypothesis named here can always
+            # be carried out. Two copies of either could only ever drift apart; they did.
             probeable = sorted({label for label in (str(p.get("label") or p["key"]) for p in params)
-                                if not is_sensitive_name(label)})[:MAX_PROBED_PARAMETERS]
+                                if probeable_parameter(label)})[:MAX_PROBED_PARAMETERS]
             for label in probeable:
                 candidates.append(_hyp(
                     engagement_id, "sqli", endpoint, required_identity=identity, parameter=label,
@@ -181,6 +181,12 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             for param in params:
                 label = str(param.get("label") or param["key"])
                 name = label.lower()
+                # Deliberately NOT gated on `probeable_parameter`: an ssrf hypothesis names no
+                # parameter, so the executor picks one itself and records
+                # `no_probeable_parameter` when the hinted name is sensitive. Filtering here
+                # would propose nothing at all, and the operator would see no evidence that
+                # SSRF had been considered at this endpoint -- the same reason sqli and xss
+                # below propose a parameterless hypothesis rather than staying silent.
                 if any(hint in name for hint in _SSRF_HINTS):
                     candidates.append(_hyp(
                         engagement_id, "ssrf", endpoint, required_identity=identity,
@@ -195,7 +201,7 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # is its own test with its own evidence and its own finding; `probe_parameters` ranks
             # them and caps how many of a wide endpoint get probed.
             labels = [label for label in (str(p.get("label") or p["key"]) for p in params)
-                      if not is_sensitive_name(label)]
+                      if probeable_parameter(label)]
             for category, test, expectation in (
                 ("open_redirect",
                  "Send a reserved .invalid destination in '{param}' of {endpoint} without "

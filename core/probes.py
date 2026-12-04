@@ -24,6 +24,8 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+from core.redaction import is_sensitive_name
+
 # A lower-case alphanumeric token: survives URL encoding, hostname parsing and HTML parsing
 # unchanged, so "did the marker come back" is never confused by a transport transformation.
 _MARKER = re.compile(r"wh[0-9a-f]{10,12}\Z")
@@ -225,6 +227,26 @@ def parameter_hint(name: str, kind: str) -> str | None:
 #: budget in view -- it multiplies requests per endpoint, not per engagement.
 MAX_PROBED_PARAMETERS = 4
 
+# Whether a probe can be carried in a parameter called ``name``. TWO rules, and they belong
+# in one place: the planner applied only the second while the executor applied both, so the
+# planner could propose a hypothesis naming a parameter no executor would ever send. That
+# was then recorded against the endpoint as the parameter `no longer` being an observed,
+# non-sensitive one -- true of neither the parameter nor the endpoint -- and the parameter was
+# never probed while coverage counted the endpoint as attempted.
+#
+# * the name must sit in a query string without needing escaping rules of its own, because
+#   that is where every automated probe's payload goes;
+# * the name must not be one whose value the evidence pipeline redacts: probing a credential
+#   parameter is wrong, and `_safe_url` would replace the value before the oracle saw it.
+SAFE_PARAMETER_NAME = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
+
+
+def probeable_parameter(name) -> bool:
+    """True if a probe can be carried in a parameter called ``name``."""
+    text = str(name or "").strip()
+    return (bool(text) and SAFE_PARAMETER_NAME.fullmatch(text) is not None
+            and not is_sensitive_name(text))
+
 
 def probe_parameters(names, kind: str, limit: int = MAX_PROBED_PARAMETERS) -> list:
     """Every parameter worth carrying a ``kind`` probe, best first.
@@ -238,7 +260,8 @@ def probe_parameters(names, kind: str, limit: int = MAX_PROBED_PARAMETERS) -> li
     never tested at all. The planner now proposes one hypothesis per parameter, so each is its own
     test with its own evidence, and `limit` keeps a wide endpoint from flooding the budget.
     """
-    cleaned = sorted({str(item or "").strip() for item in names or () if str(item or "").strip()})
+    cleaned = sorted({str(item or "").strip() for item in names or ()
+                      if probeable_parameter(item)})
     hints = PARAMETER_HINTS.get(kind, ())
     scored = []
     for name in cleaned:

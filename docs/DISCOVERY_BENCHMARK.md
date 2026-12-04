@@ -11,7 +11,7 @@ python scripts/run_discovery_benchmark.py
 python scripts/run_discovery_benchmark.py --browser --require-browser  # measures xss for real
 python scripts/run_discovery_benchmark.py --json-out .local/after.json
 python scripts/run_discovery_benchmark.py --compare .local/baseline-before.json
-python scripts/run_discovery_benchmark.py --fail-on-false-positive     # non-zero on any FP
+python scripts/run_discovery_benchmark.py --fail-on-false-positive     # the CI gate
 ```
 
 `--browser` supplies a real headless Chromium, which is what the `xss` class needs: reflected XSS
@@ -214,8 +214,17 @@ python scripts/run_discovery_benchmark.py --compare .local/baseline-before.json 
 
 `--compare` prints per-class before/after and marks any class whose precision or recall fell, or
 whose false positives rose, as `REGRESSED` — per class, so a regression in one class cannot be
-hidden by an improvement in another. `--fail-on-false-positive` turns a precision regression into
-a non-zero exit for CI.
+hidden by an improvement in another. `--fail-on-false-positive` turns that into a non-zero exit
+for CI, failing on three things rather than one: a false positive, an **unscored
+confirmation** (a SUPPORTED verdict on a (class, route) the answer sheet does not declare, so it
+was measured against nothing and does not appear in the precision number), and a real
+vulnerability reported REFUTED.
+
+The gate's one unacceptable outcome is passing without measuring, so `--categories` is closed
+to the scored category names and an empty `--categories` is a usage error. `--categories
+path-traversal` — a hyphen where the category has an underscore — used to score an empty set,
+print a clean table and exit 0. The gate itself is the pure function `gate_failures`, so what
+it fails on is pinned by unit tests rather than by a lab run.
 
 ## Limitations
 
