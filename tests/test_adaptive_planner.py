@@ -15,7 +15,7 @@ from core.store import StateStore
 from core.graph import AttackGraph, GraphIngestor, GraphQuery
 from core.planner import (AdaptivePlanner, Hypothesis, HypothesisStore, PlannerBudget,
                           PlannerError, PolicyValidator, generate_candidates, score_hypothesis)
-from core.probes import MAX_PROBED_PARAMETERS
+from core.probes import MAX_PROBED_PARAMETERS, probeable_parameter
 
 SCOPE = {"allowed_domains": ["app.local"], "allowed_http_ports": [443, 80],
          "allowed_applications": [], "allowed_ips": [], "allowed_cidrs": [], "excluded_assets": []}
@@ -96,6 +96,33 @@ class CandidateGenerationTests(PlannerTestBase):
         bare = self.ing.register_endpoint("GET", ORIGIN, "/health")
         cands = [c for c in generate_candidates(self.graph, "eng") if c.target_node_id == bare]
         self.assertEqual(cands, [])
+
+    def test_no_hypothesis_names_a_parameter_the_executor_could_not_probe(self):
+        """The planner must not propose a test the executor can never run.
+
+        The planner filtered parameter names with `is_sensitive_name` alone while the
+        executor also required its own charset (a name has to sit in a query string without
+        escaping rules of its own). A parameter outside that charset therefore got a
+        hypothesis that could never execute, and `_select_parameter` diagnosed it as the
+        parameter `no longer` being an observed, non-sensitive one of the endpoint -- false
+        on both counts. Both sides now call `probes.probeable_parameter`.
+        """
+        endpoint = self.ing.register_endpoint("GET", ORIGIN, "/api/mixed")
+        unprobeable = ["filter name", "caf" + chr(233), "x" * 65, "api_key", "session",
+                       "redirect url", "next;drop"]
+        probeable = ["file", "next", "q", "page"]
+        for name in unprobeable + probeable:
+            self.assertEqual(probeable_parameter(name), name in probeable, name)
+            node = self.graph.upsert_node("parameter", "GET " + ORIGIN + "/api/mixed?" + name,
+                                          label=name, trust="observed")
+            self.graph.upsert_edge(endpoint, "ACCEPTS", node, trust="observed")
+        named = {candidate.parameter for candidate in generate_candidates(self.graph, "eng")
+                 if candidate.target_node_id == endpoint and candidate.parameter}
+        self.assertTrue(named, "the endpoint has probeable parameters, so some must be named")
+        self.assertEqual(sorted(name for name in named if not probeable_parameter(name)), [],
+                         "the planner proposed a parameter the executor would refuse to send")
+        for name in unprobeable:
+            self.assertNotIn(name, named)
 
     def test_the_capped_parameter_subset_is_chosen_by_sort_order_not_discovery_order(self):
         """Which parameters get probed must not depend on the order they were registered in.

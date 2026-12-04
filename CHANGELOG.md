@@ -1,6 +1,41 @@
 # Changelog
 
 ## Unreleased
+- **The three remaining findings of that review, each with a test that fails without the fix**
+  (`core/probes.py`, `core/planner/candidates.py`, `core/pipeline/executor.py`,
+  `core/validation_engine/facts.py`, `scripts/run_discovery_benchmark.py`). None of the three
+  could produce a wrong *finding*; each let work be recorded as done that was not done.
+  - *Two places deciding which parameter names are legal, and disagreeing.* The planner excluded
+    names the evidence pipeline redacts; the executor excluded those **and** names that cannot sit
+    in a query string without escaping rules of their own. So the planner could propose a
+    hypothesis naming `user name` or `café`, and the executor would refuse it with an evidence
+    request saying the parameter is "no longer an observed, non-sensitive parameter" -- true of
+    neither the parameter nor the endpoint. The parameter was never probed, while coverage counted
+    the endpoint as attempted and the operator was pointed at a surface change that had not
+    happened. There is now one rule, `core.probes.probeable_parameter`, applied by the planner, by
+    the executor, and inside `probe_parameters` itself -- the last so a future caller cannot rank
+    a name it then cannot use. `ssti` is where that matters most: it has no hint table, so every
+    non-excluded name it is handed is ranked. The refusal message now states the rule actually
+    applied, including that the planner shares it.
+  - *Two definitions of which roles an identity holds.* `_plan_bfla` checked the `HAS_ROLE`
+    **edge**'s trust; the validator (`GraphFacts.identity_roles`) also requires the identity
+    **node** to be control-plane and the destination to really be a role. `core/graph/schema.py`
+    constrains the edge and says nothing about the node, so a control-plane `HAS_ROLE` out of an
+    `observed` identity is a legal graph state -- and one where the planner built a function-level
+    comparison and sent **two live requests to the target**, only for validation to refuse the
+    comparison and ask the operator to reproduce evidence that would be refused again. The planner
+    now calls `identity_roles`, so the stricter rule applies first: an identity the control plane
+    does not describe holds no roles and planning stops at `no_baseline_identity`, which names
+    what to declare. Nothing was weakened to make them agree -- the stricter of the two won.
+  - *A benchmark gate that could pass having measured nothing.* `--categories` was unvalidated, so
+    `--categories path-traversal` (a hyphen where the category has an underscore) scored an empty
+    set, printed a clean table and exited **0** under `--fail-on-false-positive`; `--categories`
+    with no value did the same. A CI gate wired to that exit code would have reported green over a
+    run that tested nothing. The flag is now closed to the scored set, an empty list is a usage
+    error, and the gate additionally fails on an unscored confirmation (a SUPPORTED verdict on a
+    (class, route) the answer sheet does not declare -- a positive measured against nothing,
+    invisible in the precision number) and on a real vulnerability reported REFUTED. The gate is a
+    pure function, `gate_failures`, so it is testable without a lab run.
 - **Three defects found by the pre-merge review of this branch, each with a test that fails
   without the fix** (`templates/active-http-request.schema.json`, `core/active_executor.py`,
   `core/planner/candidates.py`, `core/validation_engine/oracles.py`).

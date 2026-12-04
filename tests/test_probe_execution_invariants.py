@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from core.pipeline.executor import PipelineExecutor
 from core.pipeline.strategies import STRATEGIES
-from core.probes import PROBES, SSTI_EXCLUDED
+from core.probes import PROBES, SSTI_EXCLUDED, probeable_parameter
 from core.redaction import is_sensitive_name
 
 SINGLE = {name: strategy for name, strategy in STRATEGIES.items()
@@ -177,10 +177,24 @@ class SensitiveParameterTests(unittest.TestCase):
                 store.close()
 
     def test_the_executor_filters_sensitive_names_too(self):
-        """Independently of the planner: the executor re-checks rather than trusting it."""
+        """Independently of the planner: the executor re-checks rather than trusting it.
+
+        The sensitivity half is now asserted on the RULE rather than on the call site's text.
+        The executor used to spell both checks out inline, and this test pinned the name
+        `is_sensitive_name` appearing in that function -- so it failed the moment the two checks
+        moved behind one shared predicate, while the behaviour it cares about was intact. That is
+        the same brittleness `test_the_planner_never_proposes_a_probe_for_a_sensitive_parameter`
+        above was rewritten to escape. What is worth pinning is that the rule the executor gates
+        on really does reject a credential-shaped name, and that the executor gates on it itself.
+        """
         import inspect
+        for name in ("password", "access_token", "api_key", "authorization", "session", "cookie"):
+            with self.subTest(name=name):
+                self.assertFalse(probeable_parameter(name),
+                                 "a probe placed here would be judged on a redacted request")
         source = inspect.getsource(PipelineExecutor._plan_parameter_probe)
-        self.assertIn("is_sensitive_name", source)
+        self.assertIn("probeable_parameter", source,
+                      "the executor must apply the shared rule itself, not trust the planner")
         self.assertIn("_READ_METHODS", source,
                       "only a read-only method may be probed automatically")
 

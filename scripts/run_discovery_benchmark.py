@@ -17,7 +17,11 @@ real headless Chromium whose navigation is confined to the lab's own loopback or
 the same allowlist the HTTP broker enforces.
 
 The exit status is 0 whenever the benchmark completed. It is not a pass/fail gate: use
-``--fail-on-false-positive`` to make a precision regression break a build.
+``--fail-on-false-positive`` to make a precision regression break a build. That flag also
+fails on an unscored confirmation -- a SUPPORTED verdict on a (class, route) the answer
+sheet does not declare is a positive measured against nothing, the same blind spot as a
+false positive and just as invisible in the precision number -- and on a real
+vulnerability that was REFUTED outright, which is a wrong answer rather than an undecided one.
 """
 from __future__ import annotations
 
@@ -70,16 +74,50 @@ def _compare(current: dict, baseline: dict) -> str:
     return "\n".join(lines)
 
 
+def gate_failures(report: dict, *, fail_on_false_positive: bool) -> list:
+    """Why ``--fail-on-false-positive`` should fail this run, or an empty list.
+
+    A function rather than four lines inside ``main`` so the gate can be tested on a report
+    without starting the lab: a gate that cannot be tested is how one ends up passing a run
+    that measured nothing.
+    """
+    if not fail_on_false_positive:
+        return []
+    failures = []
+    if report["overall"]["false_positives"]:
+        failures.append("a false positive was reported")
+    # Scored as neither a hit nor a false positive, so precision was measured over less than
+    # the whole surface. `core.benchmark.discovery` reports these for exactly this reason;
+    # leaving the gate blind to them made the printed report the only place they showed.
+    if report["unscored_confirmations"]:
+        failures.append("a confirmation landed on a (class, route) the answer sheet does not "
+                        "declare, so it was measured against nothing")
+    # A real vulnerability actively REFUTED is a wrong answer, not an undecided one, and the
+    # per-class rows carry it separately for that reason.
+    refuted_real = sum(item["refuted_real"] for item in report["per_class"])
+    if refuted_real:
+        failures.append(f"{refuted_real} real vulnerability(ies) were REFUTED outright")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json-out", help="write the full result as JSON to this path")
     parser.add_argument("--compare", help="a previous --json-out file to compare against")
+    # `choices` is load-bearing, not politeness: an unrecognised category produced an all-zero
+    # ClassResult, so `--categories path-traversal` (a hyphen for an underscore) printed a
+    # clean table, scored nothing, and exited 0 under --fail-on-false-positive. A gate wired
+    # to that exit code would have reported green over a run that measured nothing.
     parser.add_argument("--categories", nargs="*", default=list(SCORED_CATEGORIES),
-                        help="limit scoring to these hypothesis categories")
+                        choices=list(SCORED_CATEGORIES),
+                        help="limit scoring to these hypothesis categories "
+                             "(default: all of them)")
     parser.add_argument("--max-cycles", type=int, default=6)
     parser.add_argument("--fail-on-false-positive", action="store_true",
-                        help="exit non-zero if any class reported a false positive")
+                        help="exit non-zero if any class reported a false positive, if a "
+                             "confirmation landed on a (class, route) the ground truth does "
+                             "not declare, or if a real vulnerability was refuted outright")
     parser.add_argument("--browser", action="store_true",
                         help="observe DOM execution with a real headless Chromium, so the xss "
                              "class can reach a confirmed finding instead of INCONCLUSIVE")
@@ -87,6 +125,10 @@ def main() -> int:
                         help="with --browser, exit non-zero if no browser could be launched, so a "
                              "run that silently measured xss without one is never reported green")
     args = parser.parse_args()
+    if not args.categories:
+        parser.error("--categories needs at least one category; omit the flag to score all of "
+                     "them. Scoring nothing and exiting 0 is the one outcome this benchmark must not "
+                     "be able to report.")
 
     lab = LabEngagement(VulnerableLabHandler, allowed_classes=list(ALLOWED_TEST_CLASSES)).open()
     driver = None
@@ -121,8 +163,9 @@ def main() -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
         print(f"\nwrote {target}")
-    if args.fail_on_false_positive and report["overall"]["false_positives"]:
-        print("\nFAIL: a false positive was reported.")
+    failed = gate_failures(report, fail_on_false_positive=args.fail_on_false_positive)
+    if failed:
+        print("\nFAIL: " + "; ".join(failed) + ".")
         return 1
     return 0
 
