@@ -1,6 +1,48 @@
 # Changelog
 
 ## Unreleased
+- **Availability now asks the machine that will run the tool** (`core/tools/environments.py`,
+  `core/tools/registry.py`, `core/tools/selection.py`, `core/tools/runner.py`).
+  `availability_report` called `shutil.which` on the **orchestrator host** for every tool, and
+  `select_tools` rejected whatever it could not find there -- while a tool declaring
+  `egress_allowlist`, which is all seven of them, executes inside the operator-built worker image,
+  whose only path onto the host is a read-only `/evidence` mount. The question and the answer were
+  about different machines: build the image correctly without installing the scanners locally and
+  every catalogued tool was reported `requires_operator_configuration`, indistinguishable from a
+  real misconfiguration; do the reverse and selection succeeded, then execution died in the
+  container with a docker error attributed to execution.
+  - *Evidence, not another attestation.* `ContainerImageEnvironment` asks the image: `which
+    <binary>` in a container on it, `network="none"` (what is on a filesystem is not a network
+    question), cached per binary for the runner's lifetime and deliberately **not** persisted, so
+    an operator who rebuilds the image is never told yesterday's answer. `HostEnvironment` still
+    answers for a `network="none"` tool, which really does run in the orchestrator's process tree.
+    `CapabilityRunner` picks between them per tool by the same stricter-of-two network rule the
+    isolation gate uses -- one rule, since the same question decides where a tool must be
+    contained and therefore where its binary has to be.
+  - *Three answers, not two.* `indeterminate` -- no container backend, no image under `--pull
+    never`, no `which` inside it -- is reported as its own state in the report and in the
+    rejection, because "your image lacks httpx" and "I could not look" ask different things of an
+    operator, and a caller should not have to read prose to tell them apart. A rejection also now
+    says where it looked. A subprocess backend is refused the role of answering for an image: that
+    would be the host's answer wearing an image label, which is the same defect with better
+    manners.
+  - Verified against the real busybox image in the `container-isolation` job, where one tool's
+    binary is in the image and another's is not, as well as through the fake docker everywhere
+    else. Reverting `for_tool` to the host, or folding `indeterminate` into `absent`, each makes
+    the matching test fail.
+- **`CapabilityRunner` leaked a worker on every run** (`core/tools/runner.py`). Found by the test
+  written for the probe cache above, which ran one capability three times and watched the third
+  fail. `run` provisioned a worker per tool and never tore it down, so after
+  `max_active_workers_per_engagement` (2) every further run was refused for good with
+  "Per-engagement active worker limit reached". **The tool path worked twice per engagement and
+  then stopped**, and no test noticed because none had run a third time.
+  - *Why it is one fix and not two.* Tearing a worker down deletes its workdir, and the tool's
+    output lived there -- so releasing the slot would have destroyed the evidence. The output is
+    now captured into the `EvidenceVault` (hashed, owned by the engagement, outliving the worker)
+    and the run reports an `evidence_id` and SHA-256 instead of a path inside a directory about to
+    be removed; teardown then runs in a `finally`, on the refusal paths too. A capture that fails
+    is reported in the run rather than swallowed, because evidence that quietly did not persist is
+    worse than evidence that says it did not.
 - **A tool now really runs inside a container, and a test says so**
   (`tests/test_tool_runner_container.py`, `tests/test_tool_runner.py`,
   `.github/workflows/ci.yml`). The gate stack that funnels every catalogued tool into a container

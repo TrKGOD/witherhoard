@@ -9,11 +9,9 @@ Phase 5 worker broker (see `adapter.py`); the registry never runs anything itsel
 """
 from __future__ import annotations
 
-import os
-import shutil
-import sys
 from dataclasses import dataclass, field
 
+from core.tools.environments import HOST, INDETERMINATE, ExecutionEnvironments
 from core.tools.parsers import PARSERS
 from core.tools.profiles import ProfilePolicy, validate_profile
 from core.workers.tools import ToolSpec
@@ -70,9 +68,6 @@ class ToolDefinition:
                 "parser": self.parser, "status": self.status, "requires": list(self.requires)}
 
 
-_PLATFORM = {"win32": "windows", "linux": "linux", "darwin": "darwin"}
-
-
 class ToolRegistry:
     def __init__(self):
         self._tools: dict[str, ToolDefinition] = {}
@@ -127,7 +122,7 @@ class ToolRegistry:
         return sorted((t for t in self._tools.values() if vulnerability_class in t.vulnerability_classes),
                       key=lambda t: t.tool_id)
 
-    def availability_report(self, tool_id: str) -> dict:
+    def availability_report(self, tool_id: str, *, environment=None) -> dict:
         """Evidence for a tool's availability, check by check — never an assumption.
 
         Checks: operating-system support, executable presence and permissions, declared runtime
@@ -135,16 +130,35 @@ class ToolRegistry:
         back to a passthrough parser for an unknown id, which would hide a typo). The detected
         *version* is reported as unverified: probing it means executing the tool, which only the
         worker broker may do.
+
+        ``environment`` says **which machine to ask**, and it matters: this method used to call
+        `shutil.which` on the orchestrator host for every tool, while a tool declaring
+        `network="egress_allowlist"` executes inside the operator-provisioned worker image,
+        whose only path onto the host is a read-only `/evidence` mount. Asking the host about a
+        containerized tool produced a confident answer to a question nobody had asked (audit
+        gap #15). On its own it defaults to the host, which is the right machine for a
+        caller holding one tool and no execution context; `select_tools` instead asks an
+        `ExecutionEnvironments` per tool, and `core/tools/runner.py` gives that one an image.
+
+        A presence answer has three values, not two. ``indeterminate`` -- no container backend,
+        no image under ``--pull never``, no ``which`` inside it -- is reported in the checks as
+        the reason it is not an answer, because "your image lacks httpx" and "I could not look"
+        call for different things from the operator.
         """
         definition = self.get(tool_id)
-        platform = _PLATFORM.get(sys.platform, sys.platform)
-        checks = [{"check": "os_supported", "ok": platform in definition.supported_os, "detail": platform}]
+        env = environment if environment is not None else HOST
+        checks = [{"check": "os_supported", "ok": env.platform in definition.supported_os,
+                   "detail": env.platform}]
         located = None
+        presence = None
         if definition.binary is not None:
-            located = shutil.which(definition.binary)
-            checks.append({"check": "binary_on_path", "ok": located is not None, "detail": located})
-            checks.append({"check": "executable", "ok": bool(located) and os.access(located, os.X_OK),
-                           "detail": located})
+            presence = env.locate(definition.binary)
+            located = presence.path
+            checks.append({"check": "binary_present", "ok": presence.ok,
+                           "detail": presence.path or presence.detail or presence.state})
+            if presence.state == INDETERMINATE:
+                checks.append({"check": "presence_determined", "ok": False,
+                               "detail": presence.detail or "the probe could not run"})
         for prerequisite in definition.requires:
             checks.append({"check": "prerequisite:" + prerequisite,
                            "ok": bool(self.environment.get(prerequisite)), "detail": None})
@@ -159,11 +173,17 @@ class ToolRegistry:
         else:
             state = "requires_operator_configuration"
         return {"tool_id": tool_id, "state": state, "checks": checks,
+                "environment": {"kind": env.kind, "label": env.label},
+                # The presence state, separately from the state, because `absent` and
+                # `indeterminate` ask different things of an operator and a caller must be able
+                # to tell them apart without reading prose. None when there is no binary.
+                "presence": None if presence is None else {"state": presence.state,
+                                                           "detail": presence.detail},
                 "version": {"declared": definition.version, "detected": None, "verified": False}}
 
-    def check_availability(self, tool_id: str) -> str:
+    def check_availability(self, tool_id: str, *, environment=None) -> str:
         """Truthful availability state (see :meth:`availability_report` for the evidence)."""
-        return self.availability_report(tool_id)["state"]
+        return self.availability_report(tool_id, environment=environment)["state"]
 
     def check_version(self, tool_id: str) -> dict:
         definition = self.get(tool_id)
@@ -173,9 +193,18 @@ class ToolRegistry:
 
     def select_tools(self, *, capability: str | None = None, vulnerability_class: str | None = None,
                      policy: ProfilePolicy | None = None, auto_selected: bool = True,
-                     operator_approved: bool = False) -> dict:
+                     operator_approved: bool = False, environments=None) -> dict:
         """Deterministic baseline selection: available tools matching the request whose profile
-        is authorized. RESTRICTED tools are never returned for an auto-selection."""
+        is authorized. RESTRICTED tools are never returned for an auto-selection.
+
+        ``environments`` is consulted **per tool**, because a containerized tool and a local
+        one do not live on the same machine: see :meth:`availability_report`. The default has a
+        host environment and *no* image, so a local tool is answered as before and a
+        containerized one comes back `indeterminate` -- "I could not look", which is true,
+        rather than the host's confident answer to a question about the image. A caller that
+        wants those tools decided must supply the backend that would run them.
+        """
+        environments = environments if environments is not None else ExecutionEnvironments()
         candidates = list(self._tools.values())
         if capability is not None:
             candidates = [t for t in candidates if capability in t.capabilities]
@@ -184,9 +213,17 @@ class ToolRegistry:
         policy = policy or ProfilePolicy()
         selected, rejected = [], []
         for definition in sorted(candidates, key=lambda t: t.tool_id):
-            availability = self.check_availability(definition.tool_id)
-            if availability != "available":
-                rejected.append({"tool_id": definition.tool_id, "reason": availability})
+            report = self.availability_report(
+                definition.tool_id, environment=environments.for_tool(definition))
+            if report["state"] != "available":
+                # The state says what the operator must do; the failed check says why, which is
+                # the part a bare "requires_operator_configuration" per tool never carried.
+                why = next((item for item in report["checks"] if not item["ok"]), None)
+                rejected.append({"tool_id": definition.tool_id, "reason": report["state"],
+                                 "detail": (str(why["check"]) + ": " + str(why["detail"]))
+                                 if why else None,
+                                 "looked_in": report["environment"]["label"],
+                                 "presence": (report["presence"] or {}).get("state")})
                 continue
             allowed, reason = policy.authorize(
                 tool_id=definition.tool_id, profile=definition.execution_profile,

@@ -23,11 +23,12 @@ container serving one known body on it. The tool container joins the same networ
 can leave. The engagement scope lists that IP, which is what `EgressPolicy` then admits: the
 real scope gate on a real address, not a loopback stand-in.
 
-The tool is a synthetic definition running busybox ``wget``, because the image a catalogued tool
-needs is the operator's to build -- see `docs/CAPABILITY_AUDIT.md` #15, the one remaining gap
-here: `ToolRegistry.availability_report` asks `shutil.which` on the *host*, while a containerized
-tool runs out of the *image*. A synthetic definition with ``binary=None`` keeps this module about
-execution rather than about that mismatch.
+The tool is a synthetic definition running busybox ``wget``, because the image a catalogued
+tool needs is the operator's to build. It declares that binary, which also makes this module the
+place where gap #15's fix is verified for real: `availability_report` asks the **image** whether
+`wget` is there, by running ``which`` in a container on it, and a second tool naming a binary
+that is not in the image comes back `absent` -- from the image, with the image named. The host's
+PATH is not consulted for either, which is the whole point.
 
 Gate
 ----
@@ -50,6 +51,7 @@ import unittest
 import uuid
 from pathlib import Path
 
+from core.evidence import EvidenceVault
 from core.store import StateStore
 from core.tools import SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
@@ -75,14 +77,17 @@ TARGET_SCRIPT = ("mkdir -p /www && echo " + BODY + " > /www/index.html && "
 URL_PARAM = ToolParam("url", pattern=r"https?://[A-Za-z0-9._~:/?#%@!$&'()*+,;=\-]{1,2000}")
 
 
-def _tool_registry() -> ToolRegistry:
+def _tool_registry(*, absent_binary=False) -> ToolRegistry:
     """One synthetic tool: busybox ``wget`` to stdout, declared as needing the network.
 
-    ``binary=None`` so host-PATH availability is not consulted (the binary lives in the image,
-    which is exactly the asymmetry recorded as gap #15). Everything else is the real contract:
+    ``binary="wget"`` is deliberate: the registry must satisfy itself that the binary is in the
+    **image**, by probing it, before the tool is selected. Everything else is the real contract:
     an injection-safe argv built from a validated ``url`` parameter, ``egress_allowlist`` on both
     the definition and the spec, and the bounded passthrough parser -- wget output is not httpx
     output, and claiming a parser it does not match would be the dishonest shortcut here.
+
+    ``absent_binary`` adds a second tool for the same capability naming something no image has,
+    so one selection shows both answers the probe can give.
     """
     registry = ToolRegistry()
     registry.register(ToolDefinition(
@@ -92,8 +97,18 @@ def _tool_registry() -> ToolRegistry:
                       command=("wget", "-q", "-O", "-", "{url}"), params=(URL_PARAM,),
                       network="egress_allowlist", timeout_seconds=30,
                       max_output_bytes=100_000),
-        capabilities=("http_probing",), execution_profile=SAFE, binary=None,
+        capabilities=("http_probing",), execution_profile=SAFE, binary="wget",
         network="egress_allowlist", parser="passthrough", status="lab_tested"))
+    if absent_binary:
+        registry.register(ToolDefinition(
+            tool_id="not-in-the-image", name="absent", category="recon", version="x",
+            spec=ToolSpec("not-in-the-image", "absent", "x", "x",
+                          command=("witherhoard-no-such-tool", "{url}"), params=(URL_PARAM,),
+                          network="egress_allowlist", timeout_seconds=15,
+                          max_output_bytes=10_000),
+            capabilities=("http_probing",), execution_profile=SAFE,
+            binary="witherhoard-no-such-tool", network="egress_allowlist",
+            parser="passthrough", status="lab_tested"))
     return registry
 
 
@@ -178,7 +193,7 @@ class ContainedToolExecutionTests(unittest.TestCase):
         except Exception:
             pass
 
-    def runner(self, *, allowed_ips=None, rules=None):
+    def runner(self, *, allowed_ips=None, rules=None, absent_binary=False):
         scope = {"allowed_domains": [], "allowed_http_ports": [TARGET_PORT],
                  "allowed_applications": [],
                  "allowed_ips": [self.target_ip] if allowed_ips is None else allowed_ips,
@@ -189,7 +204,8 @@ class ContainedToolExecutionTests(unittest.TestCase):
         workflow = types.SimpleNamespace(store=self.store, project_root=self.root)
         backend = ContainerWorkerBackend(IMAGE, egress_network=self.network)
         return CapabilityRunner(workflow, "eng", project_root=self.root,
-                                registry=_tool_registry(), backend=backend)
+                                registry=_tool_registry(absent_binary=absent_binary),
+                                backend=backend)
 
     # -- the run ----------------------------------------------------------------------------
     def test_a_tool_runs_inside_a_container_and_reaches_the_in_scope_target(self):
@@ -209,14 +225,24 @@ class ContainedToolExecutionTests(unittest.TestCase):
         self.assertIn(BODY, json.dumps([json.loads(r["data_json"]) for r in rows]),
                       "the bytes the target served must arrive as the observation's content")
 
-    def test_the_run_leaves_an_artifact_on_disk(self):
-        """A stage is complete only when its output is captured, not merely parsed."""
+    def test_the_run_captures_its_output_as_evidence_that_outlives_the_worker(self):
+        """A stage is complete only when its output is captured, not merely parsed.
+
+        And the capture has to survive the worker: a worker is torn down after every run (or
+        its engagement runs out of slots) and teardown deletes its directory. So the real
+        assertion is that the bytes the container produced are readable from the vault, by
+        digest, after the worker that produced them is gone.
+        """
         run = self.runner().run("http_probing", target=self.url, task_id="t2")["runs"][0]
-        self.assertTrue(run["artifact"], run)
-        path = Path(run["detail"]["artifact_path"])
-        self.assertEqual(path.name, run["artifact"])
-        self.assertTrue(path.is_file(), "the captured artifact must exist: " + str(path))
-        self.assertIn(BODY, path.read_text(encoding="utf-8", errors="replace"))
+        evidence = run["detail"]["evidence"]
+        self.assertTrue(evidence and evidence["evidence_id"], run["detail"])
+        payload = EvidenceVault(self.store, self.root).read(evidence["evidence_id"])
+        self.assertIn(BODY, payload.decode("utf-8", "replace"))
+        self.assertEqual(len(evidence["sha256"]), 64)
+        held = self.store.connection.execute(
+            "SELECT COUNT(*) FROM worker_executions WHERE engagement_id=? "
+            "AND status IN ('provisioned','running')", ("eng",)).fetchone()[0]
+        self.assertEqual(held, 0, "the worker must not still hold a slot")
 
     def test_no_finding_row_is_created_by_a_real_tool_run(self):
         """CLAUDE.md rules 7 and 9 hold on the real path too, not only in the unit tests."""
@@ -224,6 +250,34 @@ class ContainedToolExecutionTests(unittest.TestCase):
         findings = self.store.connection.execute(
             "SELECT COUNT(*) FROM findings WHERE engagement_id=?", ("eng",)).fetchone()[0]
         self.assertEqual(findings, 0)
+
+    # -- gap #15: the image answers for its own binaries ----------------------------------
+    def test_the_image_answers_whether_the_binary_is_there(self):
+        """`which` really runs in a container on the real image, and the host is not asked.
+
+        Nothing on the orchestrator is consulted, which is the fix: `availability_report` used
+        to call `shutil.which` on the host for a tool that executes out of the image.
+        """
+        runner = self.runner()
+        definition = runner.registry.get("contained-fetch")
+        report = runner.registry.availability_report(
+            "contained-fetch", environment=runner.environments.for_tool(definition))
+        self.assertEqual(report["environment"]["kind"], "image")
+        self.assertEqual(report["environment"]["label"], "image:" + IMAGE)
+        self.assertEqual(report["presence"]["state"], "present", report)
+        found = next(c for c in report["checks"] if c["check"] == "binary_present")
+        self.assertTrue(str(found["detail"]).endswith("wget"), found)
+        self.assertEqual(report["state"], "available")
+
+    def test_a_binary_missing_from_the_image_is_absent_from_the_image(self):
+        """Both answers from one selection, each attributed to the image it came from."""
+        result = self.runner(absent_binary=True).run(
+            "http_probing", target=self.url, task_id="t6")
+        self.assertEqual(result["ran"], ["contained-fetch"], result["runs"])
+        rejected = {entry["tool_id"]: entry for entry in result["rejected"]}
+        self.assertIn("not-in-the-image", rejected)
+        self.assertEqual(rejected["not-in-the-image"]["presence"], "absent")
+        self.assertEqual(rejected["not-in-the-image"]["looked_in"], "image:" + IMAGE)
 
     # -- and what it must still refuse, with a runtime genuinely available ------------------
     def test_the_same_reachable_target_is_refused_when_it_is_out_of_scope(self):

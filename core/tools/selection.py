@@ -29,15 +29,20 @@ class CapabilityRequest:
 
 
 class ToolSelector:
-    def __init__(self, registry: ToolRegistry, policy: ProfilePolicy | None = None):
+    def __init__(self, registry: ToolRegistry, policy: ProfilePolicy | None = None,
+                 environments=None):
         self.registry = registry
         self.policy = policy or ProfilePolicy()
+        #: Which machine to ask about each tool's binary. A containerized tool's binary lives
+        #: in the worker image, not on the orchestrator's PATH (audit gap #15); with no image
+        #: configured such a tool is reported undetermined rather than absent.
+        self.environments = environments
 
     def select(self, request: CapabilityRequest) -> dict:
         base = self.registry.select_tools(
             capability=request.capability, vulnerability_class=request.vulnerability_class,
             policy=self.policy, auto_selected=request.auto_selected,
-            operator_approved=request.operator_approved)
+            operator_approved=request.operator_approved, environments=self.environments)
         selected, deferred = [], []
         covered = set(request.covered_capabilities or ())
         for tool in base["selected"]:

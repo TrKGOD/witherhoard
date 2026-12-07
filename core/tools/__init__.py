@@ -10,6 +10,8 @@ from core.tools.adapter import AdapterError, BrokeredCommandAdapter, ToolAdapter
 from core.tools.catalog import CATALOG, adapter_for, build_default_catalog
 from core.tools.observations import (DISPOSITIONS, Observation, ObservationStore,
                                      correlate_to_graph, normalize_tool_result)
+from core.tools.environments import (ContainerImageEnvironment, ExecutionEnvironments,
+                                    HostEnvironment, Presence, touches_network)
 from core.tools.parsers import PARSERS, get_parser
 from core.tools.selection import CapabilityRequest, ToolSelector
 from core.tools.profiles import (ACTIVE_CONTROLLED, AUTO_SELECTABLE, PASSIVE, PROFILES,
@@ -18,6 +20,8 @@ from core.tools.profiles import (ACTIVE_CONTROLLED, AUTO_SELECTABLE, PASSIVE, PR
 from core.tools.registry import STATUSES, ToolDefinition, ToolRegistry, ToolRegistryError
 
 __all__ = [
+    "ContainerImageEnvironment", "ExecutionEnvironments", "HostEnvironment", "Presence",
+    "touches_network",
     "ToolRegistry", "ToolDefinition", "ToolRegistryError", "STATUSES",
     "ProfilePolicy", "ProfileError", "validate_profile", "requires_operator_approval",
     "PROFILES", "AUTO_SELECTABLE", "PASSIVE", "SAFE", "ACTIVE_CONTROLLED", "RESTRICTED",
