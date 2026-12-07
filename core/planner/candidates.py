@@ -14,7 +14,8 @@ from __future__ import annotations
 from core.graph.paths import propose_attack_paths
 from core.graph.store import AttackGraph
 from core.planner.hypothesis import Hypothesis
-from core.probes import MAX_PROBED_PARAMETERS, probe_parameters, probeable_parameter
+from core.probes import (MAX_PROBED_PARAMETERS, probe_locations, probe_parameters,
+                         probeable_parameter)
 
 FAMILIES = {
     "idor_bola": {"test_class": "web-authorization-idor", "skill": "web-authorization-idor", "risk": "high"},
@@ -54,11 +55,64 @@ def _endpoint_parameters(graph: AttackGraph, endpoint_id: str) -> list[dict]:
     return params
 
 
+#: How an input location recorded on a `parameter` node maps to a probe transport.
+#: `form` is deliberately folded into `query`: a GET form submits its fields as a query
+#: string, which is the same wire form and the same evidence, and a form on a
+#: state-changing endpoint is stopped later by `_READ_METHODS` in the executor rather than
+#: by being silently dropped here. A location this map does not know is skipped rather than
+#: guessed at: proposing a test the executor has no way to send is the mismatch the last
+#: review found.
+_GRAPH_LOCATIONS = {
+    "query": "query",
+    "form": "query",
+    "header": "header",
+    "path": "path",
+}
+
+
+def _ranked(labels, category: str, location: str) -> list:
+    """Which of ``labels`` to probe for ``category`` in ``location``, best first.
+
+    For a query parameter the NAME is the evidence that it carries this class's signal --
+    `next`, `url`, `filename` -- so `probe_parameters` ranks on it and drops the rest.
+    For a header or a path segment the evidence is structural instead: the application
+    reflected that header, or the segment selects a resource by construction. Requiring a
+    name hint there would throw away true positives for no gain -- `/files/{name}` carries
+    no traversal-shaped name and is exactly the endpoint this location exists to reach --
+    so the names are sorted and capped instead, and the hint is the location itself.
+    """
+    if location == "query":
+        return list(probe_parameters(labels, category))
+    return [(name, "structural: " + location)
+            for name in sorted(set(labels))[:MAX_PROBED_PARAMETERS]]
+
+
+def _probe_surface(params) -> dict:
+    """The probeable parameter names of one endpoint, grouped by transport.
+
+    Sorted and de-duplicated per location, for the same reason the single list was:
+    `graph.edges("ACCEPTS", ...)` orders by `edge_type` alone, so the row order is
+    whatever SQLite returns, and the cap applied to an unsorted list would make which
+    parameters get probed -- and the hypothesis ids, which include both the parameter and
+    the location -- depend on the order discovery happened to register them in.
+    """
+    surface = {}
+    for param in params or ():
+        label = str(param.get("label") or param["key"]).strip()
+        recorded = str((param.get("attributes") or {}).get("location") or "query")
+        location = _GRAPH_LOCATIONS.get(recorded)
+        if location is None or not probeable_parameter(label, location):
+            continue
+        surface.setdefault(location, set()).add(label)
+    return {location: sorted(names) for location, names in surface.items()}
+
+
 def _hyp(engagement_id, category, endpoint, *, required_identity=None, proposed_test, expected,
-         supporting=(), state_changing=False, confidence=0.2, preconditions=(), parameter=None):
+         supporting=(), state_changing=False, confidence=0.2, preconditions=(),
+         parameter=None, location=None):
     meta = FAMILIES[category]
     return Hypothesis(
-        parameter=parameter,
+        parameter=parameter, location=location,
         engagement_id=engagement_id, category=category, test_class=meta["test_class"],
         skill=meta["skill"], risk=meta["risk"], target_node_id=endpoint["node_id"],
         target_label=endpoint.get("label") or endpoint.get("key"),
@@ -132,17 +186,25 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # classes share one list because they select on the same rule -- and that rule is
             # `probeable_parameter`, the executor's own, so a hypothesis named here can always
             # be carried out. Two copies of either could only ever drift apart; they did.
-            probeable = sorted({label for label in (str(p.get("label") or p["key"]) for p in params)
-                                if probeable_parameter(label)})[:MAX_PROBED_PARAMETERS]
-            for label in probeable:
-                candidates.append(_hyp(
-                    engagement_id, "sqli", endpoint, required_identity=identity, parameter=label,
-                    proposed_test=f"Send a non-destructive quote-delimited boolean pair to "
-                                  f"'{label}' of {endpoint['key']}, with a baseline to control "
-                                  "for a parameter that simply echoes its input.",
-                    expected="Differential or error behavior indicating unsafe query construction.",
-                    supporting=[f"endpoint accepts parameter: {label}"],
-                    state_changing=state_changing, confidence=0.25))
+            #
+            # Grouped by transport (#9): a name alone no longer says what a test is about,
+            # because the same name can be a query parameter and a header of one endpoint
+            # and those are two tests with two answers. Migration 016 puts the location in
+            # the hypothesis id so they stop colliding.
+            surface = _probe_surface(params)
+            probeable = surface.get("query", [])[:MAX_PROBED_PARAMETERS]
+            for location in probe_locations("sqli"):
+                for label in surface.get(location, [])[:MAX_PROBED_PARAMETERS]:
+                    candidates.append(_hyp(
+                        engagement_id, "sqli", endpoint, required_identity=identity,
+                        parameter=label, location=location,
+                        proposed_test=f"Send a non-destructive quote-delimited boolean pair to "
+                                      f"{location} '{label}' of {endpoint['key']}, with a "
+                                      "baseline to control for an input that simply echoes "
+                                      "itself.",
+                        expected="Differential or error behavior indicating unsafe query construction.",
+                        supporting=[f"endpoint accepts {location} input: {label}"],
+                        state_changing=state_changing, confidence=0.25))
             if not probeable:
                 candidates.append(_hyp(
                     engagement_id, "sqli", endpoint, required_identity=identity,
@@ -156,14 +218,17 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # `MAX_PROBED_PARAMETERS`. Probing only the alphabetically first was a recall ceiling
             # with nothing behind it: the parameter that happened to sort first is not the one
             # most likely to reflect. Same selection rule as injection, so the same list.
-            for label in probeable:
-                candidates.append(_hyp(
-                    engagement_id, "xss", endpoint, required_identity=identity, parameter=label,
-                    proposed_test=f"Probe parameter '{label}' of {endpoint['key']} for reflected "
-                                  "XSS, confirmed only by observed browser execution.",
-                    expected="Injected marker reaches an executable sink.",
-                    supporting=[f"endpoint accepts parameter: {label}"],
-                    state_changing=state_changing, confidence=0.2))
+            for location in probe_locations("reflected_input"):
+                for label in surface.get(location, [])[:MAX_PROBED_PARAMETERS]:
+                    candidates.append(_hyp(
+                        engagement_id, "xss", endpoint, required_identity=identity,
+                        parameter=label, location=location,
+                        proposed_test=f"Probe {location} '{label}' of {endpoint['key']} for "
+                                      "reflected XSS, confirmed only by observed browser "
+                                      "execution.",
+                        expected="Injected marker reaches an executable sink.",
+                        supporting=[f"endpoint accepts {location} input: {label}"],
+                        state_changing=state_changing, confidence=0.2))
             if not probeable:
                 # Every parameter here is sensitive, so none can carry a probe. Propose the class
                 # anyway, without a parameter: the executor then records `no_probeable_parameter`
@@ -200,32 +265,33 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
             # one per endpoint with the probed parameter decided by ranking alone. Each parameter
             # is its own test with its own evidence and its own finding; `probe_parameters` ranks
             # them and caps how many of a wide endpoint get probed.
-            labels = [label for label in (str(p.get("label") or p["key"]) for p in params)
-                      if probeable_parameter(label)]
             for category, test, expectation in (
                 ("open_redirect",
-                 "Send a reserved .invalid destination in '{param}' of {endpoint} without "
-                 "following redirects, then compare the response's Location hostname.",
+                 "Send a reserved .invalid destination in {location} '{param}' of {endpoint} "
+                 "without following redirects, then compare the response's Location hostname.",
                  "The Location hostname becomes the probe's host."),
                 ("path_traversal",
-                 "Send one canonical ../ traversal in '{param}' of {endpoint} and look for the "
-                 "target file's content signature.",
+                 "Send one canonical ../ traversal in {location} '{param}' of {endpoint} and "
+                 "look for the target file's content signature.",
                  "The response carries the target file's content signature."),
                 ("ssti",
-                 "Ask the server to evaluate arithmetic supplied in '{param}' of {endpoint}, "
-                 "fenced per template-engine family.",
+                 "Ask the server to evaluate arithmetic supplied in {location} '{param}' of "
+                 "{endpoint}, fenced per template-engine family.",
                  "The product replaces the expression in the response."),
             ):
-                for param, hint in probe_parameters(labels, category):
-                    candidates.append(_hyp(
-                        engagement_id, category, endpoint, required_identity=identity,
-                        parameter=param,
-                        proposed_test=test.format(param=param, endpoint=endpoint["key"]),
-                        expected=expectation,
-                        supporting=[f"parameter '{param}' selected for {category} "
-                                    f"(matched '{hint}')"],
-                        state_changing=state_changing,
-                        confidence=0.3 if category != "ssti" else 0.2))
+                for location in probe_locations(category):
+                    for param, hint in _ranked(surface.get(location, []), category,
+                                               location):
+                        candidates.append(_hyp(
+                            engagement_id, category, endpoint, required_identity=identity,
+                            parameter=param, location=location,
+                            proposed_test=test.format(param=param, location=location,
+                                                      endpoint=endpoint["key"]),
+                            expected=expectation,
+                            supporting=[f"{location} input '{param}' selected for "
+                                        f"{category} ({hint})"],
+                            state_changing=state_changing,
+                            confidence=0.3 if category != "ssti" else 0.2))
 
         references_object = bool(graph.edges("REFERENCES", src_id=eid))
         if references_object or "{id}" in path_text:

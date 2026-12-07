@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from core.redaction import is_sensitive_name
 
@@ -239,13 +240,119 @@ MAX_PROBED_PARAMETERS = 4
 # * the name must not be one whose value the evidence pipeline redacts: probing a credential
 #   parameter is wrong, and `_safe_url` would replace the value before the oracle saw it.
 SAFE_PARAMETER_NAME = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
+# A header name, exactly as `templates/active-http-request.schema.json` bounds one, so the
+# planner cannot propose a header the broker's closed schema would reject. RFC 9110 token.
+SAFE_HEADER_NAME = re.compile(r"[!#$%&'*+.^_|~0-9A-Za-z-]{1,64}")
+
+#: Where a probe's payload travels. A transport is usable only if all three of these hold:
+#: the executor can place the payload there, the broker's recorded evidence can later PROVE
+#: it was placed there, and the request carrying it is still read-only.
+#:
+#: * ``query`` -- a query-string parameter. The original, and still the default.
+#: * ``header`` -- a request header. `_safe_headers` records a non-sensitive header
+#:   verbatim in the vaulted request artifact, so the validator can prove it was sent.
+#: * ``path`` -- a value substituted for one variable of the endpoint's path template.
+#:   Recorded in the request URL, so it is provable for free.
+#:
+#: Absent, each for a reason that is not a matter of effort:
+#:
+#: * ``cookie`` -- `core/active_executor.py::_safe_headers` redacts the `Cookie` header,
+#:   so a cookie-borne probe could never be shown to have been sent and every verdict
+#:   would be INCONCLUSIVE. That redaction protects the operator's own session and is not
+#:   worth weakening to reach one transport.
+#: * ``form`` / ``json`` -- a request body belongs to POST and above, which CLAUDE.md rule 6
+#:   and `_READ_METHODS` admit only with per-request operator approval. A hypothesis for one
+#:   can still be proposed and pinned into a manifest for an operator; what this module
+#:   refuses is sending it automatically.
+PROBE_LOCATIONS = ("query", "header", "path")
+
+#: The locations each class may be probed in, and why it is not simply all of them.
+#:
+#: `ssti`, `sqli` and reflected `xss` ask *was the value I put here interpreted*. Reflection
+#: is already the evidence that an input location exists, so a header the application echoes
+#: is as good a sink as a query parameter and needs no name hint.
+#:
+#: `open_redirect`, `ssrf` and `path_traversal` rest on a parameter's apparent PURPOSE --
+#: `next`, `url`, `filename` -- which is what `PARAMETER_HINTS` reads. A reflected header's
+#: name is no evidence of purpose, so admitting headers there would mean inventing a list of
+#: header names to guess at, which is the speculative breadth CLAUDE.md forbids. The one
+#: exception is earned rather than guessed: a path-template variable IS a resource selector,
+#: which is exactly what `path_traversal` is about, and those endpoints are currently
+#: refused outright for having a templated path.
+CLASS_LOCATIONS = {
+    "ssti": ("query", "header"),
+    "sqli": ("query", "header"),
+    "reflected_input": ("query", "header"),
+    "path_traversal": ("query", "path"),
+    "open_redirect": ("query",),
+    "ssrf": ("query",),
+}
 
 
-def probeable_parameter(name) -> bool:
-    """True if a probe can be carried in a parameter called ``name``."""
+def probe_locations(kind: str) -> tuple:
+    """The locations ``kind`` may be probed in; ``("query",)`` for anything unlisted."""
+    return CLASS_LOCATIONS.get(str(kind or ""), ("query",))
+
+
+def place_probe(location: str, name: str, payload: str, *, origin: str,
+                path: str) -> tuple:
+    """``(url, headers)``: the request that carries ``payload`` in ``location``.
+
+    One function, because the executor that sends a probe, the lab that expects one and the
+    validator that has to prove one was sent must not hold three ideas of where it went.
+    Three of the four findings in the last review were two components disagreeing about
+    exactly this kind of shared rule.
+
+    Raises `ProbeError` rather than guessing when the placement cannot be built: a path
+    template with no such variable, a template left with another variable in it, or a
+    location this module does not carry.
+    """
+    base = urlsplit(str(origin or "").rstrip("/") + str(path or ""))
+    if location == "query":
+        return urlunsplit((base.scheme, base.netloc, base.path or "/",
+                           urlencode({name: payload}), "")), {}
+    if location == "header":
+        # The URL is the endpoint's own, with no probe in it. What proves this probe was
+        # sent is the broker's recorded request headers, which `_safe_headers` keeps
+        # verbatim for a non-sensitive name -- the reason `probeable_parameter` refuses a
+        # sensitive one here just as it does for a query parameter.
+        return urlunsplit((base.scheme, base.netloc, base.path or "/", "", "")), {
+            str(name): str(payload)}
+    if location == "path":
+        token = "{" + str(name) + "}"
+        if token not in base.path:
+            raise ProbeError(f"the path template has no {token} to substitute")
+        # `safe="/"` leaves a traversal payload's own separators alone. Percent-encoding
+        # them would silently change the question from "does this segment traverse" to
+        # "does this application decode %2F and then traverse", which is a different
+        # technique with a different answer -- and a false negative when the answer to the
+        # first is yes. Everything else is encoded.
+        filled = base.path.replace(token, quote(str(payload), safe="/"))
+        if "{" in filled:
+            raise ProbeError(
+                "the path template has another variable with no concrete value")
+        return urlunsplit((base.scheme, base.netloc, filled, "", "")), {}
+    raise ProbeError(f"unsupported probe location: {location!r}")
+
+
+def probeable_parameter(name, location: str = "query") -> bool:
+    """True if a probe can be carried in ``location`` under the name ``name``.
+
+    The sensitivity half is the same wherever the payload travels, and for the same reason:
+    the evidence pipeline redacts a sensitive name's value, so a probe placed there could
+    not be judged even if sending it were appropriate. The charset half differs, because a
+    query parameter, a header and a path-template variable are bounded by different rules.
+    """
     text = str(name or "").strip()
-    return (bool(text) and SAFE_PARAMETER_NAME.fullmatch(text) is not None
-            and not is_sensitive_name(text))
+    if not text or is_sensitive_name(text):
+        return False
+    if location == "header":
+        return SAFE_HEADER_NAME.fullmatch(text) is not None
+    if location not in PROBE_LOCATIONS:
+        return False
+    # `query` and `path`: a path-template variable is an identifier in the template, never
+    # sent on the wire, so the query rule bounds it correctly.
+    return SAFE_PARAMETER_NAME.fullmatch(text) is not None
 
 
 def probe_parameters(names, kind: str, limit: int = MAX_PROBED_PARAMETERS) -> list:

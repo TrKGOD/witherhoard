@@ -39,17 +39,25 @@ def can_transition(current: str, new: str) -> bool:
 
 
 def hypothesis_id(engagement_id: str, category: str, target_node_id: str | None,
-                  required_identity: str | None, parameter: str | None = None) -> str:
+                  required_identity: str | None, parameter: str | None = None,
+                  location: str | None = None) -> str:
     """The identity of a hypothesis: a hash of what it is a hypothesis *about*.
 
     `parameter` is appended only when set, so every id minted before this column existed
     hashes to exactly the same value and historical engagements keep their rows. When it is
     set, two parameters of one endpoint become two hypotheses instead of colliding into one
     -- which is what lets both actually be tested.
+
+    `location` is appended on the same terms and for the same reason, with "query" treated
+    as unset: it was the only location that existed when these ids were first minted, so
+    every query hypothesis keeps the id it already had, while the same NAME in a header and
+    in a query string stops colliding -- two transports are two tests with two answers.
     """
     parts = [engagement_id, category, target_node_id or "", required_identity or ""]
     if parameter:
         parts.append(str(parameter))
+    if location and str(location) != "query":
+        parts.append("@" + str(location))
     return "hyp_" + hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
@@ -73,11 +81,14 @@ class Hypothesis:
     confidence: float = 0.0
     #: The request parameter this hypothesis is about, when it is about one. Part of its identity.
     parameter: str | None = None
+    #: Where that parameter's value travels: see `core.probes.PROBE_LOCATIONS`. None and
+    #: "query" mean the same thing and hash the same way, so legacy rows are unaffected.
+    location: str | None = None
 
     @property
     def id(self) -> str:
         return hypothesis_id(self.engagement_id, self.category, self.target_node_id,
-                             self.required_identity, self.parameter)
+                             self.required_identity, self.parameter, self.location)
 
 
 class HypothesisStore:
@@ -97,15 +108,15 @@ class HypothesisStore:
                     "INSERT INTO planner_hypotheses(hypothesis_id,engagement_id,category,test_class,skill,"
                     "target_node_id,target_label,required_identity,required_state,preconditions_json,"
                     "supporting_evidence_json,contradictory_evidence_json,proposed_test,expected_outcomes,"
-                    "risk,state_changing,confidence,parameter,score,score_breakdown_json,status,"
-                    "created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'{}','PROPOSED',?,?)",
+                    "risk,state_changing,confidence,parameter,location,score,score_breakdown_json,"
+                    "status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'{}','PROPOSED',?,?)",
                     (hid, self.engagement_id, hyp.category, hyp.test_class, hyp.skill,
                      hyp.target_node_id, hyp.target_label, hyp.required_identity, hyp.required_state,
                      json.dumps(hyp.preconditions), json.dumps(hyp.supporting_evidence),
                      json.dumps(hyp.contradictory_evidence), hyp.proposed_test, hyp.expected_outcomes,
                      hyp.risk, 1 if hyp.state_changing else 0, float(hyp.confidence),
-                     hyp.parameter, now, now))
+                     hyp.parameter, hyp.location, now, now))
             else:
                 # Refresh evidence/confidence without disturbing the lifecycle status.
                 self.connection.execute(
@@ -205,6 +216,9 @@ class HypothesisStore:
             # hypothesis is about, falls back to the shared ranking, and every parameter of an
             # endpoint sends the SAME request -- duplicated work that also hides the gap.
             "parameter": row["parameter"],
+            # Same reason as `parameter` above: without reading it back the executor cannot
+            # see which transport the hypothesis is about and would probe the query string.
+            "location": row["location"],
             "preconditions": json.loads(row["preconditions_json"]),
             "supporting_evidence": json.loads(row["supporting_evidence_json"]),
             "contradictory_evidence": json.loads(row["contradictory_evidence_json"]),
