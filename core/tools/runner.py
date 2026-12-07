@@ -121,6 +121,24 @@ class CapabilityRunner:
         self._managers: dict = {}
 
     # -- gates -----------------------------------------------------------------------------
+    @staticmethod
+    def _touches_network(definition) -> bool:
+        """Whether this tool gets network access, from EITHER field that can grant it.
+
+        Two fields can say so and they are not the same object: `ToolDefinition.network` is the
+        catalog's declaration, and `ToolSpec.network` is what `WorkerManager` actually hands the
+        backend (`backend.run(..., network=spec.network)`). Reading only the first made a
+        mismatched registration fail *open*: a definition saying "none" over a spec saying
+        "egress_allowlist" skipped the attestation and the container requirement, ran on
+        `SubprocessWorkerBackend` -- which takes the network argument and ignores it
+        (`network_enforced=False`) -- and so got unbounded host network access from a typo. The
+        gate therefore takes the stricter of the two, and a disagreement can only ever over-
+        constrain.
+        """
+        declared = getattr(definition, "network", "none")
+        spec = getattr(getattr(definition, "spec", None), "network", "none")
+        return declared != "none" or spec != "none"
+
     def _engagement_gate(self) -> str | None:
         """Why no tool may run for this engagement at all, or None.
 
@@ -185,12 +203,13 @@ class CapabilityRunner:
     def _isolation_gate(self, definition) -> str | None:
         """Why this tool may not run without container isolation, or None.
 
-        A tool declaring ``network="none"`` computes locally and needs no containment for the
-        network's sake. Every tool in the default catalog declares ``egress_allowlist``, so in
-        practice this gate decides the whole catalog -- which is the honest position: without a
-        contained worker, nothing bounds where a crawler or a scanner connects next.
+        A tool whose definition *and* worker spec both say ``network="none"`` computes locally
+        and needs no containment for the network's sake. Every tool in the default catalog
+        declares ``egress_allowlist``, so in practice this gate decides the whole catalog --
+        which is the honest position: without a contained worker, nothing bounds where a crawler
+        or a scanner connects next.
         """
-        if getattr(definition, "network", "none") == "none":
+        if not self._touches_network(definition):
             return None
         if self.rules.get(EGRESS_ATTESTATION) is not True:
             return "egress_controls_not_attested:" + EGRESS_ATTESTATION
@@ -207,7 +226,7 @@ class CapabilityRunner:
         runtime: attesting to egress controls does not conjure one, so a network tool is still
         refused here. The attestation is necessary, never sufficient.
         """
-        needs_isolation = getattr(definition, "network", "none") != "none"
+        needs_isolation = self._touches_network(definition)
         if self._worker_manager is not None:
             return self._worker_manager
         cached = self._managers.get(needs_isolation)
@@ -304,6 +323,10 @@ class CapabilityRunner:
                 self.observations, definition, result, task_id=task_id, asset=target)
             run.detail = {"timed_out": result.timed_out, "truncated": result.truncated,
                           "observations": len(run.observation_ids)}
+            if result.artifact:
+                # The broker names the artifact but writes it inside *this worker's* directory,
+                # so the name alone does not locate it. Report the path an operator can open.
+                run.detail["artifact_path"] = str(Path(worker.workdir) / result.artifact)
             self.audit("tools.run_completed", {
                 "tool_id": definition.tool_id, "profile": definition.execution_profile,
                 "capability": capability, "task_id": task_id,

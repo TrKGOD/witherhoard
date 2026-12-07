@@ -1,6 +1,49 @@
 # Changelog
 
 ## Unreleased
+- **A tool now really runs inside a container, and a test says so**
+  (`tests/test_tool_runner_container.py`, `tests/test_tool_runner.py`,
+  `.github/workflows/ci.yml`). The gate stack that funnels every catalogued tool into a container
+  shipped with its *refusals* tested and its success path tested nowhere: the
+  `container-isolation` job, the only place with a real runtime, ran
+  `tests.test_container_integration` and `tests.test_worker_hardening`, neither of which knows
+  `core/tools/runner.py` exists. So "a catalogued tool ran in a container" was an assertion no
+  machine made, in CI or out of it.
+  - *The contained target.* A tool has to reach something, and must reach nothing else. The gated
+    module provisions a `docker network create --internal` network -- which has no route off the
+    host -- and a target container serving one known body on it. The tool container joins that
+    network as its `egress_allowlist` network and fetches the body by IP, so there is no DNS and
+    no packet can leave; the engagement scope lists that address, which is what `EgressPolicy`
+    then admits. One test takes the address the tool just fetched and removes it from scope: still
+    real, still one hop away, now refused with nothing started -- the case a mocked test cannot
+    make.
+  - *And everywhere else.* `ContainerizedRunTests` drives the same path through a fake `docker`,
+    as `tests/test_worker_hardening.py` already does for the backend: our argv, our parsing, our
+    rows on every host; the kernel's behaviour in the gated job. It asserts the isolation flags
+    are present, that `--pull never` holds, that the operator's egress network is the one joined,
+    that a plain bridge is never accepted as a substitute, and that the tool sees exactly its own
+    argv after the image. Removing `--read-only`, the bridge refusal, or the stricter-of-two
+    network rule each makes exactly one of them fail.
+- **A fail-open in the isolation gate** (`core/tools/runner.py`). Found while writing the coverage
+  above. Two fields can grant a tool the network and they are different objects: `_isolation_gate`
+  read `ToolDefinition.network`, while `WorkerManager` hands the backend `ToolSpec.network`. A
+  definition declaring `none` over a spec declaring `egress_allowlist` therefore skipped the
+  egress attestation *and* the container requirement, then ran on `SubprocessWorkerBackend` --
+  which accepts the network argument and ignores it (`network_enforced=False`) -- so a mismatched
+  registration bought unbounded host network access with no containment and no attestation. The
+  default catalog has no such mismatch, so nothing was exposed in practice; the gate now takes the
+  stricter of the two, where a disagreement can only ever over-constrain.
+- **The captured artifact is now locatable** (`core/tools/runner.py`). `WorkerManager` writes a
+  tool's output to `<worker workdir>/out_<n>_<tool>.log` and returns the bare name, so
+  `scripts/run_tool_capability.py` reported `"artifact": "out_0_httpx.log"` with nothing saying
+  which of the engagement's worker directories held it: evidence captured and effectively
+  unaddressable. The run now reports the resolved path beside the name.
+- **Recorded, not fixed:** a tool's availability is measured on the orchestrator host
+  (`shutil.which`) while a containerized tool executes out of the operator-built image, whose only
+  host path is a read-only `/evidence` mount. Build the image right without installing the
+  scanners locally and the tools are reported unavailable; do the reverse and selection succeeds,
+  then exec fails. Neither is a safety hole and both misinform: `docs/CAPABILITY_AUDIT.md` #15,
+  with the fix it wants (probe the image through the broker, cache per image and binary).
 - **The tool catalog has a caller** (`core/tools/runner.py`, `scripts/run_tool_capability.py`,
   `hooks/command_guard.py`). Raised by an external review, which called the registry
   "majoritariamente declarativo". It was right, and more specifically than it put it: `CATALOG`'s
