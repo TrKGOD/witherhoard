@@ -53,6 +53,22 @@ catalog declares `egress_allowlist`, so this governs all seven of them.
 Output is still never a finding: `normalize_tool_result` records DETECTED structure or a
 CANDIDATE lead, and confirmation remains the validation engine's job on its own evidence.
 
+### Where each layer is proven
+
+| Layer | Proven by | Runs |
+|---|---|---|
+| The gates, each refusal | `tests/test_tool_runner.py` | everywhere |
+| The container argv, the parse, the stored observation | `ContainerizedRunTests` (real backend, fake `docker`) | everywhere |
+| A tool really running in a container and reaching an in-scope target | `tests/test_tool_runner_container.py` | the `container-isolation` CI job (`WITHERHOARD_CONTAINER_TESTS=1`) |
+
+The last row is a second pass. The first one shipped the gate stack with its *refusals*
+tested and its success path untested anywhere: the CI job that owns a real runtime ran only
+the backend's own tests. The gated module provisions a `docker network create --internal`
+network -- no route off the host -- and a target container serving one known body on it, so
+the tool fetches a real address by IP, the engagement scope is the one thing admitting it,
+and no packet can leave. Note what is still *not* covered: no real third-party scanner has
+been run, because the binaries live in an operator-built image (see `CAPABILITY_AUDIT.md` #15).
+
 ## Initial catalog (`core/tools/catalog.py`)
 
 | Tool | Category | Profile | Capabilities | Parser | Status |

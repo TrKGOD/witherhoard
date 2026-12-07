@@ -7,21 +7,27 @@ catalogued tool is a subprocess that does its own networking and therefore sits 
 control `core/active_executor.py` applies.
 """
 import json
+import shutil
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.store import StateStore
+from core.tools.catalog import build_default_catalog
 from core.tools import ACTIVE_CONTROLLED, ProfilePolicy, SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
 from core.tools.runner import (EGRESS_ATTESTATION, TOOL_EXECUTION_CLASS, CapabilityRunner,
                                ToolRunError)
+from core.workers import ContainerWorkerBackend
 from core.workers.tools import ToolSpec
 from scripts.migrate import migrate
+from tests.support import finalize_fake_cli
 
 PY = sys.executable
+DIGEST = "sha256:" + "ab" * 32
 
 #: Loopback, explicitly in scope as a single address, so `EgressPolicy` admits it and the tests
 #: never touch DNS or a network. The egress rule being exercised is the real one.
@@ -56,7 +62,8 @@ class RunnerBase(unittest.TestCase):
         except Exception:
             pass
 
-    def runner(self, *, scope=None, rules=None, registry=None, worker_manager=None):
+    def runner(self, *, scope=None, rules=None, registry=None, worker_manager=None,
+               backend=None):
         """A runner over one engagement. `workflow` is a stub of exactly what it reads."""
         engagement = "eng"
         self.store.create_engagement(
@@ -64,7 +71,8 @@ class RunnerBase(unittest.TestCase):
             rules if rules is not None else _rules(), status="active")
         workflow = types.SimpleNamespace(store=self.store, project_root=self.root)
         return CapabilityRunner(workflow, engagement, project_root=self.root,
-                                registry=registry, worker_manager=worker_manager)
+                                registry=registry, worker_manager=worker_manager,
+                                backend=backend)
 
 
 class EngagementGateTests(RunnerBase):
@@ -269,6 +277,208 @@ class SyntheticRunTests(RunnerBase):
         params = self.runner(registry=registry)._params_for(
             registry.get("synth"), "https://127.0.0.1:8443/path?q=1", wordlist=None)
         self.assertEqual(params, {"domain": "127.0.0.1"})
+
+
+#: A fake ``docker`` that records the argv it was given and answers the subcommands the backend
+#: uses. ``run`` emits one recorded real httpx ``-json`` line, so the output travels through the
+#: real registered httpx parser rather than a stand-in of one.
+#:
+#: The log path and the canned output are baked into the script's own source rather than passed
+#: in the environment, because `SubprocessWorkerBackend` runs every child under
+#: `_scrubbed_env`: PATH, HOME, TMPDIR and a few OS variables survive and everything else is
+#: dropped, by design. An env-carried fake therefore logged nothing and printed nothing, and a
+#: happy-path assertion on `ran` would not have noticed.
+FAKE_DOCKER = """#!%(python)s
+import json, sys
+LOG = %(log)s
+OUT = %(out)s
+with open(LOG, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + chr(10))
+command = sys.argv[1] if len(sys.argv) > 1 else ""
+if command == "version":
+    print("27.0.1")
+elif command == "run":
+    sys.stdout.write(OUT + chr(10))
+elif command == "image":
+    print("[]")
+elif command == "ps":
+    print("")
+"""
+
+#: One line of real httpx ``-json`` output, trimmed to the keys the parser reads.
+HTTPX_LINE = json.dumps({"url": "http://127.0.0.1", "status_code": 200, "title": "Example API",
+                         "webserver": "nginx/1.24.0", "tech": ["nginx", "PHP"],
+                         "content_length": 1256})
+
+
+class ContainerizedRunTests(RunnerBase):
+    """The path a catalogued tool really takes, which nothing exercised until now.
+
+    Every other test here asserts a refusal, and `SyntheticRunTests` runs a `network="none"`
+    stand-in on the subprocess backend. Neither touches the containerized path: the one the
+    whole gate stack exists to funnel tools into, and the one that was therefore asserted
+    nowhere -- not here, and not in CI, whose `container-isolation` job ran only
+    `tests.test_container_integration` and `tests.test_worker_hardening`.
+
+    Docker itself is faked, exactly as `tests/test_worker_hardening.py` fakes it: that proves
+    our command construction, execution, parsing and storage. What the kernel and the runtime
+    really do with those flags is `tests/test_tool_runner_container.py`, against a real runtime.
+    """
+
+    EGRESS_NET = "wh-egress-under-test"
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.root / "docker-calls.log"
+        fake = self.root / "docker"
+        fake.write_text(FAKE_DOCKER % {"python": PY, "log": json.dumps(str(self.log)),
+                                       "out": json.dumps(HTTPX_LINE)}, encoding="utf-8")
+        self.docker = finalize_fake_cli(fake)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def docker_run(self):
+        """The one ``docker run`` argv, asserted to be the only one."""
+        runs = [call for call in self.calls() if call and call[0] == "run"]
+        self.assertEqual(len(runs), 1, "exactly one container should have been started")
+        return runs[0]
+
+    def backend(self, **kwargs):
+        kwargs.setdefault("egress_network", self.EGRESS_NET)
+        return ContainerWorkerBackend("witherhoard/tool@" + DIGEST, docker_bin=self.docker,
+                                      **kwargs)
+
+    def catalog_runner(self, *, backend=None, rules=None):
+        """A runner over the REAL default catalog, with httpx reported as present.
+
+        `availability_report` asks `shutil.which` on the *host*, so the binary has to look
+        installed for the selector to pick it; everything after that is the real code path.
+        The stand-in is an executable that exists, because the report also checks `os.access`.
+        """
+        real_which = shutil.which
+
+        def which(name):
+            return PY if name == "httpx" else real_which(name)
+
+        self._which = patch("core.tools.registry.shutil.which", side_effect=which)
+        self._which.start()
+        self.addCleanup(self._which.stop)
+        return self.runner(registry=build_default_catalog(), rules=rules,
+                           backend=backend if backend is not None else self.backend())
+
+    # -- the whole path --------------------------------------------------------------------
+    def test_a_catalogued_tool_runs_in_a_container_and_its_output_becomes_an_observation(self):
+        """Gates passed -> container started -> real argv -> real parser -> DETECTED, no finding."""
+        result = self.catalog_runner().run("http_probing", target="http://127.0.0.1",
+                                           task_id="t1")
+        self.assertIsNone(result["refused"])
+        self.assertEqual(result["ran"], ["httpx"], result["runs"])
+        run = result["runs"][0]
+        self.assertEqual(run["exit_status"], 0)
+        self.assertEqual(run["reason"], None)
+        # The broker returns the artifact's bare name and writes it into this worker's own
+        # directory, so the name alone does not locate it: the run reports the resolved path.
+        captured = Path(run["detail"]["artifact_path"])
+        self.assertTrue(captured.is_file(), str(captured))
+        self.assertIn("nginx", captured.read_text(encoding="utf-8"))
+
+        rows = self.store.connection.execute(
+            "SELECT observation_type,disposition,asset_reference,data_json FROM "
+            "tool_observations WHERE engagement_id=?", ("eng",)).fetchall()
+        self.assertEqual([r["observation_type"] for r in rows], ["http_service"])
+        self.assertEqual([r["disposition"] for r in rows], ["DETECTED"],
+                         "a tool that ran in a container still cannot mint a finding")
+        # The container's stdout really did reach the registered httpx parser: these values
+        # exist nowhere but in the recorded line the fake printed.
+        data = json.loads(rows[0]["data_json"])
+        self.assertEqual(data.get("status"), 200, data)
+        self.assertEqual(data.get("title"), "Example API", data)
+        self.assertEqual(data.get("technologies"), ["nginx", "PHP"], data)
+        findings = self.store.connection.execute(
+            "SELECT COUNT(*) FROM findings WHERE engagement_id=?", ("eng",)).fetchone()[0]
+        self.assertEqual(findings, 0, "no tool run may create a finding row")
+
+    def test_the_container_carries_the_isolation_flags_and_the_operator_egress_network(self):
+        """The flags are the isolation. A run that silently dropped them would still pass above."""
+        self.catalog_runner().run("http_probing", target="http://127.0.0.1", task_id="t1")
+        argv = self.docker_run()
+        for flag in ("--rm", "--init", "--read-only", "--cap-drop=ALL", "no-new-privileges",
+                     "--user", "--pids-limit", "--memory"):
+            self.assertIn(flag, argv, flag + " is part of the isolation and must be present")
+        self.assertEqual(argv[argv.index("--pull") + 1], "never",
+                         "an image is never pulled at execution time")
+        self.assertEqual(argv[argv.index("--network") + 1], self.EGRESS_NET,
+                         "a network tool must run on the operator-provisioned egress network")
+        self.assertEqual(argv.count("--network"), 1, "one network decision, not two")
+        mount = argv[argv.index("--mount") + 1]
+        self.assertTrue(mount.endswith(",dst=/evidence,ro"), mount)
+
+    def test_the_tool_sees_exactly_its_own_argv_after_the_image(self):
+        """No shell, no extra arguments, and the target reaches it as one argv element."""
+        self.catalog_runner().run("http_probing", target="http://127.0.0.1", task_id="t1")
+        argv = self.docker_run()
+        image_at = next(i for i, token in enumerate(argv) if token.startswith("witherhoard/tool@"))
+        self.assertEqual(argv[image_at + 1:],
+                         ["httpx", "-json", "-silent", "-u", "http://127.0.0.1"])
+
+    # -- what the container path must still refuse -----------------------------------------
+    def test_a_plain_bridge_network_is_never_used_as_a_substitute(self):
+        """No operator-provisioned egress network -> refused, not "well, bridge then".
+
+        Default bridge networking is unrestricted, so accepting it would make the attestation
+        and this whole gate cosmetic: the tool would have the host's full outbound reach.
+        """
+        result = self.catalog_runner(backend=self.backend(egress_network=None)).run(
+            "http_probing", target="http://127.0.0.1", task_id="t1")
+        self.assertIsNone(result["refused"], "the refusal belongs to the tool, not the target")
+        run = result["runs"][0]
+        self.assertFalse(run["ran"])
+        self.assertEqual(run["reason"], "execution_refused")
+        self.assertIn("egress network", run["detail"]["error"])
+        self.assertEqual([call for call in self.calls() if call and call[0] == "run"], [],
+                         "nothing may be started when the network cannot be contained")
+
+    def test_a_mismatched_registration_cannot_escape_the_isolation_gate(self):
+        """`ToolDefinition.network` and `ToolSpec.network` are two fields, and one of them wins.
+
+        `WorkerManager` hands the backend `spec.network`. A definition declaring "none" over a
+        spec declaring "egress_allowlist" used to skip the attestation and the container
+        requirement, then run on `SubprocessWorkerBackend` -- which accepts the network argument
+        and ignores it -- so a typo bought unbounded host network access. The gate now takes the
+        stricter of the two.
+        """
+        registry = ToolRegistry()
+        registry.register(ToolDefinition(
+            tool_id="mismatched", name="mismatched", category="recon", version="x",
+            spec=ToolSpec("mismatched", "x", "x", "x", command=(PY, "-c", "print('x')"),
+                          network="egress_allowlist", timeout_seconds=15, max_output_bytes=10000),
+            capabilities=("http_probing",), execution_profile=SAFE, binary=None,
+            network="none", parser="httpx", status="lab_tested"))
+        definition = registry.get("mismatched")
+        self.assertTrue(CapabilityRunner._touches_network(definition))
+
+        runner = self.runner(registry=registry, rules=_rules(**{EGRESS_ATTESTATION: False}))
+        result = runner.run("http_probing", target="127.0.0.1", task_id="t1")
+        self.assertEqual([r["reason"] for r in result["runs"]],
+                         ["egress_controls_not_attested:" + EGRESS_ATTESTATION],
+                         "the spec's network access must be gated like any other")
+
+    def test_a_tool_local_in_both_fields_still_needs_no_container(self):
+        """The stricter-of-two rule must not over-constrain a genuinely local tool."""
+        registry = ToolRegistry()
+        registry.register(ToolDefinition(
+            tool_id="local-both", name="local", category="recon", version="x",
+            spec=ToolSpec("local-both", "x", "x", "x", command=(PY, "-c", "print('x')"),
+                          timeout_seconds=15, max_output_bytes=10000),
+            capabilities=("http_probing",), execution_profile=SAFE, binary=None,
+            network="none", parser="httpx", status="lab_tested"))
+        runner = self.runner(registry=registry, rules=_rules(**{EGRESS_ATTESTATION: False}))
+        self.assertFalse(CapabilityRunner._touches_network(registry.get("local-both")))
+        self.assertIsNone(runner._isolation_gate(registry.get("local-both")))
 
 
 if __name__ == "__main__":

@@ -133,6 +133,10 @@ labelled containers are swept. A timed-out tool is a classified failure in the l
   side channels, rootless runtimes without cgroup delegation (limits silently not applied — the
   integration test exists to catch this) and the host's DNS/egress policy all remain the
   operator's responsibility.
+- A tool really running inside a container, on an operator-provisioned egress network, is
+  verified by `tests/test_tool_runner_container.py` in the `container-isolation` job.
+  Before that, this document's prerequisites were enforced only in the direction of
+  refusal: the success path had no test on any machine.
 - The operator attests to having applied it with `tool_egress_controls_attested: true` in the
   engagement rules. `core/tools/runner.py` refuses to run any tool declaring
   `network="egress_allowlist"` without that attestation, and -- because an attestation is

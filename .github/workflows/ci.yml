@@ -152,6 +152,13 @@ jobs:
       - name: Verify container isolation and lifecycle against the real runtime
         run: python -m unittest -v tests.test_container_integration tests.test_worker_hardening
 
+      # The tool-execution path: a tool really running inside a container, on an --internal
+      # network with a contained HTTP target the test provisions itself. The job above proves
+      # the backend's isolation; neither it nor anything else reached core/tools/runner.py, so
+      # "a catalogued tool ran in a container" was asserted nowhere until this step.
+      - name: Verify the tool runner against the real runtime
+        run: python -m unittest -v tests.test_tool_runner_container
+
   # Advisory: reports known vulnerabilities in the pinned dependencies without turning the check red, because a new
   # advisory against a third-party package must not make an unrelated change look broken. The findings are written
   # to the job summary and raised as a warning annotation; read them there.
