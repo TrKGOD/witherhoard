@@ -296,10 +296,16 @@ Added after the classes above were connected, and now the top of the list:
 | 12 | **A container-based benchmark against a real application** | Juice Shop, DVWA, crAPI and WebGoat all need a container runtime, which the environment this work was done in does not have. The purpose-built lab measures the oracles; it cannot estimate behaviour against framework routing, WAFs, authentication flows or multi-step state. This is the single largest gap in the benchmark. | M | open — blocked on a container runtime |
 | 13 | ~~**The two authorization oracles' identity labels are not bound to the evidence**~~ | **DONE.** Found by the resolver sweep and closed straight after it. The broker now records, in the vaulted request artifact, which identity the SHA-256-pinned manifest declared (`identity_label`) and a fingerprint of the credential *references* it used — names only, no secret value is read. Both authorization specs require the **request** artifact beside each response, and the resolver refuses a comparison unless each side's request and response come from one brokered execution, the two sides are different executions, the recorded identity equals the one the caller names, and the two sides' credential fingerprints differ. For function level it additionally asks the control plane which roles each recorded identity holds: the privileged side must hold the restricted role and the other side must not. Ten adversarial tests drive the manipulations that used to work, and removing any one check makes exactly one of them fail. | M | **closed** |
 
+| # | Gap | Why it was the bottleneck | Effort | State |
+|---|---|---|---|---|
+| 14 | ~~**The tool catalog had no caller**~~ | **DONE.** Raised by an external review of the project, which found the rich catalog "majoritariamente declarativo" and was right: `CATALOG`, `BrokeredCommandAdapter`, the seven parsers, `ProfilePolicy`, `ToolSelector` and `WorkerManager` were all real and all tested, and **nothing invoked them**. The registry was honest and inert. `core/tools/runner.py::CapabilityRunner` is the caller and `scripts/run_tool_capability.py` the guarded entrypoint (argv pinned by `hooks/command_guard.py`, like its two siblings). Because a catalogued tool is a subprocess that never passes through the HTTP broker, the runner enforces scope and `EgressPolicy` on the target itself and requires container isolation for anything touching the network — an operator attestation (`tool_egress_controls_attested`) that is necessary and never sufficient. Tool output stays DETECTED/CANDIDATE, never a finding. See `TOOL_CATALOG.md` §Invocation path. | M | **closed** |
+
 **Not recommended:** adding further tool-registry entries (amass, nmap, MobSF, BloodHound,
-Prowler, …) before #3–#4 and #9–#11. Seven adapters already exist that nothing can reach in a
-default install; more entries would increase the registry's apparent breadth without adding a
-single executable capability, which is the specific failure mode this audit exists to prevent.
+Prowler, …) before #3–#4 and #9–#11. Seven adapters exist and, as of #14, can now be reached
+— but only on a host with a container runtime and an attested egress ruleset, so in a default
+install they still run nothing; more entries would increase the registry's apparent breadth
+without adding a single executable capability, which is the specific failure mode this audit
+exists to prevent.
 The same objection applies to adding a ninth vulnerability class before #9: a new class reaches
 one more kind of bug in the one input location already covered, while #9 reaches every bug the
 eight existing classes already detect in four input locations they cannot currently see.

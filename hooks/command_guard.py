@@ -159,6 +159,32 @@ def safe_db_argument(value):
     return True
 
 
+#: A URL argument that is safe to put in a command STRING. This hook validates the command the
+#: way a shell will run it, so a value containing `$(...)`, a backtick, `|`, `;` or `&` is a
+#: command-substitution vector even though those characters are legal in a URL: the expansion
+#: happens before the script it is handed to ever sees the value. `startswith("https://")` was
+#: the whole check for `--target-url` and `--callback-url`, so both admitted `https://a$(id)`.
+#: One definition for every entrypoint that takes a URL, because three copies of a rule drift.
+_SAFE_URL = re.compile(r"https?://[A-Za-z0-9._:-]{1,253}(/[A-Za-z0-9._~:/?#%@!+,=-]{0,2000})?")
+
+
+def safe_url_argument(value, *, require_https=False):
+    """True if ``value`` is a URL this guard will allow inside a command string."""
+    text = str(value or "")
+    if require_https and not text.startswith("https://"):
+        return False
+    return _SAFE_URL.fullmatch(text) is not None
+
+
+# The capabilities and profile ceilings `scripts/run_tool_capability.py` accepts. Kept here as
+# well as in the script so the guard does not have to import it to validate a command.
+TOOL_CAPABILITIES = frozenset({
+    "subdomain_discovery", "asset_discovery", "dns_resolution", "http_probing",
+    "technology_fingerprinting", "crawling", "route_discovery", "content_discovery",
+    "parameter_discovery", "vulnerability_scanning", "xss_testing"})
+TOOL_PROFILES = frozenset({"passive", "safe", "active_controlled"})
+
+
 def active_http_args(argv):
     if len(argv) != 10 or argv[1] != "scripts/active_http.py":
         return None
@@ -173,6 +199,54 @@ def active_http_args(argv):
     return {"db": argv[3], "engagement_id": argv[5], "task_id": argv[7], "request_file": argv[9]}
 
 
+def run_tool_capability_args(argv):
+    """Exact argv for the tool-capability runner: fixed order, closed sets, bounded values.
+
+    The script itself decides nothing -- `core.tools.runner` holds the gate stack -- but the
+    guard still pins the shape, because a specialist reaching this entrypoint must not be able
+    to pass a capability, a profile or a wordlist path the operator never approved. The
+    capability and profile are closed sets here as well as in the script, so a typo cannot
+    become a run that selects nothing and reports success.
+    """
+    if len(argv) not in (12, 14, 16) or argv[1] != "scripts/run_tool_capability.py":
+        return None
+    if argv[2] != "--db" or not safe_db_argument(argv[3]):
+        return None
+    if argv[4] != "--engagement-id" or not argv[5]:
+        return None
+    if argv[6] != "--task-id" or not argv[7]:
+        return None
+    if argv[8] != "--capability" or argv[9] not in TOOL_CAPABILITIES:
+        return None
+    if argv[10] != "--target":
+        return None
+    target = argv[11]
+    # A bare hostname is allowed here (passive tools take a domain), so the scheme is
+    # optional -- but the character rule is the shared one either way.
+    probe = target if "://" in target else "https://" + target
+    if not safe_url_argument(probe):
+        return None
+    index = 12
+    seen = set()
+    while index + 1 < len(argv):
+        flag, value = argv[index], argv[index + 1]
+        if flag in seen:
+            return None
+        seen.add(flag)
+        if flag == "--max-profile":
+            if value not in TOOL_PROFILES:
+                return None
+        elif flag == "--wordlist":
+            # An operator-provided path, bounded like any other file argument and never a link.
+            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,1000}", value) or _is_link_like(value):
+                return None
+        else:
+            return None
+        index += 2
+    return {"db": argv[3], "engagement_id": argv[5], "task_id": argv[7],
+            "capability": argv[9], "target": target}
+
+
 def active_surface_args(argv):
     if len(argv) < 14 or argv[1] != "scripts/active_surface.py":
         return None
@@ -182,7 +256,7 @@ def active_surface_args(argv):
         return None
     if argv[6] != "--task-id" or not argv[7]:
         return None
-    if argv[8] != "--target-url" or not argv[9].startswith(("http://", "https://")):
+    if argv[8] != "--target-url" or not safe_url_argument(argv[9]):
         return None
     if argv[10] != "--max-pages" or not argv[11].isdigit() or not 1 <= int(argv[11]) <= 25:
         return None
@@ -256,7 +330,7 @@ def active_security_args(argv):
             return None
         if argv[8] != "--request-file" or not safe_request_manifest(argv[9]):
             return None
-        if argv[10] != "--callback-url" or not argv[11].startswith("https://"):
+        if argv[10] != "--callback-url" or not safe_url_argument(argv[11], require_https=True):
             return None
         if argv[12] != "--marker" or not re.fullmatch(r"[A-Za-z0-9._-]{8,96}", argv[13]):
             return None
@@ -470,6 +544,8 @@ def allowed_argv(argv):
         return active_surface_args(argv) is not None
     if script == "scripts/active_http.py":
         return active_http_args(argv) is not None
+    if script == "scripts/run_tool_capability.py":
+        return run_tool_capability_args(argv) is not None
     if script == "scripts/migrate.py":
         return argv == [argv[0], script, "--db", DB]
     if script == "scripts/knowledge_base.py":

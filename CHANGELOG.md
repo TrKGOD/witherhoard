@@ -1,6 +1,49 @@
 # Changelog
 
 ## Unreleased
+- **The tool catalog has a caller** (`core/tools/runner.py`, `scripts/run_tool_capability.py`,
+  `hooks/command_guard.py`). Raised by an external review, which called the registry
+  "majoritariamente declarativo". It was right, and more specifically than it put it: `CATALOG`'s
+  seven adapters, their seven real parsers, `ProfilePolicy`, `ToolSelector` and the
+  `WorkerManager` broker were all implemented and all tested, and **nothing in the product invoked
+  any of them** -- the one thing missing between a tested capability and a usable one.
+  `CapabilityRunner` is that caller; `scripts/run_tool_capability.py` is the guarded entrypoint
+  beside `active_surface.py` and `active_http.py`, with its argv pinned by the same hook.
+  - *Why it is a gate stack and not a wrapper.* A catalogued tool is a **subprocess**, and a
+    subprocess does its own networking: it never passes through `core/active_executor.py`, so none
+    of the scope resolution, DNS pinning or `EgressPolicy` checking that makes the HTTP broker
+    safe applies to it. So the runner re-applies them itself, before launching anything: the
+    target must be one of the engagement's declared assets by the broker's own `_scope_assets` /
+    `_application_match` / `_host_matches` rules, and **every** address it resolves to must pass
+    the same `EgressPolicy` -- which is what stops a public-looking name pointing a scanner at a
+    metadata service. Running a tool also needs its own test class (`tool-assisted-discovery`):
+    approving brokered read-only HTTP is not approving third-party binaries that open their own
+    connections, and an operator who did the first has not thereby done the second.
+  - *Isolation is required, and an attestation is not isolation.* Checking an argument cannot
+    bound where a process goes **next** -- a crawler follows links, a scanner loads templates.
+    `docs/ISOLATED_EXECUTION.md` already named the default-deny nftables ruleset a deployment
+    prerequisite "whenever a tool is allowed any network access", and
+    `WorkerManager(require_isolation=True)` already refused to fall back to an unsandboxed
+    subprocess; neither was reachable because nothing called them. A tool declaring
+    `network="egress_allowlist"` -- which is all seven -- now needs
+    `tool_egress_controls_attested` in the engagement rules, and that is **necessary and never
+    sufficient**: with the attestation present and no container runtime on the host, the tool is
+    still refused, with the reason, because ticking a box does not conjure a sandbox. On the
+    machine this was written on, that means the catalogued tools do not run, and the tests assert
+    exactly that rather than papering over it.
+  - Tool output remains DETECTED structure or a CANDIDATE lead through `normalize_tool_result`; a
+    test asserts a run creates no `findings` row. Confirmation stays the validation engine's job
+    on its own evidence (CLAUDE.md rules 7 and 9).
+- **A command-substitution gap in the hook's URL arguments** (`hooks/command_guard.py`). Found
+  while adding the third entrypoint, and pre-existing: `--target-url` (`active_surface.py`) and
+  `--callback-url` (`active_ssrf_probe.py` and siblings) were validated with
+  `startswith("https://")` and nothing else, so `https://a$(id)` passed the guard. The hook
+  validates the command as a **string** that a shell then runs, so `$(...)`, a backtick, `|`, `;`
+  or `&` in a URL argument is command substitution performed before the script is ever handed the
+  value -- legal URL characters, arbitrary execution at approval time. There is now one
+  `safe_url_argument` rule used by all three entrypoints, rather than three copies that could
+  drift; it only ever refuses more than before. A regression test drives every shell construct
+  through each validator, so a fourth entrypoint cannot be added without the check.
 - **The three remaining findings of that review, each with a test that fails without the fix**
   (`core/probes.py`, `core/planner/candidates.py`, `core/pipeline/executor.py`,
   `core/validation_engine/facts.py`, `scripts/run_discovery_benchmark.py`). None of the three
