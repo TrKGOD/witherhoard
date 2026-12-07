@@ -13,6 +13,46 @@ from `check_availability` until the operator installs it and it is proven in a l
 adapter is not an integration, and a scanner result is a **CANDIDATE**, never a confirmed
 finding.
 
+## Invocation path (`core/tools/runner.py`)
+
+For most of this catalog's life it had **no caller**. The adapters, the parsers, the profile
+policy, the deterministic selector and the worker broker were all real and all tested, and
+nothing in the product invoked any of them -- so the catalog's breadth bought no capability,
+which is the exact failure mode `CAPABILITY_AUDIT.md` exists to name. `CapabilityRunner` is
+that caller, and `scripts/run_tool_capability.py` is the guarded entrypoint beside
+`active_surface.py` and `active_http.py`.
+
+```bash
+python scripts/run_tool_capability.py --db .local/state.sqlite3 \
+    --engagement-id eng_x --task-id task_y \
+    --capability http_probing --target https://app.example.com
+```
+
+A catalogued tool is a **subprocess**, and a subprocess does its own networking: it never
+passes through `core/active_executor.py`, so none of the scope resolution, DNS pinning or
+`EgressPolicy` checking that makes the HTTP broker safe applies to it. The runner is therefore
+a gate stack, and each gate is a refusal with a named reason rather than a warning:
+
+| Gate | Refusal | Why it exists |
+|---|---|---|
+| Engagement approved | `engagement_execution_not_enabled`, `engagement_authorization_not_verified` | the same precondition every active path has |
+| Its own test class | `tool_execution_not_an_allowed_test_class` | approving brokered read-only HTTP is **not** approving third-party binaries that make their own connections, so `tool-assisted-discovery` is a separate decision |
+| Target in scope | `target_outside_engagement_assets` | the same `_scope_assets` / `_application_match` / `_host_matches` rules the broker applies |
+| Destination legal | `destination_denied:<category>` | the same `EgressPolicy`, over **every** resolved address, so a public-looking name cannot point a tool at a metadata service or a private range |
+| Egress contained | `egress_controls_not_attested` | checking an argument cannot bound where the process goes *next* -- a crawler follows links, a scanner loads templates |
+| Isolation present | `execution_refused` | `WorkerManager(require_isolation=True)` refuses to construct over the subprocess backend |
+
+The last two are worth reading together. `ISOLATED_EXECUTION.md` already names the default-deny
+nftables ruleset a deployment prerequisite *whenever a tool is allowed any network access*.
+The framework cannot verify a host firewall from inside a process, so the operator attests to
+it once per engagement with `tool_egress_controls_attested`. That attestation is **necessary and
+never sufficient**: with it present and no container runtime on the host, a network tool is
+still refused, because ticking a box does not conjure a sandbox. Every tool in the default
+catalog declares `egress_allowlist`, so this governs all seven of them.
+
+Output is still never a finding: `normalize_tool_result` records DETECTED structure or a
+CANDIDATE lead, and confirmation remains the validation engine's job on its own evidence.
+
 ## Initial catalog (`core/tools/catalog.py`)
 
 | Tool | Category | Profile | Capabilities | Parser | Status |

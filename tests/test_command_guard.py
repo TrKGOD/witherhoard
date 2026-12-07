@@ -8,7 +8,12 @@ from pathlib import Path
 from contextlib import closing, redirect_stdout
 from unittest.mock import patch
 
-from hooks.command_guard import KB_ALLOWED_SUBCOMMANDS, active_surface_args, active_security_args, git_args, passive_framing_args, allowed_argv, main, orchestrator_args, qa_args, safe_local_json, safe_db_argument
+from hooks.command_guard import (KB_ALLOWED_SUBCOMMANDS, TOOL_CAPABILITIES, TOOL_PROFILES,
+                                 active_surface_args, active_security_args, git_args,
+                                 passive_framing_args, allowed_argv, main,
+                                 orchestrator_args, qa_args, run_tool_capability_args,
+                                 safe_url_argument,
+                                 safe_local_json, safe_db_argument)
 
 
 class CommandGuardTests(unittest.TestCase):
@@ -159,6 +164,141 @@ class CommandGuardTests(unittest.TestCase):
         cli = {node.args[0].value for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'add_parser' and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)}
         self.assertEqual(KB_ALLOWED_SUBCOMMANDS, cli.intersection(KB_ALLOWED_SUBCOMMANDS))
         self.assertTrue(allowed_argv(['python3', 'scripts/knowledge_base.py', '--db', '.local/knowledge-base.sqlite3', 'show', '--document-id', 'KB-' + 'A'*16]))
+
+
+class ToolCapabilityCommandTests(unittest.TestCase):
+    """The third guarded entrypoint. A specialist reaching it still never reaches a binary.
+
+    `scripts/run_tool_capability.py` makes the tool catalog callable, so its argv is pinned the
+    same way `active_surface.py` and `active_http.py` are: fixed order, closed sets, bounded
+    values, no unknown flags.
+    """
+
+    def _argv(self, *extra):
+        return ["python", "scripts/run_tool_capability.py", "--db", ".local/state.sqlite3",
+                "--engagement-id", "eng_1", "--task-id", "task_1",
+                "--capability", "http_probing", "--target", "https://app.example.com/x",
+                *extra]
+
+    def _allowed(self, argv):
+        with patch("hooks.command_guard.DB", ".local/state.sqlite3"):
+            return allowed_argv(argv)
+
+    def test_the_documented_form_is_allowed(self):
+        self.assertTrue(self._allowed(self._argv()))
+        self.assertTrue(self._allowed(self._argv("--max-profile", "safe")))
+
+    def test_a_capability_outside_the_closed_set_is_refused(self):
+        argv = self._argv()
+        argv[9] = "shell_access"
+        self.assertFalse(self._allowed(argv))
+
+    def test_a_restricted_profile_cannot_be_requested(self):
+        """RESTRICTED is never auto-selected, so it is not even spellable here."""
+        self.assertFalse(self._allowed(self._argv("--max-profile", "restricted")))
+        self.assertNotIn("restricted", TOOL_PROFILES)
+
+    def test_a_target_carrying_shell_metacharacters_is_refused(self):
+        for target in ("https://a;rm -rf /", "https://a$(id)", "https://a`id`",
+                       "https://a|nc 1 1", "https://a" + chr(10) + "b"):
+            argv = self._argv()
+            argv[11] = target
+            with self.subTest(target=target):
+                self.assertFalse(self._allowed(argv))
+
+    def test_unknown_and_duplicated_flags_are_refused(self):
+        self.assertFalse(self._allowed(self._argv("--rce", "1")))
+        self.assertFalse(self._allowed(self._argv("--max-profile", "safe",
+                                                  "--max-profile", "passive")))
+
+    def test_a_wordlist_outside_the_bounded_shape_is_refused(self):
+        self.assertTrue(self._allowed(self._argv("--wordlist", "wordlists/common.txt")))
+        for value in ("../../etc/passwd;id",
+                      "C:" + chr(92) + "Windows" + chr(92) + "win.ini",
+                      "list$(id).txt"):
+            with self.subTest(value=value):
+                self.assertFalse(self._allowed(self._argv("--wordlist", value)))
+
+    def test_the_guard_and_the_script_agree_on_the_closed_sets(self):
+        """Two copies of one rule drift. Three of the last review's findings were exactly that.
+
+        The guard cannot import the script to validate a command, so it holds its own copy of
+        the capability and profile sets. This reads the script's AST and requires equality, so
+        the copies cannot disagree without failing here.
+        """
+        source = (Path(__file__).resolve().parents[1] / "scripts"
+                  / "run_tool_capability.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        literals = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1                     and isinstance(node.targets[0], ast.Name)                     and node.targets[0].id in ("CAPABILITIES", "PROFILES"):
+                literals[node.targets[0].id] = {
+                    element.value for element in node.value.elts
+                    if isinstance(element, ast.Constant)}
+        self.assertEqual(literals["CAPABILITIES"], set(TOOL_CAPABILITIES))
+        self.assertEqual(literals["PROFILES"], set(TOOL_PROFILES))
+
+    def test_the_capabilities_are_ones_the_catalog_actually_declares(self):
+        """A capability no tool offers would be a run that selects nothing and exits 0."""
+        from core.tools.catalog import build_default_catalog
+        declared = set()
+        for tool in build_default_catalog().list():
+            declared.update(tool.capabilities)
+        self.assertEqual(set(TOOL_CAPABILITIES) - declared, set(),
+                         "every allowlisted capability must be offered by a catalogued tool")
+
+
+class UrlArgumentGuardTests(unittest.TestCase):
+    """This hook validates a command STRING, so a URL argument is a shell-expansion surface.
+
+    `--target-url` and `--callback-url` were checked with `startswith` alone, which admitted
+    `https://a$(id)`: legal URL characters, and command substitution that bash performs before
+    the script is handed the value. The rule is now one function used by every entrypoint that
+    takes a URL, so a fourth cannot be added without it.
+    """
+
+    SHELL = ("$(id)", chr(96) + "id" + chr(96), "|nc 1 1", ";id", "&id", "&&id")
+
+    def test_a_url_carrying_a_shell_construct_is_refused(self):
+        for suffix in self.SHELL:
+            with self.subTest(suffix=suffix):
+                self.assertFalse(safe_url_argument("https://app.example.com/" + suffix))
+                self.assertFalse(safe_url_argument("https://app" + suffix + ".example.com"))
+
+    def test_ordinary_urls_are_still_accepted(self):
+        for url in ("https://app.example.com", "https://app.example.com/",
+                    "http://127.0.0.1:8080/a/b", "https://app.example.com/a?x=1,2#f",
+                    "https://sub.domain.example.com/path/to~file.json"):
+            with self.subTest(url=url):
+                self.assertTrue(safe_url_argument(url))
+
+    def test_https_can_be_required(self):
+        self.assertTrue(safe_url_argument("https://cb.example.com", require_https=True))
+        self.assertFalse(safe_url_argument("http://cb.example.com", require_https=True))
+
+    def test_every_entrypoint_taking_a_url_refuses_a_shell_construct(self):
+        """The regression test for the gap itself, driven through the validators, not the helper."""
+        with patch("hooks.command_guard.DB", ".local/state.sqlite3"):
+            surface = ["python", "scripts/active_surface.py", "--db", ".local/state.sqlite3",
+                       "--engagement-id", "e", "--task-id", "t",
+                       "--target-url", "https://app.local/", "--max-pages", "5",
+                       "--max-depth", "1"]
+            self.assertTrue(allowed_argv(surface), "the legitimate form must still pass")
+            for suffix in self.SHELL:
+                argv = list(surface)
+                argv[9] = "https://app.local/" + suffix
+                with self.subTest(entrypoint="active_surface.py", suffix=suffix):
+                    self.assertFalse(allowed_argv(argv))
+
+            tool = ["python", "scripts/run_tool_capability.py", "--db", ".local/state.sqlite3",
+                    "--engagement-id", "e", "--task-id", "t",
+                    "--capability", "http_probing", "--target", "https://app.local/"]
+            self.assertTrue(allowed_argv(tool))
+            for suffix in self.SHELL:
+                argv = list(tool)
+                argv[11] = "https://app.local/" + suffix
+                with self.subTest(entrypoint="run_tool_capability.py", suffix=suffix):
+                    self.assertFalse(allowed_argv(argv))
 
 
 class RepositoryQaCommandTests(unittest.TestCase):

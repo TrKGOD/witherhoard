@@ -133,6 +133,11 @@ labelled containers are swept. A timed-out tool is a classified failure in the l
   side channels, rootless runtimes without cgroup delegation (limits silently not applied — the
   integration test exists to catch this) and the host's DNS/egress policy all remain the
   operator's responsibility.
+- The operator attests to having applied it with `tool_egress_controls_attested: true` in the
+  engagement rules. `core/tools/runner.py` refuses to run any tool declaring
+  `network="egress_allowlist"` without that attestation, and -- because an attestation is
+  not a sandbox -- still refuses when no container backend is present. Both refusals are
+  reported with their reason rather than degrading to an unsandboxed subprocess.
 - `render_egress_firewall()` produces a default-deny nftables ruleset; it has not been applied to
   a real host.
 - In production the image is whatever the operator configures: a tag unless they require a digest
