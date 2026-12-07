@@ -40,10 +40,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.active_executor import _application_match, _host_matches, _ip_in_scope
+from core.evidence import EvidenceError, EvidenceVault
 from core.netpolicy import DestinationDenied, EgressPolicy, resolve_all
 from core.orchestration import _scope_assets
 from core.redaction import redact
 from core.tools.catalog import adapter_for, build_default_catalog
+from core.tools.environments import (ContainerImageEnvironment, ExecutionEnvironments,
+                                     touches_network)
 from core.tools.observations import ObservationStore, normalize_tool_result
 from core.tools.profiles import PASSIVE, ProfilePolicy
 from core.tools.selection import CapabilityRequest, ToolSelector
@@ -97,7 +100,7 @@ class CapabilityRunner:
     AGENT = "tool-execution-runner"
 
     def __init__(self, workflow, engagement_id: str, *, project_root=None, registry=None,
-                 backend=None, audit=None, worker_manager=None):
+                 backend=None, audit=None, worker_manager=None, vault=None):
         self.workflow = workflow
         self.engagement_id = engagement_id
         self.store = workflow.store
@@ -112,32 +115,43 @@ class CapabilityRunner:
         self.rules = json.loads(row["rules_json"])
         self.registry = registry or build_default_catalog()
         self.policy = ProfilePolicy(self.rules)
-        self.selector = ToolSelector(self.registry, self.policy)
-        self.observations = ObservationStore(self.store.connection, engagement_id)
         self._backend = backend
         self._worker_manager = worker_manager
+        self.environments = self._build_environments()
+        self.selector = ToolSelector(self.registry, self.policy, environments=self.environments)
+        self.observations = ObservationStore(self.store.connection, engagement_id)
+        #: A worker's directory is deleted when it is torn down, and a worker must be torn
+        #: down or its engagement runs out of slots. The output therefore has to leave the
+        #: worker before the worker does: the vault is where the rest of the framework
+        #: keeps artifacts, hashed and owned by the engagement.
+        self.vault = vault if vault is not None else EvidenceVault(self.store, self.project_root)
         #: One manager per isolation requirement, built on first use. A tool needing the network
         #: gets a manager that refuses to exist without a container backend.
         self._managers: dict = {}
 
-    # -- gates -----------------------------------------------------------------------------
-    @staticmethod
-    def _touches_network(definition) -> bool:
-        """Whether this tool gets network access, from EITHER field that can grant it.
+    def _build_environments(self) -> ExecutionEnvironments:
+        """Which machine to ask about each tool's binary.
 
-        Two fields can say so and they are not the same object: `ToolDefinition.network` is the
-        catalog's declaration, and `ToolSpec.network` is what `WorkerManager` actually hands the
-        backend (`backend.run(..., network=spec.network)`). Reading only the first made a
-        mismatched registration fail *open*: a definition saying "none" over a spec saying
-        "egress_allowlist" skipped the attestation and the container requirement, ran on
-        `SubprocessWorkerBackend` -- which takes the network argument and ignores it
-        (`network_enforced=False`) -- and so got unbounded host network access from a typo. The
-        gate therefore takes the stricter of the two, and a disagreement can only ever over-
-        constrain.
+        A containerized tool's binary has to be in the worker image; asking the orchestrator's
+        PATH about it was audit gap #15 -- a confident answer to a question nobody asked. The
+        image is asked only through a backend that really isolates: a subprocess backend
+        answering a probe would just be the host's answer wearing an image label, which is the
+        same defect with better manners, so it is refused the role.
         """
-        declared = getattr(definition, "network", "none")
-        spec = getattr(getattr(definition, "spec", None), "network", "none")
-        return declared != "none" or spec != "none"
+        backend = self._backend
+        if backend is None:
+            backend = getattr(self._worker_manager, "backend", None)
+        if getattr(backend, "isolation", None) != "container":
+            return ExecutionEnvironments()
+        return ExecutionEnvironments(image=ContainerImageEnvironment(
+            backend, workdir=self.project_root / ".local" / "tool-probes",
+            audit=lambda event, details: self.audit(event, details)))
+
+    # -- gates -----------------------------------------------------------------------------
+    #: The stricter-of-two network rule, shared with `core.tools.environments` because the
+    #: same question decides two things: whether this tool must be contained, and therefore
+    #: which machine has to hold its binary. Kept as a method so the gate reads as one.
+    _touches_network = staticmethod(touches_network)
 
     def _engagement_gate(self) -> str | None:
         """Why no tool may run for this engagement at all, or None.
@@ -263,6 +277,32 @@ class CapabilityRunner:
                     + definition.tool_id + "; refusing to invent one")
         return params
 
+    def _vault_artifact(self, worker, definition, result, *, task_id) -> dict:
+        """Move the tool's output out of the worker and into the evidence vault.
+
+        Returns what the run should report about it, including why not when the capture failed:
+        evidence that quietly did not persist is worse than evidence that says it did not.
+        """
+        if not result.artifact:
+            return {"evidence": None, "evidence_error": "the tool produced no artifact"}
+        source = Path(worker.workdir) / result.artifact
+        try:
+            payload = source.read_bytes()
+        except OSError as exc:
+            return {"evidence": None, "evidence_error": "artifact unreadable: " + str(exc)[:120]}
+        if not payload:
+            # The vault refuses empty artifacts, and a tool that printed nothing is a result.
+            return {"evidence": None, "evidence_error": "the tool produced no output"}
+        try:
+            stored = self.vault.capture(
+                self.engagement_id, "tool_output", result.artifact, payload,
+                captured_by=self.AGENT, redacted=False, task_id=task_id)
+        except (EvidenceError, OSError) as exc:
+            return {"evidence": None, "evidence_error": "capture failed: " + redact(str(exc))[:120]}
+        return {"evidence": {"evidence_id": stored["evidence_id"],
+                             "sha256": stored["sha256"],
+                             "size_bytes": stored["size_bytes"]}}
+
     def run(self, capability: str, *, target: str, task_id: str, vulnerability_class=None,
             max_profile=None, wordlist: str | None = None, operator_approved: bool = False,
             covered_capabilities=()) -> dict:
@@ -304,6 +344,7 @@ class CapabilityRunner:
                 run.detail = {"error": redact(str(exc))[:200]}
                 runs.append(run)
                 continue
+            manager = worker = None
             try:
                 manager = self._manager(definition)
                 worker = manager.provision(self.engagement_id, task_id)
@@ -311,22 +352,30 @@ class CapabilityRunner:
                     manager, worker, definition, params,
                     allowed_tools=[definition.spec.tool_id], policy=self.policy,
                     auto_selected=not operator_approved, operator_approved=operator_approved)
+                captured = self._vault_artifact(worker, definition, result, task_id=task_id)
             except (WorkerError, RuntimeError, OSError) as exc:
                 run.reason = "execution_refused"
                 run.detail = {"error": redact(str(exc))[:200]}
                 runs.append(run)
                 continue
+            finally:
+                # A worker that is never torn down holds one of the engagement's two slots for
+                # the life of the process: the third run used to be refused for good. Teardown
+                # also deletes the workdir, which is why the artifact was vaulted just above.
+                if manager is not None and worker is not None:
+                    try:
+                        manager.teardown(worker)
+                    except Exception as exc:                     # never mask the tool's result
+                        self.audit("tools.worker_teardown_failed",
+                                   {"worker_id": getattr(worker, "worker_id", None),
+                                    "error": redact(str(exc))[:200]})
             run.ran = True
             run.exit_status = result.exit_status
             run.artifact = result.artifact
             run.observation_ids = normalize_tool_result(
                 self.observations, definition, result, task_id=task_id, asset=target)
             run.detail = {"timed_out": result.timed_out, "truncated": result.truncated,
-                          "observations": len(run.observation_ids)}
-            if result.artifact:
-                # The broker names the artifact but writes it inside *this worker's* directory,
-                # so the name alone does not locate it. Report the path an operator can open.
-                run.detail["artifact_path"] = str(Path(worker.workdir) / result.artifact)
+                          "observations": len(run.observation_ids), **captured}
             self.audit("tools.run_completed", {
                 "tool_id": definition.tool_id, "profile": definition.execution_profile,
                 "capability": capability, "task_id": task_id,

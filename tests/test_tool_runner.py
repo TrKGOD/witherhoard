@@ -62,6 +62,12 @@ class RunnerBase(unittest.TestCase):
         except Exception:
             pass
 
+    def vaulted(self, evidence_id) -> str:
+        """The vault's copy of a run's output, read back the way any consumer would."""
+        from core.evidence import EvidenceVault
+        payload = EvidenceVault(self.store, self.root).read(evidence_id)
+        return payload.decode("utf-8", "replace") if isinstance(payload, bytes) else str(payload)
+
     def runner(self, *, scope=None, rules=None, registry=None, worker_manager=None,
                backend=None):
         """A runner over one engagement. `workflow` is a stub of exactly what it reads."""
@@ -292,13 +298,24 @@ FAKE_DOCKER = """#!%(python)s
 import json, sys
 LOG = %(log)s
 OUT = %(out)s
+PRESENT = %(present)s
+args = sys.argv[1:]
 with open(LOG, "a", encoding="utf-8") as handle:
-    handle.write(json.dumps(sys.argv[1:]) + chr(10))
-command = sys.argv[1] if len(sys.argv) > 1 else ""
+    handle.write(json.dumps(args) + chr(10))
+command = args[0] if args else ""
 if command == "version":
     print("27.0.1")
 elif command == "run":
-    sys.stdout.write(OUT + chr(10))
+    # A presence probe is the only run whose argv contains "which"; the tool's own argv never
+    # does. The fake answers for the IMAGE, which is the question the registry now asks.
+    if "which" in args:
+        wanted = args[args.index("which") + 1]
+        if wanted in PRESENT:
+            print("/usr/local/bin/" + wanted)
+        else:
+            sys.exit(1)
+    else:
+        sys.stdout.write(OUT + chr(10))
 elif command == "image":
     print("[]")
 elif command == "ps":
@@ -327,12 +344,20 @@ class ContainerizedRunTests(RunnerBase):
 
     EGRESS_NET = "wh-egress-under-test"
 
+    #: What the fake image has on its PATH. The point of gap #15 is that this, and not the
+    #: orchestrator's PATH, is what decides whether a containerized tool can run.
+    IMAGE_TOOLS = ("httpx",)
+
     def setUp(self):
         super().setUp()
         self.log = self.root / "docker-calls.log"
+        self.write_fake(self.IMAGE_TOOLS)
+
+    def write_fake(self, present):
         fake = self.root / "docker"
         fake.write_text(FAKE_DOCKER % {"python": PY, "log": json.dumps(str(self.log)),
-                                       "out": json.dumps(HTTPX_LINE)}, encoding="utf-8")
+                                       "out": json.dumps(HTTPX_LINE),
+                                       "present": json.dumps(list(present))}, encoding="utf-8")
         self.docker = finalize_fake_cli(fake)
 
     def calls(self):
@@ -341,32 +366,34 @@ class ContainerizedRunTests(RunnerBase):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
 
+    def runs(self):
+        return [call for call in self.calls() if call and call[0] == "run"]
+
+    def probes(self):
+        """Presence probes: `which <binary>`, which is how the image is asked about a tool."""
+        return [call for call in self.runs() if "which" in call]
+
+    def tool_runs(self):
+        return [call for call in self.runs() if "which" not in call]
+
     def docker_run(self):
-        """The one ``docker run`` argv, asserted to be the only one."""
-        runs = [call for call in self.calls() if call and call[0] == "run"]
-        self.assertEqual(len(runs), 1, "exactly one container should have been started")
+        """The one container that ran the tool, asserted to be the only one."""
+        runs = self.tool_runs()
+        self.assertEqual(len(runs), 1, "exactly one tool container should have been started")
         return runs[0]
 
     def backend(self, **kwargs):
         kwargs.setdefault("egress_network", self.EGRESS_NET)
-        return ContainerWorkerBackend("witherhoard/tool@" + DIGEST, docker_bin=self.docker,
-                                      **kwargs)
+        kwargs.setdefault("docker_bin", self.docker)
+        return ContainerWorkerBackend("witherhoard/tool@" + DIGEST, **kwargs)
 
     def catalog_runner(self, *, backend=None, rules=None):
-        """A runner over the REAL default catalog, with httpx reported as present.
+        """A runner over the REAL default catalog, with httpx present **in the image**.
 
-        `availability_report` asks `shutil.which` on the *host*, so the binary has to look
-        installed for the selector to pick it; everything after that is the real code path.
-        The stand-in is an executable that exists, because the report also checks `os.access`.
+        Nothing is patched to arrange that. The registry asks the image, the image is the fake
+        docker, and `IMAGE_TOOLS` is its inventory -- so the fixture answers the question gap
+        #15 says is the right one, and the whole path from selection to parsing is the real one.
         """
-        real_which = shutil.which
-
-        def which(name):
-            return PY if name == "httpx" else real_which(name)
-
-        self._which = patch("core.tools.registry.shutil.which", side_effect=which)
-        self._which.start()
-        self.addCleanup(self._which.stop)
         return self.runner(registry=build_default_catalog(), rules=rules,
                            backend=backend if backend is not None else self.backend())
 
@@ -380,11 +407,12 @@ class ContainerizedRunTests(RunnerBase):
         run = result["runs"][0]
         self.assertEqual(run["exit_status"], 0)
         self.assertEqual(run["reason"], None)
-        # The broker returns the artifact's bare name and writes it into this worker's own
-        # directory, so the name alone does not locate it: the run reports the resolved path.
-        captured = Path(run["detail"]["artifact_path"])
-        self.assertTrue(captured.is_file(), str(captured))
-        self.assertIn("nginx", captured.read_text(encoding="utf-8"))
+        # The worker is torn down after every run -- its directory, and the artifact in it,
+        # are gone. The output has to have left for the vault before that, with a digest.
+        evidence = run["detail"]["evidence"]
+        self.assertTrue(evidence and evidence["evidence_id"], run["detail"])
+        self.assertEqual(len(evidence["sha256"]), 64)
+        self.assertIn("nginx", self.vaulted(evidence["evidence_id"]))
 
         rows = self.store.connection.execute(
             "SELECT observation_type,disposition,asset_reference,data_json FROM "
@@ -439,8 +467,9 @@ class ContainerizedRunTests(RunnerBase):
         self.assertFalse(run["ran"])
         self.assertEqual(run["reason"], "execution_refused")
         self.assertIn("egress network", run["detail"]["error"])
-        self.assertEqual([call for call in self.calls() if call and call[0] == "run"], [],
-                         "nothing may be started when the network cannot be contained")
+        self.assertEqual(self.tool_runs(), [],
+                         "no tool may be started when the network cannot be contained")
+        self.assertTrue(self.probes(), "the presence probe itself needs no egress and still ran")
 
     def test_a_mismatched_registration_cannot_escape_the_isolation_gate(self):
         """`ToolDefinition.network` and `ToolSpec.network` are two fields, and one of them wins.
@@ -466,6 +495,107 @@ class ContainerizedRunTests(RunnerBase):
         self.assertEqual([r["reason"] for r in result["runs"]],
                          ["egress_controls_not_attested:" + EGRESS_ATTESTATION],
                          "the spec's network access must be gated like any other")
+
+    def test_every_run_releases_its_worker_and_keeps_its_evidence(self):
+        """Two runs used to be the lifetime maximum for an engagement.
+
+        `run` provisioned a worker per tool and never tore it down, so after
+        `max_active_workers_per_engagement` (2) every further run was refused for good with
+        "Per-engagement active worker limit reached" -- the feature worked twice. Tearing the
+        worker down deletes its directory, so the two halves of this are one fix: the output
+        must reach the vault before the worker goes.
+        """
+        runner = self.catalog_runner()
+        evidence = []
+        for index in range(4):
+            result = runner.run("http_probing", target="http://127.0.0.1",
+                                task_id="t" + str(index))
+            run = result["runs"][0]
+            self.assertTrue(run["ran"], (index, run))
+            evidence.append(run["detail"]["evidence"]["evidence_id"])
+
+        self.assertEqual(len(set(evidence)), 4, "each run's output is its own evidence")
+        for evidence_id in evidence:
+            self.assertIn("nginx", self.vaulted(evidence_id),
+                          "the artifact outlives the worker that produced it")
+        held = self.store.connection.execute(
+            "SELECT COUNT(*) FROM worker_executions WHERE engagement_id=? "
+            "AND status IN ('provisioned','running')", ("eng",)).fetchone()[0]
+        self.assertEqual(held, 0, "no worker may still hold a slot once its run has finished")
+
+    # -- gap #15: availability is a question about the machine that will run the tool ------
+    def test_the_image_is_asked_about_a_containerized_tool_not_the_host(self):
+        """The probe runs `which` on the image, with no network, before anything is selected."""
+        self.catalog_runner().run("http_probing", target="http://127.0.0.1", task_id="t1")
+        probes = self.probes()
+        self.assertEqual(len(probes), 1, probes)
+        argv = probes[0]
+        image_at = next(i for i, token in enumerate(argv) if token.startswith("witherhoard/tool@"))
+        self.assertEqual(argv[image_at + 1:], ["which", "httpx"])
+        self.assertEqual(argv[argv.index("--network") + 1], "none",
+                         "asking what is on a filesystem must not need the network")
+
+    def test_a_tool_absent_from_the_image_is_rejected_and_says_where_it_looked(self):
+        """The case that used to be a false positive: installed on the host, not in the image."""
+        self.write_fake(present=())            # the image has nothing
+        result = self.catalog_runner().run("http_probing", target="http://127.0.0.1",
+                                           task_id="t1")
+        self.assertEqual(result["ran"], [])
+        self.assertEqual(self.tool_runs(), [], "a tool that is not in the image must not start")
+        rejected = {entry["tool_id"]: entry for entry in result["rejected"]}
+        self.assertIn("httpx", rejected)
+        self.assertEqual(rejected["httpx"]["reason"], "requires_operator_configuration")
+        self.assertIn("image:witherhoard/tool@", rejected["httpx"]["looked_in"])
+        self.assertIn("image's PATH", rejected["httpx"]["detail"])
+        self.assertEqual(rejected["httpx"]["presence"], "absent")
+
+    def test_a_probe_that_cannot_run_is_undetermined_rather_than_absent(self):
+        """"Your image lacks httpx" and "I could not look" are different operator problems."""
+        broken = self.root / "no-such-docker"
+        result = self.catalog_runner(backend=self.backend(docker_bin=str(broken))).run(
+            "http_probing", target="http://127.0.0.1", task_id="t1")
+        rejected = {entry["tool_id"]: entry for entry in result["rejected"]}
+        self.assertEqual(rejected["httpx"]["reason"], "requires_operator_configuration")
+        self.assertEqual(rejected["httpx"]["presence"], "indeterminate",
+                         "an undetermined probe must be reported as such, not as an absence")
+        self.assertIn("ContainerRuntimeUnavailable", rejected["httpx"]["detail"])
+
+    def test_the_image_is_probed_once_per_binary_however_often_it_is_asked(self):
+        """A container per selection per tool would be a silly price for a cached fact."""
+        runner = self.catalog_runner()
+        for index in range(3):
+            runner.run("http_probing", target="http://127.0.0.1", task_id="t" + str(index))
+        self.assertEqual(len(self.probes()), 1, "the answer is cached for the runner's lifetime")
+        self.assertEqual(len(self.tool_runs()), 3)
+
+    def test_a_local_tool_is_still_asked_of_the_host(self):
+        """`network="none"` runs in the orchestrator's own process tree, so the host decides."""
+        registry = ToolRegistry()
+        registry.register(ToolDefinition(
+            tool_id="local-bin", name="local", category="recon", version="x",
+            spec=ToolSpec("local-bin", "x", "x", "x", command=(PY, "-c", "print('x')"),
+                          timeout_seconds=15, max_output_bytes=10000),
+            capabilities=("http_probing",), execution_profile=SAFE,
+            binary="definitely-not-installed-xyz", network="none", parser="httpx",
+            status="lab_tested"))
+        runner = self.runner(registry=registry, backend=self.backend())
+        report = registry.availability_report(
+            "local-bin", environment=runner.environments.for_tool(registry.get("local-bin")))
+        self.assertEqual(report["environment"]["kind"], "host")
+        self.assertEqual(report["state"], "requires_operator_configuration")
+        self.assertEqual(self.probes(), [], "a local tool's binary is not an image question")
+
+    def test_a_subprocess_backend_is_not_allowed_to_answer_for_the_image(self):
+        """It would be the host's answer wearing an image label: the same defect, politer."""
+        from core.workers import SubprocessWorkerBackend
+        runner = self.runner(registry=build_default_catalog(),
+                             backend=SubprocessWorkerBackend())
+        environment = runner.environments.for_tool(self.registry_httpx())
+        self.assertEqual(environment.label, "image:not-configured")
+        self.assertIn("no container backend", environment.locate("httpx").detail)
+
+    def registry_httpx(self):
+        return build_default_catalog().get("httpx")
 
     def test_a_tool_local_in_both_fields_still_needs_no_container(self):
         """The stricter-of-two rule must not over-constrain a genuinely local tool."""

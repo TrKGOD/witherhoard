@@ -41,6 +41,7 @@ a gate stack, and each gate is a refusal with a named reason rather than a warni
 | Destination legal | `destination_denied:<category>` | the same `EgressPolicy`, over **every** resolved address, so a public-looking name cannot point a tool at a metadata service or a private range |
 | Egress contained | `egress_controls_not_attested` | checking an argument cannot bound where the process goes *next* -- a crawler follows links, a scanner loads templates |
 | Isolation present | `execution_refused` | `WorkerManager(require_isolation=True)` refuses to construct over the subprocess backend |
+| Binary present **in the image** | `requires_operator_configuration`, with `presence` = `absent` or `indeterminate` | a containerized tool runs out of the operator-built image, so that is where its binary has to be; asking the orchestrator's PATH was gap #15 |
 
 The last two are worth reading together. `ISOLATED_EXECUTION.md` already names the default-deny
 nftables ruleset a deployment prerequisite *whenever a tool is allowed any network access*.
@@ -52,6 +53,26 @@ catalog declares `egress_allowlist`, so this governs all seven of them.
 
 Output is still never a finding: `normalize_tool_result` records DETECTED structure or a
 CANDIDATE lead, and confirmation remains the validation engine's job on its own evidence.
+
+### Where a tool's binary has to be
+
+`core/tools/environments.py` answers that, because the registry used to answer it wrongly:
+`availability_report` called `shutil.which` on the **orchestrator host** for every tool,
+while a tool declaring `egress_allowlist` executes inside the worker image, whose only
+path onto the host is a read-only `/evidence` mount. `ContainerImageEnvironment` asks the
+image instead -- `which <binary>` in a container on it, `network="none"`, cached per binary
+and not persisted -- and `HostEnvironment` still answers for a `network="none"` tool, which
+really does run in the orchestrator's own process tree. Three answers, not two: `present`,
+`absent`, and `indeterminate` for when the probe could not run at all, reported as such
+rather than folded into an absence.
+
+### What happens to the output
+
+A worker is torn down after every run -- it must be, or the engagement runs out of worker
+slots -- and teardown deletes its directory. So the tool's output is captured into the
+`EvidenceVault` first, and the run reports an `evidence_id` and a SHA-256 rather than a
+filename inside a directory that is about to disappear. A capture that fails is reported
+in the run, not swallowed.
 
 ### Where each layer is proven
 
@@ -66,8 +87,15 @@ tested and its success path untested anywhere: the CI job that owns a real runti
 the backend's own tests. The gated module provisions a `docker network create --internal`
 network -- no route off the host -- and a target container serving one known body on it, so
 the tool fetches a real address by IP, the engagement scope is the one thing admitting it,
-and no packet can leave. Note what is still *not* covered: no real third-party scanner has
-been run, because the binaries live in an operator-built image (see `CAPABILITY_AUDIT.md` #15).
+and no packet can leave. The same job verifies the image probe against the real busybox
+image: one tool's binary is in it and another's is not, and each answer is attributed to
+the image it came from.
+
+Note what is still *not* covered: **no real third-party scanner has been run** in a
+container anywhere. The tools exercised are busybox applets, because the image a catalogued
+tool needs is the operator's to build and this repository ships none. What is proven is the
+framework's path -- gates, container, argv, parser, observation, evidence -- not httpx's or
+nuclei's behaviour.
 
 ## Initial catalog (`core/tools/catalog.py`)
 
