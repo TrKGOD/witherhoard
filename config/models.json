@@ -1,5 +1,14 @@
 {
+  "default_provider": "claude-code-cli",
   "default": "inherit",
   "routing_enabled": false,
-  "policy": "Use the runtime default until benchmark data justifies explicit routing."
+  "policy": "Use the runtime default until benchmark data justifies explicit routing.",
+  "providers": {
+    "claude-code-cli": {
+      "binary": "claude",
+      "default_model": null
+    }
+  },
+  "agents": {},
+  "note": "Per-agent entries may set 'provider', 'model' and 'model_by_complexity'. Only providers implemented in core/providers/registry.py may be named; an unknown name is a configuration error, never a silent fallback."
 }
