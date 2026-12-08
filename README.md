@@ -225,6 +225,32 @@ python scripts/run_orchestrator.py --db .local/state.sqlite3 --engagement-id ENG
 
 In active mode, the planner receives only sanitized manifest metadata and their SHA-256 pins; it cannot read credentials or execute requests. Python validates each manifest against engagement and task scope before dispatch.
 
+## Parallel multi-agent orchestration
+
+The sequential dispatcher above is unchanged and remains the default. An engagement can instead be driven by the adaptive orchestrator, which runs genuinely independent specialists at the same time under the engagement's own limits:
+
+```bash
+python scripts/run_orchestrator.py --db .local/state.sqlite3 --engagement-id ENG-ID --model MODEL_NAME --adaptive --max-workers 4 --max-cycles 4
+```
+
+Each cycle observes real state (task statuses, the discovery bus, assets without coverage, open versus refuted hypotheses, budget, blockers), reprioritises queued work from what is now known, executes one dependency layer concurrently, then evaluates whether to continue. Specialists publish endpoints, parameters, technologies, auth contexts and hypotheses to a shared bus and receive their peers' discoveries as task context; they may propose follow-up work, which the Orchestrator adjudicates deterministically. Interrupted engagements resume with `--recover`, which reconciles sessions, executions and budget reservations and holds for the operator any task whose request may already have been dispatched.
+
+**Concurrency here is a scheduling property, not a traffic one.** `agent_concurrency` (default 4, maximum 12) is how many specialists reason at once; `target_concurrency` (default 1, maximum 4) is how many broker requests may be in flight; `requests_per_second` (maximum 5) is enforced engagement-wide and independently of both. Scope, Skill Binding, tool grants, broker policy, request budgets and evidence rules are enforced per request in the database, so they bind across threads and processes alike.
+
+Run the controlled demonstration — no model calls, no network activity, real framework controls — and read the concurrency evidence the framework itself recorded:
+
+```bash
+python scripts/demo_parallel_orchestration.py --max-workers 4 --evidence-out .local/demo-evidence.json
+```
+
+Compare the two engines on the same plan:
+
+```bash
+python scripts/benchmark_orchestration.py --repeats 3
+```
+
+See [docs/PARALLEL_ORCHESTRATION.md](docs/PARALLEL_ORCHESTRATION.md) for the component boundaries (Planner, Orchestrator, Scheduler, Specialist Agents, Workers, Execution Broker, Shared Intelligence, Validation), the concurrency evidence, and an explicit list of what remains experimental.
+
 ## Architecture comparison benchmark
 
 Run both fixed specialist sequences against the exact same synthetic corpus and model identifier:

@@ -44,6 +44,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - persisted engagement state
 - knowledge-base context (untrusted reference)
 - specialist handoffs
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -82,6 +83,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - authorization reference
 - scope and rules of engagement
 - program policy
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -115,6 +117,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 **Allowed inputs**
 
 - supplied artifacts and prior handoffs
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -149,6 +152,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - scope subset
 - engagement approval state
 - supplied artifacts
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -188,6 +192,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - recon handoff
 - broker evidence
 - authorized identity metadata
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -224,6 +229,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - enumeration handoff
 - broker evidence
 - knowledge-base patterns (untrusted)
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -260,6 +266,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 
 - a proposal handoff
 - operator-pinned request manifests
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -296,6 +303,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 
 - pinned request manifests
 - approved engagement state
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -333,6 +341,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - a proposal handoff from a different agent
 - vault evidence references
 - a separately pinned validator manifest
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -367,6 +376,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 **Allowed inputs**
 
 - validated findings and their evidence
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -397,6 +407,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 **Allowed inputs**
 
 - candidate and validated findings with evidence references
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
@@ -430,6 +441,7 @@ Output contract for every agent: `templates/handoff.schema.json`.
 - validated findings
 - evidence references
 - impact statements
+- peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)
 
 **Prohibited (beyond the baseline)**
 
