@@ -4,8 +4,41 @@
   "client_name": "REDACTED",
   "timezone": "UTC",
   "execution_mode": "active",
-  "testing_window": {"start": null,"end": null},
-  "scope": {"allowed_domains": [],"allowed_ips": [],"allowed_cidrs": [],"allowed_http_ports": [],"excluded_assets": [],"allowed_applications": []},
-  "rules_of_engagement": {"execution_enabled": false,"authorization_verified": false,"allowed_test_classes": [],"prohibited_test_classes": ["denial-of-service","destructive-testing","persistence","stealth-or-evasion","bulk-data-extraction","credential-stuffing"],"max_concurrency": 1,"requests_per_second": 1,"max_requests_per_engagement": 20,"human_approval_required_for_state_changes": true,"testing_window": {"start": null,"end": null}},
-  "contacts": {"technical": null,"emergency": null}
+  "testing_window": {
+    "start": null,
+    "end": null
+  },
+  "scope": {
+    "allowed_domains": [],
+    "allowed_ips": [],
+    "allowed_cidrs": [],
+    "allowed_http_ports": [],
+    "excluded_assets": [],
+    "allowed_applications": []
+  },
+  "rules_of_engagement": {
+    "execution_enabled": false,
+    "authorization_verified": false,
+    "allowed_test_classes": [],
+    "prohibited_test_classes": [
+      "denial-of-service",
+      "destructive-testing",
+      "persistence",
+      "stealth-or-evasion",
+      "bulk-data-extraction",
+      "credential-stuffing"
+    ],
+    "requests_per_second": 1,
+    "human_approval_required_for_state_changes": true,
+    "testing_window": {
+      "start": null,
+      "end": null
+    },
+    "target_concurrency": 1,
+    "agent_concurrency": 4
+  },
+  "contacts": {
+    "technical": null,
+    "emergency": null
+  }
 }

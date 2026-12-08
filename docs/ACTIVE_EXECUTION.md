@@ -23,10 +23,19 @@ Initialize from a local config with:
 - a non-placeholder written authorization reference;
 - explicit allowlisted domains, IPs, CIDRs, or applications;
 - explicit http-read-only in allowed_test_classes;
-- max_concurrency: 1;
-- requests_per_second from 0 to 1;
-- max_requests_per_engagement from 1 to 50 (default 20);
+- `target_concurrency`: how many broker requests may be in flight against the engagement at
+  once, 1 to 4 (default 1). `max_concurrency` is still accepted as its former name;
+- `agent_concurrency`: how many specialists may *reason* at once, 1 to 12 (default 4). This is
+  a scheduling limit and does not affect the request rate against the target;
+- `requests_per_second` from above 0 to 5 (hard maximum 5);
+- `max_requests_per_engagement`: **optional and unset by default.** There is no cumulative
+  per-engagement request quota unless an operator configures one. When set (1 to 100000), it is
+  enforced atomically by `core.budget.BudgetLedger`, shared by manual and orchestrated
+  execution alike, and a dispatched request is charged even if it then fails;
 - execution_enabled: false and authorization_verified: false.
+
+All of these come from the single source of truth in `core/execution_policy.py`; nothing
+re-derives or re-defaults them.
 
 Initialization always creates a draft engagement and does not enable execution.
 

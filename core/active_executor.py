@@ -21,7 +21,8 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from core.errors import classify_exception
 from core.evidence import EvidenceVault
 from core.execution_ledger import ExecutionError, ExecutionLedger
-from core.execution_policy import validate_execution_limits
+from core.budget import BudgetError, BudgetExhausted, BudgetLedger
+from core.execution_policy import ExecutionLimitError, load_limits, validate_execution_limits
 from core.redaction import is_sensitive_name, redact
 from core.netpolicy import DestinationDenied, EgressPolicy, parse_host
 from core.pathsafe import is_link_like
@@ -409,38 +410,73 @@ def _check_window(rules):
         raise ActiveExecutionError("Current time is outside the authorized testing window")
 
 
-def _acquire_slot(connection, engagement_id, requests_per_second, lease_seconds=30):
+def _acquire_slot(connection, engagement_id, requests_per_second, lease_seconds=30,
+                  concurrency=1, deadline_seconds=120.0):
+    """Claim one engagement execution slot, honouring rate and concurrency limits.
+
+    The slot is a *database* lease, so the limit holds across threads and processes: however
+    many agents run in parallel, at most ``concurrency`` broker requests are in flight against
+    one engagement and they are spaced by ``1/requests_per_second``. Expired leases (a worker
+    that died) are reclaimed, so a crash cannot permanently consume capacity.
+
+    ``concurrency`` comes from :func:`core.execution_policy.load_limits`; it defaults to 1,
+    which is the historical single-request behaviour.
+    """
     interval = 1.0 / float(requests_per_second)
+    limit = max(1, int(concurrency))
     token = uuid.uuid4().hex
+    give_up_at = time.monotonic() + float(deadline_seconds)
     while True:
+        if time.monotonic() > give_up_at:
+            raise ActiveExecutionError(
+                "Timed out waiting for an engagement execution slot; another request is still "
+                "holding the rate-limit lease")
         now = time.time()
         connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            "SELECT last_started_epoch,lock_token,lock_expires_epoch FROM active_execution_state WHERE engagement_id=?",
-            (engagement_id,),
-        ).fetchone()
-        if row and row["lock_token"] and row["lock_expires_epoch"] > now:
+        try:
+            connection.execute("DELETE FROM execution_slots WHERE expires_epoch<=?", (now,))
+            held = connection.execute(
+                "SELECT COUNT(*) AS n FROM execution_slots WHERE engagement_id=?",
+                (engagement_id,)).fetchone()["n"]
+            row = connection.execute(
+                "SELECT last_started_epoch FROM active_execution_state WHERE engagement_id=?",
+                (engagement_id,)).fetchone()
+            if held >= limit:
+                connection.commit()        # keep the expiry sweep; wait for a slot to free
+                time.sleep(0.05)
+                continue
+            # Rate limiting is engagement-wide and independent of concurrency: raising
+            # target_concurrency lets requests overlap, never exceed requests_per_second.
+            wait = max(0.0, interval - (now - (row["last_started_epoch"] if row else 0.0)))
+            if wait > 0:
+                connection.commit()
+                time.sleep(min(wait, 0.25))
+                continue
+            connection.execute(
+                """INSERT INTO active_execution_state(engagement_id,last_started_epoch,lock_token,lock_expires_epoch)
+                   VALUES(?,?,?,?) ON CONFLICT(engagement_id) DO UPDATE SET
+                   last_started_epoch=excluded.last_started_epoch,lock_token=excluded.lock_token,
+                   lock_expires_epoch=excluded.lock_expires_epoch""",
+                (engagement_id, now, token, now + lease_seconds),
+            )
+            connection.execute(
+                """INSERT INTO execution_slots(slot_token,engagement_id,owner,acquired_epoch,expires_epoch)
+                   VALUES(?,?,?,?,?)""",
+                (token, engagement_id, f"pid{os.getpid()}", now, now + lease_seconds),
+            )
+            connection.commit()
+            return token
+        except Exception:
             connection.rollback()
-            time.sleep(0.1)
-            continue
-        wait = max(0.0, interval - (now - (row["last_started_epoch"] if row else 0.0)))
-        if wait > 0:
-            connection.rollback()
-            time.sleep(min(wait, 0.25))
-            continue
-        connection.execute(
-            """INSERT INTO active_execution_state(engagement_id,last_started_epoch,lock_token,lock_expires_epoch)
-               VALUES(?,?,?,?) ON CONFLICT(engagement_id) DO UPDATE SET
-               last_started_epoch=excluded.last_started_epoch,lock_token=excluded.lock_token,
-               lock_expires_epoch=excluded.lock_expires_epoch""",
-            (engagement_id, now, token, now + lease_seconds),
-        )
-        connection.commit()
-        return token
+            raise
 
 
 def _release_slot(connection, engagement_id, token):
     with connection:
+        connection.execute(
+            "DELETE FROM execution_slots WHERE engagement_id=? AND slot_token=?",
+            (engagement_id, token),
+        )
         connection.execute(
             "UPDATE active_execution_state SET lock_token=NULL,lock_expires_epoch=0 WHERE engagement_id=? AND lock_token=?",
             (engagement_id, token),
@@ -520,9 +556,10 @@ class ActiveHTTPExecutor:
         ):
             raise ActiveExecutionError("Engagement is not explicitly approved for active execution")
         try:
-            _, rps = validate_execution_limits(rules)
-        except ValueError as exc:
+            limits = load_limits(rules)
+        except ExecutionLimitError as exc:
             raise ActiveExecutionError(str(exc)) from exc
+        rps = limits.requests_per_second
         _check_window(rules)
 
         request_path = Path(request_file)
@@ -585,7 +622,23 @@ class ActiveHTTPExecutor:
             raise ActiveExecutionError("Request ID has already been executed; create a new reviewed manifest")
 
         connection = self.workflow.store.connection
-        token = _acquire_slot(connection, engagement_id, rps, lease_seconds=max(30, request.get("timeout_seconds", 8) + 10))
+        # The broker is the only place a request is charged, so manual runs, the planner's
+        # view and every parallel agent all spend one budget. Reserved before the slot so a
+        # spent quota is refused without first occupying rate-limit capacity.
+        budget = BudgetLedger(connection)
+        try:
+            reservation = budget.reserve(engagement_id, limits, task_id=task_id)
+        except BudgetExhausted as exc:
+            raise ActiveExecutionError(str(exc)) from exc
+        except BudgetError as exc:
+            raise ActiveExecutionError("Request budget accounting failed: " + str(exc)) from exc
+        try:
+            token = _acquire_slot(connection, engagement_id, rps,
+                                  lease_seconds=max(30, request.get("timeout_seconds", 8) + 10),
+                                  concurrency=limits.target_concurrency)
+        except Exception:
+            budget.release(reservation)
+            raise
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         log_execution_id = uuid.uuid4().hex
         state_changing = method in {"POST", "PUT", "PATCH", "DELETE"} or request.get("upload") is not None
@@ -616,6 +669,8 @@ class ActiveHTTPExecutor:
                 except ExecutionError:
                     pass
             _release_slot(connection, engagement_id, token)
+            # Nothing was sent, so the reservation returns to the pool.
+            budget.release(reservation)
             raise
         try:
             headers = _resolve_request_headers(request)
@@ -667,6 +722,9 @@ class ActiveHTTPExecutor:
             current_url = url
             redirects = 0
             self.ledger.mark_dispatched(ledger_id)
+            # The request may now have reached the target, so its budget is owed even if
+            # what follows fails. This mirrors the ledger's own dispatch reasoning.
+            budget.mark_dispatched(reservation)
             while True:
                 status, response_headers, response_body, truncated, location = _send_once(
                     current_url, method, headers, body,
@@ -790,3 +848,7 @@ class ActiveHTTPExecutor:
             if "auth_store" in locals():
                 auth_store.close()
             _release_slot(connection, engagement_id, token)
+            try:
+                budget.release(reservation)   # charges it when already dispatched
+            except BudgetError:
+                pass                          # already settled on the success path
