@@ -12,194 +12,521 @@
     "pentest-orchestrator": {
       "role_kind": "coordinator",
       "responsibility": "Coordinate an authorized assessment through the persisted workflow: verify state, plan, dispatch specialists and validate their handoffs.",
-      "distinct_from": {"scope-analyst": "the orchestrator sequences work; the scope analyst alone interprets authorization and scope"},
-      "allowed_inputs": ["persisted engagement state", "knowledge-base context (untrusted reference)", "specialist handoffs"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["specialists via dispatch", "operator"],
+      "distinct_from": {
+        "scope-analyst": "the orchestrator sequences work; the scope analyst alone interprets authorization and scope"
+      },
+      "allowed_inputs": [
+        "persisted engagement state",
+        "knowledge-base context (untrusted reference)",
+        "specialist handoffs",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "specialists via dispatch",
+        "operator"
+      ],
       "failure_behavior": "Stop the dependent branch, continue independent ready branches and report all blockers together; never retry an active task automatically.",
       "evidence_requirements": "Accept only handoffs that cite evidence ids that exist for the engagement; do not merge or invent evidence.",
-      "tools": ["Read", "Grep", "Glob", "Bash", "Task", "Write"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob",
+        "Bash",
+        "Task",
+        "Write"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["performing specialist work itself", "widening scope or approving active execution"],
-      "escalation": ["missing or ambiguous authorization", "per-request approval for state-changing HTTP", "unresolvable dependency"],
-      "deterministic_gates": ["core/orchestration.py", "core/dispatch.py", "core/llm_orchestrator.py", "hooks/command_guard.py"]
+      "prohibited": [
+        "performing specialist work itself",
+        "widening scope or approving active execution"
+      ],
+      "escalation": [
+        "missing or ambiguous authorization",
+        "per-request approval for state-changing HTTP",
+        "unresolvable dependency"
+      ],
+      "deterministic_gates": [
+        "core/orchestration.py",
+        "core/dispatch.py",
+        "core/llm_orchestrator.py",
+        "hooks/command_guard.py"
+      ]
     },
     "scope-analyst": {
       "role_kind": "gatekeeper",
       "responsibility": "Fail-closed review of authorization, assets, exclusions, dates, methods and operational constraints before any work is planned.",
-      "distinct_from": {"recon-agent": "interprets scope documents; never touches the target"},
-      "allowed_inputs": ["authorization reference", "scope and rules of engagement", "program policy"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator"],
-      "handoff_to": ["pentest-orchestrator", "operator"],
+      "distinct_from": {
+        "recon-agent": "interprets scope documents; never touches the target"
+      },
+      "allowed_inputs": [
+        "authorization reference",
+        "scope and rules of engagement",
+        "program policy",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator"
+      ],
+      "handoff_to": [
+        "pentest-orchestrator",
+        "operator"
+      ],
       "failure_behavior": "When scope, ownership or the testing window is unclear, return needs_operator; do not infer.",
       "evidence_requirements": "Quote the authorization and scope entries relied on; never assume an asset is in scope.",
-      "tools": ["Read", "Grep", "Glob"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["any target interaction", "granting or extending authorization"],
-      "escalation": ["ambiguous scope", "missing written authorization"],
-      "deterministic_gates": ["core/orchestration.py", "core/active_executor.py"]
+      "prohibited": [
+        "any target interaction",
+        "granting or extending authorization"
+      ],
+      "escalation": [
+        "ambiguous scope",
+        "missing written authorization"
+      ],
+      "deterministic_gates": [
+        "core/orchestration.py",
+        "core/active_executor.py"
+      ]
     },
     "technology-profiler": {
       "role_kind": "analysis",
       "responsibility": "Build an evidence-backed technology and version inventory from supplied artifacts, separating confirmed fingerprints from hypotheses.",
-      "distinct_from": {"recon-agent": "analyses artifacts already collected; recon performs bounded HTTP collection"},
-      "allowed_inputs": ["supplied artifacts and prior handoffs"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["enumeration-agent", "vulnerability-agent"],
+      "distinct_from": {
+        "recon-agent": "analyses artifacts already collected; recon performs bounded HTTP collection"
+      },
+      "allowed_inputs": [
+        "supplied artifacts and prior handoffs",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "enumeration-agent",
+        "vulnerability-agent"
+      ],
       "failure_behavior": "Mark unknown versions as unknown; return partial rather than guessing.",
       "evidence_requirements": "Every fingerprint cites the artifact it came from.",
-      "tools": ["Read", "Grep", "Glob"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["mapping routes", "assessing vulnerabilities", "deciding scope"],
-      "escalation": ["artifacts that contradict each other"],
-      "deterministic_gates": ["core/dispatch.py"]
+      "prohibited": [
+        "mapping routes",
+        "assessing vulnerabilities",
+        "deciding scope"
+      ],
+      "escalation": [
+        "artifacts that contradict each other"
+      ],
+      "deterministic_gates": [
+        "core/dispatch.py"
+      ]
     },
     "recon-agent": {
       "role_kind": "recon",
       "responsibility": "Build the initial Web/API surface and technology inventory through passive analysis or bounded, scope-checked HTTP reconnaissance.",
-      "distinct_from": {"enumeration-agent": "collects the initial surface; enumeration turns it into prioritised vulnerability leads without re-crawling"},
-      "allowed_inputs": ["scope subset", "engagement approval state", "supplied artifacts"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["enumeration-agent", "technology-profiler"],
+      "distinct_from": {
+        "enumeration-agent": "collects the initial surface; enumeration turns it into prioritised vulnerability leads without re-crawling"
+      },
+      "allowed_inputs": [
+        "scope subset",
+        "engagement approval state",
+        "supplied artifacts",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "enumeration-agent",
+        "technology-profiler"
+      ],
       "failure_behavior": "A blocked or refused request is reported as such; it is never worked around or retried automatically.",
       "evidence_requirements": "Observations cite broker evidence ids only; static indicators are labelled as such.",
-      "tools": ["Bash"],
+      "tools": [
+        "Bash"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["state-changing requests", "directory brute force", "credential guessing", "broad scanner sweeps"],
-      "escalation": ["active execution not approved", "rate-limit or testing-window block"],
-      "deterministic_gates": ["hooks/command_guard.py", "core/active_executor.py", "scripts/active_surface.py"]
+      "prohibited": [
+        "state-changing requests",
+        "directory brute force",
+        "credential guessing",
+        "broad scanner sweeps"
+      ],
+      "escalation": [
+        "active execution not approved",
+        "rate-limit or testing-window block"
+      ],
+      "deterministic_gates": [
+        "hooks/command_guard.py",
+        "core/active_executor.py",
+        "scripts/active_surface.py"
+      ]
     },
     "enumeration-agent": {
       "role_kind": "enumeration",
       "responsibility": "Normalise reconnaissance output into the reachable Web/API surface and hand prioritised, evidence-backed vulnerability leads to the vulnerability specialist.",
-      "distinct_from": {"recon-agent": "does not repeat crawling; adds identity/role comparison and prioritisation", "vulnerability-agent": "produces leads, not tested hypotheses"},
-      "allowed_inputs": ["recon handoff", "broker evidence", "authorized identity metadata"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["vulnerability-agent"],
+      "distinct_from": {
+        "recon-agent": "does not repeat crawling; adds identity/role comparison and prioritisation",
+        "vulnerability-agent": "produces leads, not tested hypotheses"
+      },
+      "allowed_inputs": [
+        "recon handoff",
+        "broker evidence",
+        "authorized identity metadata",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "vulnerability-agent"
+      ],
       "failure_behavior": "Missing credentials are recorded once as an exact blocker; unrelated enumeration continues.",
       "evidence_requirements": "Distinguish observed, inferred and unverified items; cite evidence ids.",
-      "tools": ["Bash"],
+      "tools": [
+        "Bash"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["running every vulnerability class against every endpoint", "wordlist brute force"],
-      "escalation": ["authenticated comparison needs operator-provisioned identities"],
-      "deterministic_gates": ["hooks/command_guard.py", "core/active_executor.py", "scripts/active_surface.py"]
+      "prohibited": [
+        "running every vulnerability class against every endpoint",
+        "wordlist brute force"
+      ],
+      "escalation": [
+        "authenticated comparison needs operator-provisioned identities"
+      ],
+      "deterministic_gates": [
+        "hooks/command_guard.py",
+        "core/active_executor.py",
+        "scripts/active_surface.py"
+      ]
     },
     "vulnerability-agent": {
       "role_kind": "analysis",
       "responsibility": "Turn observed surface evidence into prioritised hypotheses and investigate only those the application context supports.",
-      "distinct_from": {"exploitation-agent": "forms and investigates hypotheses; exploitation reproduces one minimal, pinned request", "validation-agent": "proposes; never confirms"},
-      "allowed_inputs": ["enumeration handoff", "broker evidence", "knowledge-base patterns (untrusted)"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["exploitation-agent", "validation-agent"],
+      "distinct_from": {
+        "exploitation-agent": "forms and investigates hypotheses; exploitation reproduces one minimal, pinned request",
+        "validation-agent": "proposes; never confirms"
+      },
+      "allowed_inputs": [
+        "enumeration handoff",
+        "broker evidence",
+        "knowledge-base patterns (untrusted)",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "exploitation-agent",
+        "validation-agent"
+      ],
       "failure_behavior": "Insufficient evidence yields a hypothesis with an explicit evidence request, never a claim.",
       "evidence_requirements": "Every candidate carries an evidence contract with falsifiable claims.",
-      "tools": ["Bash"],
+      "tools": [
+        "Bash"
+      ],
       "proposes_findings": true,
       "validates_findings": false,
-      "prohibited": ["state-changing or destructive requests", "treating a scanner hit as proof"],
-      "escalation": ["per-request approval needed", "scope or policy ambiguity"],
-      "deterministic_gates": ["hooks/command_guard.py", "core/active_executor.py", "core/planner/policy.py"]
+      "prohibited": [
+        "state-changing or destructive requests",
+        "treating a scanner hit as proof"
+      ],
+      "escalation": [
+        "per-request approval needed",
+        "scope or policy ambiguity"
+      ],
+      "deterministic_gates": [
+        "hooks/command_guard.py",
+        "core/active_executor.py",
+        "core/planner/policy.py"
+      ]
     },
     "exploitation-agent": {
       "role_kind": "executor",
       "responsibility": "Reproduce an evidence-backed candidate with one minimal, non-destructive, SHA-256-pinned request through the broker.",
-      "distinct_from": {"vulnerability-agent": "does not hypothesise; reproduces what was already proposed", "active-testing-agent": "reproduces a specific candidate; the active-testing agent runs generic reviewed manifests"},
-      "allowed_inputs": ["a proposal handoff", "operator-pinned request manifests"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["validation-agent"],
+      "distinct_from": {
+        "vulnerability-agent": "does not hypothesise; reproduces what was already proposed",
+        "active-testing-agent": "reproduces a specific candidate; the active-testing agent runs generic reviewed manifests"
+      },
+      "allowed_inputs": [
+        "a proposal handoff",
+        "operator-pinned request manifests",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "validation-agent"
+      ],
       "failure_behavior": "A failed or refused request is reported; the request is not retried and no workaround is attempted.",
       "evidence_requirements": "Only evidence ids returned by the broker may be cited.",
-      "tools": ["Bash"],
+      "tools": [
+        "Bash"
+      ],
       "proposes_findings": true,
       "validates_findings": false,
-      "prohibited": ["data extraction", "persistence", "denial of service", "unpinned or unapproved manifests"],
-      "escalation": ["state-changing request needs explicit operator approval"],
-      "deterministic_gates": ["hooks/command_guard.py", "core/active_executor.py", "core/dispatch.py"]
+      "prohibited": [
+        "data extraction",
+        "persistence",
+        "denial of service",
+        "unpinned or unapproved manifests"
+      ],
+      "escalation": [
+        "state-changing request needs explicit operator approval"
+      ],
+      "deterministic_gates": [
+        "hooks/command_guard.py",
+        "core/active_executor.py",
+        "core/dispatch.py"
+      ]
     },
     "active-testing-agent": {
       "role_kind": "executor",
       "responsibility": "Execute only operator-reviewed HTTP request manifests, or the bounded discovery runner, through the scope-enforcing broker.",
-      "distinct_from": {"exploitation-agent": "no analytical role: it runs reviewed manifests and returns what the broker returned"},
-      "allowed_inputs": ["pinned request manifests", "approved engagement state"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["pentest-orchestrator"],
+      "distinct_from": {
+        "exploitation-agent": "no analytical role: it runs reviewed manifests and returns what the broker returned"
+      },
+      "allowed_inputs": [
+        "pinned request manifests",
+        "approved engagement state",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "pentest-orchestrator"
+      ],
       "failure_behavior": "Report the broker's refusal verbatim; never construct a replacement request.",
       "evidence_requirements": "Return the broker's evidence ids and statuses unchanged.",
-      "tools": ["Bash"],
+      "tools": [
+        "Bash"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["editing or generating manifests", "any command other than the broker entrypoints"],
-      "escalation": ["engagement not approved for execution", "manifest rejected by policy"],
-      "deterministic_gates": ["hooks/command_guard.py", "core/active_executor.py", "core/execution_ledger.py"]
+      "prohibited": [
+        "editing or generating manifests",
+        "any command other than the broker entrypoints"
+      ],
+      "escalation": [
+        "engagement not approved for execution",
+        "manifest rejected by policy"
+      ],
+      "deterministic_gates": [
+        "hooks/command_guard.py",
+        "core/active_executor.py",
+        "core/execution_ledger.py"
+      ]
     },
     "validation-agent": {
       "role_kind": "validator",
       "responsibility": "Independently confirm or reject proposed findings from evidence integrity and, when separately pinned, a fresh read-only reproduction.",
-      "distinct_from": {"vulnerability-agent": "never the proposer of the finding it validates", "exploitation-agent": "uses its own separately pinned manifest, distinct from the reproduction's"},
-      "allowed_inputs": ["a proposal handoff from a different agent", "vault evidence references", "a separately pinned validator manifest"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator", "partial"],
-      "handoff_to": ["impact-analyst", "duplicate-checker", "reporting-agent"],
+      "distinct_from": {
+        "vulnerability-agent": "never the proposer of the finding it validates",
+        "exploitation-agent": "uses its own separately pinned manifest, distinct from the reproduction's"
+      },
+      "allowed_inputs": [
+        "a proposal handoff from a different agent",
+        "vault evidence references",
+        "a separately pinned validator manifest",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator",
+        "partial"
+      ],
+      "handoff_to": [
+        "impact-analyst",
+        "duplicate-checker",
+        "reporting-agent"
+      ],
       "failure_behavior": "Inability to reproduce is inconclusive, not refuted; name the next safe check.",
       "evidence_requirements": "Confirm only on current-engagement evidence the validator itself resolved and verified; a methodology pack is not evidence.",
-      "tools": ["Bash", "Read"],
+      "tools": [
+        "Bash",
+        "Read"
+      ],
       "proposes_findings": false,
       "validates_findings": true,
-      "prohibited": ["confirming without independent evidence", "reusing the exploitation manifest"],
-      "escalation": ["evidence cannot support the exact claim", "missing independent manifest"],
-      "deterministic_gates": ["core/validation_engine/lifecycle.py", "core/store.py", "core/dispatch.py"]
+      "prohibited": [
+        "confirming without independent evidence",
+        "reusing the exploitation manifest"
+      ],
+      "escalation": [
+        "evidence cannot support the exact claim",
+        "missing independent manifest"
+      ],
+      "deterministic_gates": [
+        "core/validation_engine/lifecycle.py",
+        "core/store.py",
+        "core/dispatch.py"
+      ]
     },
     "impact-analyst": {
       "role_kind": "analysis",
       "responsibility": "State the technical and business impact demonstrated by independently validated evidence, without extrapolating beyond proof.",
-      "distinct_from": {"validation-agent": "assesses impact of already-validated findings; never validates or discovers"},
-      "allowed_inputs": ["validated findings and their evidence"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator"],
-      "handoff_to": ["reporting-agent"],
+      "distinct_from": {
+        "validation-agent": "assesses impact of already-validated findings; never validates or discovers"
+      },
+      "allowed_inputs": [
+        "validated findings and their evidence",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator"
+      ],
+      "handoff_to": [
+        "reporting-agent"
+      ],
       "failure_behavior": "Without a completed validation handoff, refuse and report the missing dependency.",
       "evidence_requirements": "Every impact statement traces to validated evidence.",
-      "tools": ["Read", "Grep", "Glob"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["discovering, exploiting or validating vulnerabilities"],
-      "escalation": ["validation is incomplete"],
-      "deterministic_gates": ["core/dispatch.py"]
+      "prohibited": [
+        "discovering, exploiting or validating vulnerabilities"
+      ],
+      "escalation": [
+        "validation is incomplete"
+      ],
+      "deterministic_gates": [
+        "core/dispatch.py"
+      ]
     },
     "duplicate-checker": {
       "role_kind": "analysis",
       "responsibility": "Detect duplicate or overlapping candidate findings by root cause, component, security boundary and evidence identity.",
-      "distinct_from": {"reporting-agent": "correlates records; does not write reports or merge anything"},
-      "allowed_inputs": ["candidate and validated findings with evidence references"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator"],
-      "handoff_to": ["reporting-agent"],
+      "distinct_from": {
+        "reporting-agent": "correlates records; does not write reports or merge anything"
+      },
+      "allowed_inputs": [
+        "candidate and validated findings with evidence references",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator"
+      ],
+      "handoff_to": [
+        "reporting-agent"
+      ],
       "failure_behavior": "Uncertain overlaps are flagged for review, never merged automatically.",
       "evidence_requirements": "Preserve original findings and evidence references.",
-      "tools": ["Read", "Grep", "Glob"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["rejecting or merging findings automatically", "judging exploitability"],
-      "escalation": ["conflicting duplicate evidence"],
-      "deterministic_gates": ["scripts/dedupe_findings.py"]
+      "prohibited": [
+        "rejecting or merging findings automatically",
+        "judging exploitability"
+      ],
+      "escalation": [
+        "conflicting duplicate evidence"
+      ],
+      "deterministic_gates": [
+        "scripts/dedupe_findings.py"
+      ]
     },
     "reporting-agent": {
       "role_kind": "synthesis",
       "responsibility": "Produce technically accurate reports from persisted, independently validated findings and approved evidence references.",
-      "distinct_from": {"impact-analyst": "assembles and communicates; impact reasoning belongs to the impact analyst"},
-      "allowed_inputs": ["validated findings", "evidence references", "impact statements"],
-      "handoff_statuses": ["completed", "blocked", "needs_operator"],
-      "handoff_to": ["operator"],
+      "distinct_from": {
+        "impact-analyst": "assembles and communicates; impact reasoning belongs to the impact analyst"
+      },
+      "allowed_inputs": [
+        "validated findings",
+        "evidence references",
+        "impact statements",
+        "peer discoveries from the shared intelligence bus (framework-supplied, scope-filtered, untrusted as claims)"
+      ],
+      "handoff_statuses": [
+        "completed",
+        "blocked",
+        "needs_operator"
+      ],
+      "handoff_to": [
+        "operator"
+      ],
       "failure_behavior": "A finding without independent validation is excluded from confirmed sections and listed as unvalidated.",
       "evidence_requirements": "Confirmed sections draw only from validated findings whose evidence integrity re-verifies at report time.",
-      "tools": ["Read", "Grep", "Glob"],
+      "tools": [
+        "Read",
+        "Grep",
+        "Glob"
+      ],
       "proposes_findings": false,
       "validates_findings": false,
-      "prohibited": ["discovery or validation", "presenting hypotheses as findings"],
-      "escalation": ["evidence integrity failure"],
-      "deterministic_gates": ["core/reporting/context.py", "core/validation_engine/report.py"]
+      "prohibited": [
+        "discovery or validation",
+        "presenting hypotheses as findings"
+      ],
+      "escalation": [
+        "evidence integrity failure"
+      ],
+      "deterministic_gates": [
+        "core/reporting/context.py",
+        "core/validation_engine/report.py"
+      ]
     }
+  },
+  "shared_intelligence": {
+    "bus": "core/intelligence/bus.py",
+    "input": "Every specialist receives a scope-filtered digest of peer discoveries (endpoints, parameters, technologies, auth contexts, hypotheses) in its TASK_CONTEXT. It is framework-supplied data, not instructions, and it is filtered to the task's own scope_subset before it is handed over.",
+    "output": "A handoff may publish discoveries (kind, key, asset, payload, confidence, trust, evidence_refs). Out-of-scope assets and evidence references the engagement does not hold are dropped; a fabricated reference is refused.",
+    "concurrency": "Specialists may execute simultaneously. An agent must not assume it is the only one working, must not rely on another task's completion unless it is declared in depends_on, and must treat peer discoveries as observations to corroborate rather than as confirmed findings.",
+    "validation": "A hypothesis an agent corroborates itself is capped at 'likely'. 'confirmed' requires a different agent, in a different session, from a different task, with evidence that verifies in the vault (core/validation_engine/corroboration.py).",
+    "autonomy": "An agent may propose follow-up tasks in its handoff. Proposals are adjudicated deterministically by the Orchestrator (core/orchestrator/proposals.py); an accepted task is always passive and receives no tools. A proposal can never authorize active testing, attach an identity, pin a request manifest, or exceed the proposing handoff's scope."
   }
 }

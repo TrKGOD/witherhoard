@@ -9,7 +9,7 @@ from core.active_executor import _validate_request, _validate_request_scope
 from core.execution_policy import validate_execution_limits
 from scripts.skill_registry import load_registry, select_skills
 from core.evidence_contracts import validate_evidence_contract, EvidenceContractError
-from core.subsystem_coverage import validate_inventory, CoverageError
+from core.subsystem_coverage import apply_updates, validate_inventory, CoverageError
 from core.design_intent import validate_design_registry, DesignIntentError
 from core.model_router import validate_policy, ModelRoutingError
 from core.pathsafe import is_link_like
@@ -312,6 +312,14 @@ class Workflow:
                     "skill_tags": task.get("skill_tags", []),
                     "evidence_refs": task.get("evidence_refs", []),
                     "active_testing": task.get("active_testing", False),
+                    # Planning-contract fields. The plan schema accepts these, so dropping
+                    # them here would silently discard the planner's reasoning: the
+                    # justification for a task, the limits it declared, and the scheduling
+                    # hints the scheduler and the adaptive orchestrator read back.
+                    "justification": task.get("justification"),
+                    "limitations": task.get("limitations", []),
+                    "priority": task.get("priority", 3),
+                    "parallel_group": task.get("parallel_group"),
                     "request_files": task.get("request_files", []),
                     "auth_identity_id": task.get("auth_identity_id"),
                     "auth_session_id": task.get("auth_session_id"),

@@ -125,4 +125,19 @@ The dispatcher does not automatically retry failed or interrupted active tasks. 
 
 ## Cumulative request quota removal
 
-There is no `max_requests_per_engagement` quota and no plan-level reservation/count check. The broker remains rate-limited (maximum 5 requests/second), single-concurrency, scope-enforced, test-window-aware, method-restricted and evidence-logged. Per-run discovery page/depth and response-size bounds remain intentional controls.
+There is no `max_requests_per_engagement` quota by default and no plan-level reservation/count check; an operator may configure the quota, and when set `core.budget.BudgetLedger` enforces it atomically for manual and orchestrated execution alike. The broker remains rate-limited (maximum 5 requests/second, enforced engagement-wide and independently of concurrency), bounded to `target_concurrency` in-flight requests (default 1, maximum 4), scope-enforced, test-window-aware, method-restricted and evidence-logged. Per-run discovery page/depth and response-size bounds remain intentional controls.
+
+
+## Concurrent and adaptive execution
+
+The sequential dispatcher described above is unchanged and remains the default. An engagement
+may instead be driven by the adaptive orchestrator, which runs independent specialists
+concurrently under the same controls:
+
+```
+python scripts/run_orchestrator.py --engagement-id ENG --model MODEL --adaptive --max-workers 4
+```
+
+See `docs/PARALLEL_ORCHESTRATION.md` for the component boundaries, the control loop, the
+concurrency evidence the framework records, and the security properties that parallelism does
+not change.

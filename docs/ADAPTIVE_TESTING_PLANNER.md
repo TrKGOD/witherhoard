@@ -83,8 +83,9 @@ interpret the disposition → attach evidence on `SUPPORTED` → record a decisi
 target is now covered and the attempt is terminal, the **next cycle selects differently** —
 the adaptive property (`test_results_change_subsequent_selection`).
 
-**Bounds and safety**: hard stops on `max_cycles`, `max_tasks`, and the engagement's
-`max_requests_per_engagement`. The loop runs **plan-only** (no execution) unless the
+**Bounds and safety**: hard stops on `max_cycles` and `max_tasks`, plus the engagement's
+`max_requests_per_engagement` *when an operator has configured one* — it is optional and unset
+by default, so `max_tasks` is normally the only ceiling. The loop runs **plan-only** (no execution) unless the
 engagement is `active`, `execution_enabled` and `authorization_verified` and an executor is
 supplied. It never executes anything not marked `READY`, never auto-runs state-changing
 tests, and the executor cannot widen authorization — it only reports an observation.

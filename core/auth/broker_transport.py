@@ -10,7 +10,7 @@ from core.active_executor import (
     ActiveExecutionError, _resolve_and_authorize, _PinnedHTTPConnection,
     _acquire_slot, _release_slot,
 )
-from core.execution_policy import validate_execution_limits
+from core.execution_policy import load_limits
 import ssl
 import time
 
@@ -41,7 +41,9 @@ class BrokerAuthTransport:
         if not row["authorization_reference"] or "REQUIRED" in row["authorization_reference"].upper():
             raise ActiveExecutionError("Authentication transport requires a written authorization reference")
         self.scope = json.loads(row["scope_json"])
-        _, self.rps = validate_execution_limits(rules)
+        # Same single source of truth as the broker: one place decides these limits.
+        self.limits = load_limits(rules)
+        self.rps = self.limits.requests_per_second
         _resolve_and_authorize(self.base_url, self.scope, self.task_scope)
 
     def __call__(self, method, path, fields=None, purpose="authentication exchange"):
@@ -64,7 +66,9 @@ class BrokerAuthTransport:
             body = urlencode(fields).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         db = self.workflow.store.connection
-        slot = (_acquire_slot(db, self.engagement_id, self.rps, lease_seconds=max(15, int(self.timeout) + 5))
+        slot = (_acquire_slot(db, self.engagement_id, self.rps,
+                              lease_seconds=max(15, int(self.timeout) + 5),
+                              concurrency=self.limits.target_concurrency)
                 if self.acquire_slot else None)
         connection = _PinnedHTTPConnection(
             host, port, pinned_ip, self.timeout,

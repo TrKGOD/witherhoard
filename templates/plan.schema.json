@@ -94,11 +94,24 @@
             "default": false
           },
           "authorized_identity_ids": {
-            "type": "array", "uniqueItems": true, "maxItems": 10,
-            "items": {"type": "string", "minLength": 1, "maxLength": 100}
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            }
           },
-          "auth_identity_id": {"type": "string", "minLength": 1, "maxLength": 100},
-          "auth_session_id": {"type": "string", "pattern": "^sess_[a-f0-9]{32}$"},
+          "auth_identity_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "auth_session_id": {
+            "type": "string",
+            "pattern": "^sess_[a-f0-9]{32}$"
+          },
           "request_files": {
             "type": "array",
             "maxItems": 100,
@@ -173,6 +186,33 @@
           "asset": {
             "type": "string",
             "minLength": 1
+          },
+          "justification": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Why this task is needed and what it is expected to establish."
+          },
+          "limitations": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
+            }
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "1 is highest. The scheduler uses it to order ready tasks."
+          },
+          "parallel_group": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Optional hint that tasks sharing a group are independent of each other."
           }
         },
         "allOf": [
@@ -227,6 +267,31 @@
           }
         ],
         "additionalProperties": false
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1000
+      },
+      "description": "What the plan cannot establish and why (missing scope, absent evidence, unapproved execution). Required reading for the operator; never a place to claim a test already ran."
+    },
+    "plan_rationale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Why this DAG, in one paragraph."
+    },
+    "assumptions": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1000
       }
     }
   },

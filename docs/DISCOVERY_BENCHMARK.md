@@ -264,8 +264,9 @@ them with every one of the following in mind.
   parameter *names* (`core.probes.PARAMETER_HINTS`), so they propose only where a name suggests the
   signal. SSTI has no name signal — any parameter rendered back into a page is a candidate sink —
   so it is proposed for every parameter not in `SSTI_EXCLUDED`. In this lab that is 13 hypotheses
-  of which 12 are correct refutations: one request each, bounded by
-  `rules_of_engagement.max_requests_per_engagement`. On a large surface it is the dominant request
+  of which 12 are correct refutations: one request each, bounded by requests-per-second and by
+  `rules_of_engagement.max_requests_per_engagement` only when an operator has set that optional
+  quota. On a large surface it is the dominant request
   cost of the three new classes. Gating it on an *already-observed* reflection would cut that
   sharply and is sound in principle — the oracle already refutes when nothing is reflected — but it
   is a detection-semantics change, not a tidy-up, so it is recorded here rather than made as part

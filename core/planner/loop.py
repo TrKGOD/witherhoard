@@ -76,7 +76,9 @@ class AdaptivePlanner:
         self.hyp = HypothesisStore(store.connection, engagement_id)
         self._load_engagement()
         self.policy = PolicyValidator(self.scope, self.rules, graph)
-        ceiling = self.rules.get("max_requests_per_engagement", self.budget.max_tasks)
+        # The engagement request quota is optional (see core/execution_policy). When the
+        # operator has not set one, the planner's own max_tasks is the only ceiling.
+        ceiling = self.rules.get("max_requests_per_engagement")
         self.max_tasks = min(self.budget.max_tasks, ceiling if isinstance(ceiling, int) and ceiling > 0 else self.budget.max_tasks)
 
     def _load_engagement(self):
