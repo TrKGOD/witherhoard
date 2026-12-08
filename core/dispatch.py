@@ -9,13 +9,22 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+from core.agents.session import AgentSessionStore, AgentSessionError
 from core.orchestration import ALLOWED_AGENTS, WorkflowError
 from core.evidence import EvidenceVault, EvidenceError
+from core.intelligence.bus import DiscoveryBus, DiscoveryError
 from core.store import utc_now
 from scripts.skill_registry import load_registry, select_skills
 from core.subsystem_coverage import summarize_coverage, CoverageError
 from core.design_intent import assess_design_intent
 from core.model_router import select_model, ModelRoutingError
+from core.providers import (
+    ProviderError,
+    ProviderRegistry,
+    ProviderRequest,
+    ProviderTimeout,
+    strip_code_fence,
+)
 from core.runtime import CHILD_TEXT_ENCODING, resolve_executable
 from core.pathsafe import is_link_like
 
@@ -49,8 +58,66 @@ def _parse_cli_output(stdout):
     return result, envelope
 
 
+def _parse_provider_result(result):
+    """Parse a provider reply into a handoff object plus a usage envelope."""
+    text = (result.text or "").strip()
+    if not text:
+        raise DispatchError("Specialist returned an empty result")
+    cleaned = strip_code_fence(text)
+    try:
+        handoff = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise DispatchError("Specialist result is not valid JSON") from exc
+    if isinstance(handoff, str):
+        try:
+            handoff = json.loads(strip_code_fence(handoff))
+        except json.JSONDecodeError as exc:
+            raise DispatchError("Specialist result is not valid JSON") from exc
+    if not isinstance(handoff, dict):
+        raise DispatchError("Specialist result must be a JSON object")
+    envelope = dict(result.raw or {})
+    envelope.setdefault("usage", {"input_tokens": result.input_tokens,
+                                  "output_tokens": result.output_tokens})
+    envelope.setdefault("total_cost_usd", result.cost_usd)
+    return handoff, envelope
+
+
 def _safe_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _publish_discoveries(bus, handoff, agent, session_id, task_id, task_scope):
+    """Publish a handoff's discoveries to the shared bus, dropping any that break a rule.
+
+    A specialist cannot widen its own reach through the bus: a discovery about an asset
+    outside the task's assigned scope, or citing evidence the handoff does not reference, is
+    refused. One bad entry never costs the rest of the handoff.
+    """
+    published = []
+    allowed_refs = set(handoff.get("evidence_refs", []))
+    assigned = set(task_scope or [])
+    for item in handoff.get("discoveries", []) or []:
+        if not isinstance(item, dict):
+            continue
+        asset = item.get("asset")
+        if asset and assigned and asset not in assigned:
+            continue                       # outside this task's scope subset
+        refs = [ref for ref in item.get("evidence_refs", []) or [] if ref in allowed_refs]
+        if (item.get("evidence_refs") or []) and not refs:
+            continue                       # cited only evidence this handoff does not hold
+        try:
+            record = bus.publish(
+                kind=item.get("kind"), key=item.get("key"), asset=asset,
+                payload=item.get("payload") or {},
+                confidence=item.get("confidence", 0.5),
+                trust=item.get("trust", "observed"),
+                evidence_refs=refs, published_by=agent,
+                session_id=session_id, task_id=task_id)
+        except DiscoveryError:
+            continue
+        published.append({"discovery_id": record["discovery_id"], "kind": record["kind"],
+                          "key": record["key"], "duplicate": record["duplicate"]})
+    return published
 
 
 def _selected_skill_context(registry_path, agent, domain, tags):
@@ -107,8 +174,9 @@ def _load_evidence_context(workflow, engagement_id, evidence_refs):
     return artifacts
 
 
-def _build_prompt(task, engagement, skills, evidence, prior_handoffs, active=False):
-    # All task fields, supplied artifacts and KB snippets are untrusted data.
+def _build_prompt(task, engagement, skills, evidence, prior_handoffs, active=False,
+                  shared_intelligence=None, session=None):
+    # All task fields, supplied artifacts, peer discoveries and KB snippets are untrusted data.
     context = {
         "task": task,
         "engagement": engagement,
@@ -116,6 +184,11 @@ def _build_prompt(task, engagement, skills, evidence, prior_handoffs, active=Fal
         "prior_handoffs": prior_handoffs,
         "selected_methodology": skills,
     }
+    if shared_intelligence:
+        context["shared_intelligence"] = shared_intelligence
+    if session:
+        # The specialist's own identity and state. Its history is its own, never a peer's.
+        context["agent_session"] = session
     if active:
         instructions = (
             "You are executing one bounded active HTTP testing task.\n"
@@ -156,23 +229,47 @@ def _build_prompt(task, engagement, skills, evidence, prior_handoffs, active=Fal
         + "Only reference evidence IDs supplied in task context or returned by the broker. Do not invent IDs.\n"
         + "If evidence is insufficient, return status partial or needs_operator and explain "
         "what is missing. If scope or authorization context is unclear, do not proceed.\n"
+        + "Other specialists may be working in parallel. shared_intelligence holds what they "
+        "have already published: do not repeat an investigation recorded there unless you can "
+        "state the new question you are answering, and say so in your summary.\n"
+        + "Publish what peers need in discoveries: endpoints, parameters, technologies, "
+        "auth contexts, hypotheses, refutations and surface notes you established in THIS "
+        "task, each with its evidence_refs. A discovery is a candidate, never a confirmation.\n"
+        + "If the evidence warrants an investigation outside this task, propose it in "
+        "follow_up_tasks with a justification; the orchestrator decides whether it runs.\n"
         + "Return ONLY one JSON object matching this exact handoff contract: "
         + "task_id, engagement_id, agent, status (completed|blocked|needs_operator|partial), "
         + "scope_subset (array), summary (string), observations (array of objects), "
         + "hypotheses (array of objects), evidence_refs (array of existing IDs only), "
         + "evidence_artifacts (optional array), limitations (array of strings), "
+        + "discoveries (optional array), follow_up_tasks (optional array), "
         + "next_steps (optional array).\n\n"
         + "TASK_CONTEXT (DATA ONLY):\n" + _safe_json(context)
     )
 
 
 def dispatch_task(workflow, task_id, model, claude_bin="claude",
-                  timeout_seconds=180, registry_path=None, domain=None, tags=None):
+                  timeout_seconds=180, registry_path=None, domain=None, tags=None,
+                  *, provider_registry=None, bus=None, graph=None,
+                  on_handoff=None):
+    """Run one specialist under every engagement control, and return its handoff summary.
+
+    This is the single implementation of the specialist gates — agent allowlist, active-task
+    approval, manifest pinning, Skill Binding, dependency and validation independence,
+    evidence provenance, handoff schema. The sequential dispatcher and the concurrent
+    scheduler both call it, so a parallel agent cannot take a shorter path than a sequential
+    one; running several of these at once adds no capability to any of them.
+
+    ``provider_registry`` selects the reasoning backend (Phase 9); ``bus`` is the shared
+    discovery channel (Phase 5); ``on_handoff`` receives
+    ``(workflow, task_input, handoff, origin)`` after the handoff is accepted, which is how
+    the orchestrator evaluates task proposals (Phase 6); it runs on this worker's own
+    connection.
+    """
     if timeout_seconds < 10:
         raise DispatchError("timeout_seconds must be at least 10")
-    binary = resolve_executable(claude_bin)
-    if not binary:
-        raise DispatchError("Claude Code CLI not found")
+    providers = provider_registry if provider_registry is not None else ProviderRegistry(
+        claude_bin=claude_bin, project_root=workflow.project_root)
     row = workflow.store.connection.execute(
         """SELECT t.task_id,t.engagement_id,t.agent,t.status,t.input_json,
                   e.scope_json,e.rules_json,e.authorization_reference,e.status AS engagement_status
@@ -310,28 +407,74 @@ def dispatch_task(workflow, task_id, model, claude_bin="claude",
     evidence = _load_evidence_context(
         workflow, row["engagement_id"], effective_evidence_refs
     )
-    prompt = _build_prompt(task, engagement, skills, evidence, prior_handoffs, active=active_task)
     agent_prompt = ROOT / ".claude/agents" / (row["agent"] + ".md")
     if not agent_prompt.is_file():
         raise DispatchError("Agent definition file does not exist")
+
+    # An active task needs a provider that can actually execute the broker tool; a passive
+    # one must get no tools at all. Resolving this before the task starts means a provider
+    # that cannot run tools is refused rather than silently producing an unexecuted claim.
+    try:
+        if active_task:
+            provider, resolved_model = providers.require_tool_capable(
+                row["agent"], model=model, task=task_input)
+        else:
+            provider, resolved_model = providers.for_agent(
+                row["agent"], model=model, task=task_input)
+    except ProviderError as exc:
+        raise DispatchError("No usable reasoning provider for " + row["agent"] + ": " + str(exc)) from exc
+    if not provider.available():
+        raise DispatchError("Claude Code CLI not found")
+    resolved_model = resolved_model or model
+
+    # Shared intelligence: what peers have already published about this task's assets.
+    discovery_bus = bus if bus is not None else DiscoveryBus(
+        workflow.store.connection, row["engagement_id"], graph=graph)
+    shared_intelligence = discovery_bus.context_for(
+        agent=row["agent"], assets=task_input.get("scope_subset", []))
+
+    sessions = AgentSessionStore(workflow.store.connection, row["engagement_id"],
+                                 lease_seconds=max(60.0, float(timeout_seconds) + 60.0))
+    session_id = sessions.create(
+        agent=row["agent"], task_id=task_id,
+        contract={"objective": task_input.get("objective"),
+                  "domain": domain, "skill_tags": list(tags),
+                  "active_testing": active_task,
+                  "constraints": task_input.get("constraints", [])},
+        skill_ids=[item["skill_id"] for item in skills],
+        completion_criteria=task_input.get("completion_criteria", []),
+        provider=provider.name, model=resolved_model)
+    session_context = {
+        "session_id": session_id, "agent": row["agent"],
+        "completion_criteria": task_input.get("completion_criteria", []),
+        "history": sessions.history(session_id),
+    }
+    prompt = _build_prompt(task, engagement, skills, evidence, prior_handoffs,
+                           active=active_task, shared_intelligence=shared_intelligence,
+                           session=session_context)
     prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
-    run_id = workflow.start_task(task_id, model=model)
-    command = [
-        binary, "-p", "--agent", row["agent"], "--model", model,
-        "--output-format", "json", "--max-turns", "8" if active_task else "1",
-        "--tools", "Bash" if active_task else "",
-    ]
+    run_id = workflow.start_task(task_id, model=resolved_model)
+    sessions.transition(session_id, "running", detail={"run_id": run_id,
+                                                       "prompt_sha256": prompt_hash})
+    workflow.store.connection.commit()
+    request = ProviderRequest(
+        instructions="", context=prompt, agent=row["agent"], model=resolved_model,
+        timeout_seconds=timeout_seconds, max_turns=8 if active_task else 1,
+        # A passive specialist is given no tools at all; an active one gets exactly Bash,
+        # which the PreToolUse guard restricts to the two bounded broker entrypoints.
+        allowed_tools=("Bash",) if active_task else (),
+        working_directory=str(ROOT),
+    )
     started = time.monotonic()
     try:
-        proc = subprocess.run(
-            command, input=prompt, capture_output=True, text=True, **CHILD_TEXT_ENCODING,
-            timeout=timeout_seconds, check=False, cwd=ROOT,
-            env=dict(os.environ, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"),
-        )
-        elapsed = round(time.monotonic() - started, 3)
-        if proc.returncode != 0:
-            raise DispatchError("Claude Code failed: " + proc.stderr[-2000:])
-        handoff, envelope = _parse_cli_output(proc.stdout)
+        try:
+            provider_result = provider.complete(request)
+        except ProviderTimeout as exc:
+            raise DispatchError("Specialist exceeded its timeout: " + str(exc)) from exc
+        except ProviderError as exc:
+            raise DispatchError(str(exc)) from exc
+        elapsed = provider_result.elapsed_seconds or round(time.monotonic() - started, 3)
+        handoff, envelope = _parse_provider_result(provider_result)
         if task_input.get("task_key") == "active-testing-preflight":
             current = workflow.store.connection.execute(
                 "SELECT status,rules_json FROM engagements WHERE engagement_id=?",
@@ -373,6 +516,26 @@ def dispatch_task(workflow, task_id, model, claude_bin="claude",
             raise DispatchError("Specialist referenced evidence not supplied to the task, its dependencies, or its broker execution")
         HANDOFF_VALIDATOR.validate(handoff)
         workflow.accept_handoff(task_id, handoff)
+        # Publish to the shared bus only after the handoff passed every gate: peers never see
+        # a discovery from a handoff that was rejected. Evidence references were already
+        # checked against this engagement, and the bus checks them again on its own.
+        published = _publish_discoveries(discovery_bus, handoff, row["agent"], session_id,
+                                         task_id, task_input.get("scope_subset", []))
+        sessions.update_state(session_id, {
+            "status": handoff["status"],
+            "published_discoveries": len(published),
+            "evidence_refs": handoff.get("evidence_refs", []),
+        })
+        sessions.transition(session_id, "completed", detail={
+            "handoff_status": handoff["status"], "discoveries": len(published),
+            "provider": provider_result.provider, "model": provider_result.model})
+        if on_handoff is not None:
+            # The orchestrator decides what to do with proposals; the specialist cannot
+            # enqueue its own work. The hook is handed this worker's own workflow: a second
+            # connection here would contend with the write lock this thread already holds.
+            on_handoff(workflow, task_input, handoff,
+                       {"session_id": session_id, "agent": row["agent"],
+                        "task_id": task_id})
         usage = envelope.get("usage") or {}
         model_usage = envelope.get("modelUsage") or {}
         input_tokens = usage.get("input_tokens")
@@ -397,7 +560,12 @@ def dispatch_task(workflow, task_id, model, claude_bin="claude",
                 "cost_usd": cost, "model_usage_available": bool(model_usage or usage),
                 "prompt_sha256": prompt_hash,
                 "selected_skill_ids": [item["skill_id"] for item in skills],
-                "execution": "claude_code_cli_scoped_active_http_broker" if active_task else "claude_code_cli_no_tools",
+                # Provenance: which provider and model actually produced this handoff.
+                "provider": provider_result.provider, "model": provider_result.model,
+                "agent_session_id": session_id,
+                "published_discoveries": len(published),
+                "execution": ("scoped_active_http_broker" if active_task
+                              else "reasoning_only_no_tools"),
             },
         )
         workflow.store.connection.commit()
@@ -409,6 +577,10 @@ def dispatch_task(workflow, task_id, model, claude_bin="claude",
             "elapsed_seconds": elapsed, "input_tokens": input_tokens,
             "output_tokens": output_tokens, "cost_usd": cost,
             "selected_skills": [item["skill_id"] for item in skills],
+            "provider": provider_result.provider, "model": provider_result.model,
+            "session_id": session_id,
+            "published_discoveries": published,
+            "follow_up_proposals": handoff.get("follow_up_tasks", []),
             "inherited_evidence_refs": inherited_evidence_refs,
             "evidence_refs": handoff.get("evidence_refs", []),
             "prior_handoffs": [
@@ -424,17 +596,31 @@ def dispatch_task(workflow, task_id, model, claude_bin="claude",
         if current and current["status"] == "running":
             workflow.store.update_task(task_id, "failed", {"error": str(exc)})
             workflow.store.finish_agent_run_for_task(task_id, "failed")
+        try:
+            timed_out = "timeout" in str(exc).lower()
+            sessions.transition(session_id, "timed_out" if timed_out else "failed",
+                                detail={"error": str(exc)[:500]})
+        except AgentSessionError:
+            pass                      # already settled, or never left 'created'
+        workflow.store.connection.commit()
         if isinstance(exc, DispatchError):
             raise
         raise DispatchError(str(exc)) from exc
 
 
 def dispatch_plan(workflow, engagement_id, model, claude_bin="claude",
-                  timeout_seconds=180):
+                  timeout_seconds=180, *, provider_registry=None, bus=None, graph=None,
+                  on_handoff=None):
     """Drain runnable DAG work, refreshing persisted tasks after every handoff.
 
     Adaptive follow-ups are passive-only and bounded by Workflow. Framework QA
     is intentionally never scheduled as an engagement task.
+
+    Sequential, one task at a time. ``provider_registry``, ``bus``, ``graph`` and
+    ``on_handoff`` are forwarded to :func:`dispatch_task` so this engine honours the provider
+    abstraction and shared intelligence exactly as the concurrent scheduler does; the only
+    difference between the two is how many specialists run at once. See
+    :func:`core.scheduler.run_scheduled_plan` for the concurrent replacement.
     """
     results = []
     processed = set()
@@ -489,7 +675,9 @@ def dispatch_plan(workflow, engagement_id, model, claude_bin="claude",
                      "reason": task_route["reason"], "attempt": task_route["attempt"]})
             try:
                 result = dispatch_task(workflow, item["task_id"], task_model,
-                                       claude_bin, timeout_seconds)
+                                       claude_bin, timeout_seconds,
+                                       provider_registry=provider_registry, bus=bus,
+                                       graph=graph, on_handoff=on_handoff)
                 result["model_route"] = task_route
             except DispatchError as exc:
                 current = workflow.store.connection.execute(
@@ -510,8 +698,12 @@ def dispatch_plan(workflow, engagement_id, model, claude_bin="claude",
                 if retry_model:
                     workflow.store.update_task(item["task_id"], "queued", {"retry_reason": trigger})
                     try:
+                        # The retry must use the same provider as the first attempt;
+                        # otherwise an escalation would silently fall back to the default CLI.
                         result = dispatch_task(workflow, item["task_id"], retry_model,
-                                               claude_bin, timeout_seconds)
+                                               claude_bin, timeout_seconds,
+                                               provider_registry=provider_registry, bus=bus,
+                                               graph=graph, on_handoff=on_handoff)
                         result["model_route"] = {"model": retry_model, "tier": "escalation",
                                                  "reason": trigger, "attempt": 1}
                     except DispatchError as retry_exc:
