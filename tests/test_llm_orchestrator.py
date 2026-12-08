@@ -5,6 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from core.budget import BudgetLedger
+from core.dispatch import DispatchError
+from core.execution_policy import load_limits
 from core.llm_orchestrator import generate_plan
 from core.orchestration import Workflow, WorkflowError
 from scripts.migrate import migrate
@@ -128,11 +131,160 @@ class LLMOrchestratorTests(unittest.TestCase):
         self.assertEqual(self.workflow.status("eng-planner")["tasks"][0]["status"], "queued")
 
     def test_rejects_llm_plan_expanding_scope(self):
-        with self.assertRaisesRegex(WorkflowError, "scope exceeds"):
+        # The planning contract now catches scope expansion before the plan is persisted, so
+        # the planner gets actionable feedback instead of a late opaque failure. Either way
+        # the plan is refused and nothing is created.
+        with self.assertRaises(DispatchError) as caught:
             generate_plan(
                 self.workflow, "eng-planner", "pinned-model",
                 claude_bin=self._fake_cli("outside.example.test"), timeout_seconds=30,
             )
+        self.assertIn("outside.example.test", str(caught.exception))
+        self.assertEqual(self.workflow.status("eng-planner")["tasks"], [])
+
+    def test_workflow_still_refuses_an_out_of_scope_task_directly(self):
+        # The deterministic backstop in Workflow.create_plan is unchanged: a plan reaching it
+        # with an out-of-scope asset is refused even if no planner was involved.
+        with self.assertRaisesRegex(WorkflowError, "scope exceeds"):
+            self.workflow.create_plan("eng-planner", {"tasks": [{
+                "task_key": "out-of-scope",
+                "agent": "recon-agent",
+                "objective": "Review an asset that is not in scope",
+                "completion_criteria": ["must never run"],
+                "scope_subset": ["outside.example.test"],
+                "domain": "web",
+                "skill_tags": ["passive-recon"],
+            }]})
+
+    def test_invalid_skill_tag_is_refused_with_the_real_vocabulary(self):
+        # The reported failure: the planner invented the tag "scope-analysis", which exists
+        # nowhere in the Skill Registry. The gate is not relaxed; the rejection now names the
+        # tags that do exist so a correction attempt can succeed.
+        fake = self.root / "claude-bad-tag"
+        plan = {"tasks": [{
+            "task_key": "scope-verification",
+            "agent": "scope-analyst",
+            "objective": "Verify written authorization and the exact allowlist",
+            "completion_criteria": ["Authorization confirmed"],
+            "scope_subset": ["app.example.test"],
+            "domain": "web",
+            "skill_tags": ["scope-analysis"],
+        }]}
+        fake.write_text(
+            "#!" + sys.executable + "\n"
+            "import json\n"
+            "print(json.dumps({'result': json.dumps(" + repr(plan) + ")}))\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(DispatchError) as caught:
+            generate_plan(
+                self.workflow, "eng-planner", "pinned-model",
+                claude_bin=finalize_fake_cli(fake), timeout_seconds=30,
+            )
+        message = str(caught.exception)
+        self.assertIn("scope-analysis", message)
+        self.assertEqual(self.workflow.status("eng-planner")["tasks"], [])
+        # Every attempt, with its verdict, is on the audit trail.
+        rows = self.workflow.store.connection.execute(
+            "SELECT details_json FROM audit_events WHERE event_type='planner.attempt'"
+        ).fetchall()
+        self.assertEqual(len(rows), 3)       # first attempt plus two bounded corrections
+        self.assertFalse(json.loads(rows[0]["details_json"])["accepted"])
+
+    def test_plan_level_limitations_are_accepted_by_the_schema(self):
+        # The prompt asked for "limitations" while the schema rejected every unknown
+        # property, so a plan that followed the prompt failed validation.
+        fake = self.root / "claude-with-limitations"
+        plan = {
+            "plan_rationale": "Passive prefix only: active execution is not approved.",
+            "limitations": ["No request manifests are available for active reproduction."],
+            "assumptions": ["The supplied inventory is current."],
+            "tasks": [{
+                "task_key": "review-supplied-artifacts",
+                "agent": "recon-agent",
+                "objective": "Review supplied passive inventory for app.example.test",
+                "justification": "Establishes the baseline surface before enumeration.",
+                "limitations": ["Cannot confirm live reachability without active testing."],
+                "priority": 1,
+                "parallel_group": "recon",
+                "completion_criteria": ["Return source-backed observations"],
+                "scope_subset": ["app.example.test"],
+                "domain": "web",
+                "skill_tags": ["passive-recon"],
+            }],
+        }
+        fake.write_text(
+            "#!" + sys.executable + "\n"
+            "import json\n"
+            "print(json.dumps({'result': json.dumps(" + repr(plan) + ")}))\n",
+            encoding="utf-8",
+        )
+        result = generate_plan(
+            self.workflow, "eng-planner", "pinned-model",
+            claude_bin=finalize_fake_cli(fake), timeout_seconds=30,
+        )
+        self.assertEqual(result["corrections_used"], 0)
+        self.assertEqual(result["plan"]["limitations"][0],
+                         "No request manifests are available for active reproduction.")
+        self.assertEqual(len(result["created_tasks"]), 1)
+
+    def test_planner_corrects_an_invalid_first_plan(self):
+        # Reliability: one imperfect generation no longer loses the run. The fake returns an
+        # invalid plan first and a valid one when it is given the correction feedback.
+        fake = self.root / "claude-self-correcting"
+        good = {"tasks": [{
+            "task_key": "scope-verification", "agent": "scope-analyst",
+            "objective": "Verify written authorization and the exact allowlist",
+            "completion_criteria": ["Authorization confirmed"],
+            "scope_subset": ["app.example.test"],
+            "domain": "web", "skill_tags": ["authorization"],
+        }]}
+        bad = {"tasks": [dict(good["tasks"][0], skill_tags=["scope-analysis"])]}
+        fake.write_text(
+            "#!" + sys.executable + "\n"
+            "import json,sys\n"
+            "prompt = sys.stdin.read()\n"
+            "corrected = 'rejected by deterministic validation' in prompt\n"
+            "plan = " + repr(good) + " if corrected else " + repr(bad) + "\n"
+            "print(json.dumps({'result': json.dumps(plan)}))\n",
+            encoding="utf-8",
+        )
+        result = generate_plan(
+            self.workflow, "eng-planner", "pinned-model",
+            claude_bin=finalize_fake_cli(fake), timeout_seconds=30,
+        )
+        self.assertEqual(result["corrections_used"], 1)
+        self.assertEqual(result["plan"]["tasks"][0]["skill_tags"], ["authorization"])
+        self.assertEqual(len(result["created_tasks"]), 1)
+        self.assertTrue(result["attempts"][-1]["accepted"])
+        self.assertFalse(result["attempts"][0]["accepted"])
+
+    def test_spent_request_quota_does_not_block_planning(self):
+        # The reported blocker: manual reconnaissance spent the planner's invented default of
+        # 20 requests and orchestration refused to run at all. An operator-configured quota
+        # now bounds active planning and is reported, but planning still happens.
+        self._approve_active()
+        self.workflow.store.connection.execute(
+            "UPDATE engagements SET rules_json=json_set(rules_json,'$.max_requests_per_engagement',2) "
+            "WHERE engagement_id=?", ("eng-planner",))
+        self.workflow.store.connection.commit()
+        # Manual execution spends the same budget the orchestrator reads: one ledger.
+        ledger = BudgetLedger(self.workflow.store.connection)
+        limits = load_limits(json.loads(self.workflow.store.connection.execute(
+            "SELECT rules_json FROM engagements WHERE engagement_id=?",
+            ("eng-planner",)).fetchone()["rules_json"]))
+        for _ in range(2):
+            reservation = ledger.reserve("eng-planner", limits)
+            ledger.mark_dispatched(reservation)
+            ledger.settle(reservation)
+        result = generate_plan(
+            self.workflow, "eng-planner", "pinned-model",
+            claude_bin=self._fake_cli(), timeout_seconds=30,
+        )
+        self.assertEqual(len(result["created_tasks"]), 1)
+        self.assertEqual(result["budget"]["spent"], 2)
+        self.assertEqual(result["budget"]["limit"], 2)
+        self.assertTrue(any("quota" in item for item in result["plan"]["limitations"]))
 
     def test_refuses_engagement_without_explicit_assets(self):
         self.workflow.store.connection.execute(
