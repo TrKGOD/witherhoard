@@ -81,15 +81,20 @@ class TwoAgentsAtOnceTests(unittest.TestCase):
         self.assertTrue(all(item["session_id"] for item in rows))
         self.assertTrue(all(item["provider"] == "scripted-test-provider" for item in rows))
 
-    def test_concurrency_actually_saves_wall_clock_time(self):
-        # A sequential drain of four 0.3s tasks cannot finish the wave in under 1.2s.
+    def test_concurrency_is_proven_by_persisted_session_windows(self):
+        # Do not use a wall-clock speed threshold here: shared CI runners are noisy.
+        # Prove overlap from the framework's persisted agent-session timestamps instead.
         _, registry, probe = self.lab.provider(delay=0.3)
-        started = time.monotonic()
         result = self._scheduler(registry, max_workers=4).run()
-        elapsed = time.monotonic() - started
         self.assertEqual(result["status"], "completed")
-        self.assertLess(elapsed, 1.2,
-                        f"six tasks with a 0.3s provider took {elapsed:.2f}s: not concurrent")
+        self.assertEqual(probe.max_active, 4)
+        self.assertGreaterEqual(len(probe.overlapping_pairs()), 6)
+
+        with Workflow(self.lab.db, project_root=self.lab.root) as workflow:
+            sessions = AgentSessionStore(workflow.store.connection, self.lab.engagement_id)
+            windows = sessions.concurrency_windows()
+        self.assertEqual(windows["peak_simultaneous_sessions"], 4)
+        self.assertGreaterEqual(len(windows["overlapping_pairs"]), 6)
 
     def test_single_worker_is_still_correct(self):
         # Concurrency is a setting, not a requirement: one worker must still drain the DAG.
@@ -111,12 +116,17 @@ class DependencyOrderingTests(unittest.TestCase):
     def test_dependencies_are_respected_while_running_in_parallel(self):
         order: list = []
         lock = threading.Lock()
+        # Hold all four independent specialists at the same point until each has started.
+        # This proves the intended overlap without relying on scheduler timing or CI load.
+        middle_wave = threading.Barrier(4)
 
         def responder(request):
             context = task_context(request)
             key = context["task"].get("task_key")
             with lock:
                 order.append(("start", key, time.monotonic()))
+            if key in ("web-surface", "api-surface", "js-surface", "auth-review"):
+                middle_wave.wait(timeout=10)
             time.sleep(0.15)
             with lock:
                 order.append(("end", key, time.monotonic()))
