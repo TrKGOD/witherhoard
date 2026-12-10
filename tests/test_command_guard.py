@@ -351,6 +351,10 @@ class RepositoryQaCommandTests(unittest.TestCase):
             ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/a.json",
              "--compare", ".local/b.json", "--max-cycles", "6"],
             ["python3", "scripts/run_discovery_benchmark.py", "--categories", "ssti", "xss"],
+            ["python3", "scripts/run_lab_engagement.py"],
+            ["python3", "scripts/run_lab_engagement.py", "--browser", "--require-all-claims"],
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir", ".local/lab-engagement",
+             "--json-out", ".local/lab-engagement/record.json", "--max-cycles", "6"],
             ["python3", "scripts/validate_config.py"],
             ["python3", "scripts/validate_contracts.py"],
             ["python3", "scripts/validate_agent_tools.py"],
@@ -388,6 +392,17 @@ class RepositoryQaCommandTests(unittest.TestCase):
             ["python3", "scripts/run_discovery_benchmark.py", "--unknown-flag"],
             ["python3", "scripts/run_discovery_benchmark.py", "--json-out", ".local/a.json",
              "--json-out", ".local/b.json"],                                   # repeated flag
+            # The lab engagement writes an engagement database and reports, so its output
+            # directory is confined to `.local/` as tightly as the benchmark's JSON paths.
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir", "/tmp/out"],
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir", "reports"],
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir", ".local/../out"],
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir", ".local"],   # the root itself
+            ["python3", "scripts/run_lab_engagement.py", "--out-dir"],             # value missing
+            ["python3", "scripts/run_lab_engagement.py", "--json-out", ".local/record.txt"],
+            ["python3", "scripts/run_lab_engagement.py", "--max-cycles", "0"],
+            ["python3", "scripts/run_lab_engagement.py", "--compare", ".local/a.json"],
+            ["python3", "scripts/run_lab_engagement.py", "--browser", "--browser"],
         ):
             with self.subTest(command=" ".join(command)):
                 self.assertIsNone(qa_args(command))

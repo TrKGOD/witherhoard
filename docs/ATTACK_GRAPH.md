@@ -77,6 +77,35 @@ supporting evidence, **missing evidence**, required authorization (the authorize
 identities involved), a concrete proposed test, the expected observation, and a risk
 classification. `find_paths` provides generic acyclic traversal.
 
+## Privilege ordering and tenancy (`core/graph/authz.py`)
+
+Two attributes, both **control-plane only**, let the graph say *what kind* of authorization
+failure a path would be:
+
+* `privilege_level` on a `role` node (`GraphIngestor.register_role(..., privilege_level=10)`);
+* `tenant` on an `identity` or `user` node (`register_identity(..., tenant="acme")`).
+
+A level or tenant on an `observed` or `inferred` node is **ignored**, exactly as the
+authorization trust boundary ignores an observed permission edge: application behaviour cannot
+place an identity in a tenant or grant it privilege. An undeclared level reads as `None`, not
+zero — an assumed zero would make every comparison look like an escalation — so a pair with
+nothing declared is reported as *uncharacterised*, with the reason, rather than as horizontal.
+
+`privilege_relation`, `role_escalation` and `crosses_tenant_boundary` return `horizontal`,
+`vertical`, `lateral` or `None`; `identity_privilege_level` takes the maximum of an identity's
+declared roles; `highest_privilege_role` picks the baseline identity for a BFLA comparison.
+`role_permission_inconsistencies` names six contradictions in the declared model (a role with
+no level, a grant with no permission behind it, a permission reaching no function, a function
+granted across levels, an identity holding roles of different privilege, identical roles with
+different declared access) and touches no network.
+
+`characterise_paths` annotates the paths `propose_attack_paths` already found. It **adds no
+path**: horizontal escalation, vertical escalation and a cross-tenant access are the same paired
+read-only comparison a BOLA or BFLA path already proposes, so a separate detector would propose
+a second hypothesis for one pair of requests and spend the engagement's request budget twice.
+What characterisation changes is the identity pair chosen, the finding's name, and the risk —
+a vertical escalation or a declared tenant crossing raises a hypothesis to `critical`.
+
 ## Query interface (`core/graph/query.py`)
 
 `GraphQuery` exposes the planner-facing reads: `endpoints_for_object`,
@@ -95,7 +124,13 @@ query methods, identity comparison, and Browser-report ingestion.
 
 ## Maturity and follow-ups
 
-`lab_verified` against synthetic in-memory engagements. Follow-ups: persist findings/
-evidence lifecycle edges from the validation engine (Phase 4); wire the planner (Phase 3)
-to consume `GraphQuery` + `propose_attack_paths`; add more path detectors (SSRF reachability,
-trust-boundary crossing) as those test families mature.
+`lab_verified` against synthetic in-memory engagements, except `core/graph/authz.py`, which is
+`implemented_unverified` (`tests/test_auth_authz_expansion.py`): the privilege, tenancy and
+consistency functions and the path characterisation have not been driven by a lab engagement,
+and the characterisation itself is not measured by any benchmark route.
+
+Follow-ups: persist findings/evidence lifecycle edges from the validation engine (Phase 4);
+wire the planner (Phase 3) to consume `GraphQuery` + `propose_attack_paths`; add more path
+detectors (SSRF reachability, trust-boundary crossing) as those test families mature. The
+coverage ledger projects the graph's surface into testable cells — see
+[COVERAGE_INTELLIGENCE.md](COVERAGE_INTELLIGENCE.md).

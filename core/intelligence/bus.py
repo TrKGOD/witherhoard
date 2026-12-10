@@ -34,7 +34,7 @@ import hashlib
 import json
 
 from core.redaction import redact_value
-from core.store import new_id, utc_now
+from core.store import immediate_transaction, new_id, utc_now
 
 #: Discovery kinds the bus understands. Unknown kinds are refused so the vocabulary stays
 #: shared: a consumer can rely on what a kind means.
@@ -65,25 +65,7 @@ class DiscoveryBus:
 
     # -- internals ---------------------------------------------------------------------
     def _immediate(self):
-        connection = self.connection
-
-        class _Tx:
-            def __enter__(inner):
-                inner.nested = connection.in_transaction
-                if not inner.nested:
-                    connection.execute("BEGIN IMMEDIATE")
-                return inner
-
-            def __exit__(inner, exc_type, *_):
-                if inner.nested:
-                    return False
-                if exc_type is None:
-                    connection.commit()
-                else:
-                    connection.rollback()
-                return False
-
-        return _Tx()
+        return immediate_transaction(self.connection)
 
     @staticmethod
     def _digest(kind: str, asset, key: str, payload: dict) -> str:

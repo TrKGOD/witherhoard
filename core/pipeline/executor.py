@@ -29,6 +29,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from core.active_executor import (ActiveExecutionError, ActiveHTTPExecutor, _application_match,
                                   _host_matches, _ip_in_scope)
+from core.artifacts import ArtifactStore
 from core.authorization_execution import execute_object_access_comparison
 from core.browser.execution import (DomExecutionProber, ExecutionProbeError, build_probe_url,
                                     capture_execution_evidence, new_execution_probe)
@@ -235,7 +236,11 @@ class PipelineExecutor:
             return {"reason": "function_restriction_not_declared", "needs": [evidence_request(
                 "confirm_function_role_restriction", "the control plane does not restrict this function to a role "
                 "the actor lacks", function=node["key"], actor=actor)]}
-        baseline_role = restricted[0]
+        # The most privileged restricted role, not whichever sorts first: comparing against the
+        # highest-privilege role the actor lacks is what makes the result a vertical-escalation
+        # answer rather than a lateral one. With no declared privilege levels this returns the
+        # alphabetically first role, exactly as before.
+        baseline_role = self.facts.highest_privilege_role(restricted) or restricted[0]
         baseline = next((i["key"] for i in self.graph.nodes("identity") + self.graph.nodes("user")
                          if baseline_role in roles_of(i["key"])
                          and self.identities.secret_headers(i["key"])), None)
@@ -531,14 +536,53 @@ class PipelineExecutor:
             # Never leave the task row 'running': record why the handoff was refused and fail it.
             self.audit("pipeline.handoff_rejected", {"task_id": task_id, "reason": redact(str(exc))[:200]})
             self.store.update_task(task_id, "failed", {"handoff_error": redact(str(exc))[:200]})
+        self._register_artifacts(task_id, evidence_refs)
 
-    def _execute_single(self, hypothesis, strategy, tool, plan) -> dict:
-        """Send one brokered read-only request and let the oracle judge the response alone."""
+    def _register_artifacts(self, task_id: str, evidence_refs: list) -> None:
+        """Catalogue what this task captured -- the artifact-registration step of the flow.
+
+        Every execution path reaches ``_close_task``, so this is the one place the pipeline
+        needs it. It reads back from the vault rather than being told what was captured, which
+        is why the catalogue cannot disagree with the evidence table, and it is idempotent.
+
+        A cataloguing failure is recorded and never propagated: evidence is already stored and
+        hashed, the task's handoff is already accepted, and losing a brokered request's result
+        because its *metadata* could not be filed would be the worse outcome. An uncatalogued
+        artifact is visible to ``backfill_from_evidence`` and to the reporting context.
+        """
+        try:
+            catalogue = ArtifactStore(self.store.connection, self.engagement_id, vault=self.vault)
+            result = catalogue.catalogue_task(task_id, source="deterministic-pipeline")
+            extra = catalogue.catalogue_evidence(evidence_refs, source="deterministic-pipeline")
+        except Exception as exc:  # noqa: BLE001 - never lose captured evidence over metadata
+            self.audit("pipeline.artifact_registration_failed",
+                       {"task_id": task_id, "reason": redact(str(exc))[:200]})
+            return
+        if result["catalogued"] or extra["catalogued"]:
+            self.audit("pipeline.artifacts_registered",
+                       {"task_id": task_id,
+                        "artifacts": result["catalogued"] + extra["catalogued"]})
+
+    def _send_single_probe(self, hypothesis, strategy, plan) -> dict:
+        """Send one brokered read-only probe and return the validation request it produced.
+
+        Everything up to, and not including, the oracle's judgement: scope subset, pinned
+        manifest, task, broker execution, evidence check, and the validation request built from
+        the two artifacts the broker stored. Returns either ``{"inconclusive": result}`` -- the
+        caller returns that unchanged -- or the request and its context.
+
+        Factored out of :meth:`_execute_single` because a *retest* needs exactly this and nothing
+        else: fresh evidence, collected the only way this framework collects any, with the verdict
+        left to the independent validator that judges every other claim. A second copy of the
+        manifest, the task and the evidence check would be a second set of controls to keep in
+        step with these.
+        """
         hid = hypothesis["hypothesis_id"]
         subset = self._scope_subset(plan["url"])
         if not subset:
-            return self._inconclusive("target_outside_engagement_assets", [evidence_request(
-                "scope_review", "the target is not covered by an explicit engagement asset")])
+            return {"inconclusive": self._inconclusive(
+                "target_outside_engagement_assets", [evidence_request(
+                    "scope_review", "the target is not covered by an explicit engagement asset")])}
         nonce = uuid.uuid4().hex[:10]
         manifest = {
             "request_id": f"pl-{nonce}-r", "method": plan["method"], "url": plan["url"],
@@ -559,26 +603,27 @@ class PipelineExecutor:
             self.workflow.start_task(task_id, model="deterministic-pipeline")
             HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
         except (WorkflowError, ActiveExecutionError, OSError) as exc:
-            return self._inconclusive("plan_refused", [evidence_request(
-                "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])
+            return {"inconclusive": self._inconclusive("plan_refused", [evidence_request(
+                "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])}
 
         try:
             result = self.http.execute_request_file(self.engagement_id, task_id, pinned[0]["path"])
         except ActiveExecutionError as exc:
             self._close_task(task_id, subset, ok=False, evidence_refs=[],
                              summary="Execution was refused: " + redact(str(exc))[:160])
-            return self._inconclusive("execution_refused", [evidence_request(
+            return {"inconclusive": self._inconclusive("execution_refused", [evidence_request(
                 "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))],
-                task_id=task_id)
+                task_id=task_id)}
 
         refs = list(result.get("evidence_refs") or [])
         if len(refs) < 2:
             self._close_task(task_id, subset, ok=False, evidence_refs=refs,
                              summary="The probe did not produce both request and response evidence.")
-            return self._inconclusive("incomplete_evidence", [evidence_request(
+            return {"inconclusive": self._inconclusive("incomplete_evidence", [evidence_request(
                 "reconcile_partial_execution", "the broker did not record both artifacts; the execution "
                 "ledger shows its state and an operator must decide whether to re-plan", task_id=task_id)],
-                evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id, executed=True)
+                evidence_refs=refs, execution_id=result.get("execution_id"), task_id=task_id,
+                executed=True)}
 
         # Only the part of the probe's description that the validation contract still accepts from
         # a caller travels with the request -- the contract names those keys, and derives the rest
@@ -590,6 +635,53 @@ class PipelineExecutor:
         request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
                    "marker": plan["marker"], "payload": plan["payload"], **detail,
                    "evidence": {"request": refs[0], "response": refs[1]}}
+        return {"request": request, "evidence_refs": refs, "result": result, "task_id": task_id,
+                "subset": subset}
+
+    def retest_probe(self, hypothesis: dict) -> dict:
+        """Collect fresh evidence for a ``single``-shape hypothesis, through the broker, and stop.
+
+        This is the retest evidence path the regression engine needed and the framework did not
+        have: ``RegressionTester.retest`` takes a validation request, and before this nothing but
+        a test could build one. The probe is planned, authorized and sent exactly as an ordinary
+        pipeline probe is -- same policy, same pinned manifest, same scope-enforcing broker, same
+        vault -- and then it stops. No oracle is consulted, no finding is proposed and no
+        lifecycle transition happens here: judging the evidence is the independent validator's
+        job, which is the whole point of a retest.
+
+        Returns ``{"request": <validation request>, "evidence_refs": [...],
+        "execution_ids": [...], "task_id": ...}``, or ``{"blocked": <reason>, ...}`` when no probe
+        could be sent.
+        """
+        strategy = STRATEGIES.get(hypothesis.get("category"))
+        if strategy is None or not strategy.automated or strategy.shape != "single":
+            return {"blocked": "no_single_request_retest_for:" + str(hypothesis.get("category"))}
+        plan = self._plan_parameter_probe(dict(hypothesis), strategy)
+        if "needs" in plan:
+            return {"blocked": plan["reason"], "evidence_requests": plan["needs"]}
+        sent = self._send_single_probe(dict(hypothesis), strategy, plan)
+        if "inconclusive" in sent:
+            outcome = sent["inconclusive"]
+            return {"blocked": outcome["reason"], "evidence_requests": outcome["evidence_requests"],
+                    "task_id": outcome.get("task_id")}
+        execution_id = sent["result"].get("execution_id")
+        self._close_task(sent["task_id"], sent["subset"], ok=True,
+                         evidence_refs=sent["evidence_refs"],
+                         summary=f"Retest evidence collected for {strategy.title.lower()}; the "
+                                 "verdict is the independent validator's.")
+        return {"request": sent["request"], "evidence_refs": sent["evidence_refs"],
+                "execution_ids": [execution_id] if execution_id else [],
+                "execution_id": execution_id, "task_id": sent["task_id"],
+                "url": plan["url"], "parameter": plan["parameter"]}
+
+    def _execute_single(self, hypothesis, strategy, tool, plan) -> dict:
+        """Send one brokered read-only request and let the oracle judge the response alone."""
+        hid = hypothesis["hypothesis_id"]
+        sent = self._send_single_probe(hypothesis, strategy, plan)
+        if "inconclusive" in sent:
+            return sent["inconclusive"]
+        request, refs, result = sent["request"], sent["evidence_refs"], sent["result"]
+        task_id, subset = sent["task_id"], sent["subset"]
         try:
             record = self.engine.validate(request)
         except ValidationError as exc:
@@ -833,7 +925,13 @@ class PipelineExecutor:
             return self._inconclusive("reflection_confound", [evidence_request(
                 "possible_reflection_confound", "the endpoint reflects the injected payload back in its "
                 "response; a response differential here would not establish a SQL-logic difference",
-                parameter=plan["parameter"])], evidence_refs=all_refs, task_id=task_id, executed=True)
+                parameter=plan["parameter"])], evidence_refs=all_refs, task_id=task_id,
+                # Three requests really went out, so the outcome names them. Reporting none left
+                # the coverage ledger with a task reference where an execution id belongs, and
+                # the surface facets this test exercised with nothing named at all.
+                execution_id=results["false_case"].get("execution_id"),
+                execution_ids=[results[role].get("execution_id") for role in roles],
+                executed=True)
 
         request = {"vulnerability_class": strategy.vulnerability_class, "hypothesis_id": hid,
                    "evidence": {role: results[role]["evidence_refs"][1] for role in roles}}

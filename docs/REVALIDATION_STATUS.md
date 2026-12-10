@@ -114,3 +114,9 @@ After a safety stop during this work I did **not** build exploit-oriented probe 
    classes with no code at all — XXE, NoSQL, file upload, mass assignment,
    authentication/session, OAuth/OIDC, JWT (#11), and a container-based benchmark against a
    real application, which is blocked on a container runtime (#12).
+6. The evidence & artifact program is now measured by one real engagement against the local
+   vulnerable lab — see [`LAB_ENGAGEMENT.md`](LAB_ENGAGEMENT.md) for what it established and,
+   more usefully, the list of paths it did not reach. The two new entries in
+   [`CAPABILITY_AUDIT.md`](CAPABILITY_AUDIT.md) §5 (#17 the gap-reporting paths no engagement has
+   taken, #18 `independently_validated` packages and the two unproduced retest outcomes) are what
+   is left before those subsystems are `lab_verified` without qualification.

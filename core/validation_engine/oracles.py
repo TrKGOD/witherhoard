@@ -483,6 +483,104 @@ def security_header(request: dict) -> dict:
     return {"disposition": disposition, "explanation": explanation, "comparison": comparison}
 
 
+# -- authentication and session configuration ------------------------------------------------
+# These four follow `security_header`'s shape: the caller names which weakness is under test and
+# the oracle says whether the evidence carries it. One claim per record, deterministic, and no
+# secret in the verdict -- `core/auth/analysis.py` returns structure and attribute flags only.
+
+
+def _weakness_outcome(analysis, weakness, vocabulary, *, subject: str) -> dict:
+    if weakness not in vocabulary:
+        raise OracleError(f"{subject} requires a weakness from " + ", ".join(sorted(vocabulary)))
+    present = weakness in analysis["weaknesses"]
+    comparison = {"weakness": weakness, "present": present,
+                  "weaknesses_observed": analysis["weaknesses"], "analysis": analysis}
+    if present:
+        return {"disposition": SUPPORTED, "comparison": comparison,
+                "explanation": f"The evidence carries '{weakness}'. " + analysis["note"]}
+    return {"disposition": REFUTED, "comparison": comparison,
+            "explanation": f"The evidence does not carry '{weakness}'. " + analysis["note"]}
+
+
+def session_management(request: dict) -> dict:
+    """Session cookie configuration, from the attribute flags the broker recorded."""
+    from core.auth.analysis import SESSION_WEAKNESSES, AuthAnalysisError, analyze_session_cookies
+    try:
+        analysis = analyze_session_cookies(request.get("cookie_security_flags"))
+    except AuthAnalysisError as exc:
+        return {"disposition": INCONCLUSIVE, "explanation": str(exc), "comparison": {},
+                "evidence_requests": [evidence_request(
+                    "capture_response_with_cookies",
+                    "a response artifact recording Set-Cookie attribute flags is required")]}
+    if not analysis["cookies"]:
+        return {"disposition": INCONCLUSIVE,
+                "explanation": "This response sets no cookie, so it says nothing about session "
+                               "configuration.",
+                "comparison": {"analysis": analysis},
+                "evidence_requests": [evidence_request(
+                    "capture_session_establishing_response",
+                    "capture the response that establishes the session")]}
+    return _weakness_outcome(analysis, str(request.get("weakness", "")),
+                             SESSION_WEAKNESSES, subject="session_management")
+
+
+def jwt(request: dict) -> dict:
+    """JWT structure as issued. The signature is neither verified nor forged."""
+    from core.auth.analysis import JWT_WEAKNESSES, analyze_jwt, find_jwt
+    token = find_jwt(request.get("response_body"))
+    if token is None:
+        return {"disposition": INCONCLUSIVE,
+                "explanation": "No JWT-shaped token is present in this response.",
+                "comparison": {},
+                "evidence_requests": [evidence_request(
+                    "capture_token_response",
+                    "capture a response that carries the token (for example the token "
+                    "endpoint's), so its structure can be read from evidence")]}
+    analysis = analyze_jwt(token)
+    outcome = _weakness_outcome(analysis, str(request.get("weakness", "")), JWT_WEAKNESSES,
+                                subject="jwt")
+    # The token itself is deliberately absent from the comparison: a validation record is read
+    # by people and quoted in reports, and a bearer token in one is a credential leak.
+    outcome["comparison"]["token_recorded"] = False
+    return outcome
+
+
+def oauth2(request: dict) -> dict:
+    """OAuth 2.0 authorization request parameters, from the URL the broker recorded."""
+    from core.auth.analysis import (OAUTH_REQUEST_WEAKNESSES, AuthAnalysisError,
+                                    analyze_oauth_authorization_request)
+    try:
+        analysis = analyze_oauth_authorization_request(request.get("request_url"))
+    except AuthAnalysisError as exc:
+        return {"disposition": INCONCLUSIVE, "explanation": str(exc), "comparison": {},
+                "evidence_requests": [evidence_request(
+                    "capture_authorization_request",
+                    "a request artifact for the authorization endpoint is required")]}
+    return _weakness_outcome(analysis, str(request.get("weakness", "")),
+                             OAUTH_REQUEST_WEAKNESSES, subject="oauth2")
+
+
+def oidc(request: dict) -> dict:
+    """OAuth 2.0 / OpenID Connect discovery metadata (public, no credential involved)."""
+    from core.auth.analysis import (METADATA_WEAKNESSES, AuthAnalysisError,
+                                    analyze_authorization_server_metadata)
+    try:
+        analysis = analyze_authorization_server_metadata(
+            request.get("response_body"), expected_issuer=request.get("expected_issuer"))
+    except AuthAnalysisError as exc:
+        return {"disposition": INCONCLUSIVE, "explanation": str(exc), "comparison": {},
+                "evidence_requests": [evidence_request(
+                    "capture_discovery_document",
+                    "a response artifact holding the authorization server's discovery "
+                    "document is required")]}
+    outcome = _weakness_outcome(analysis, str(request.get("weakness", "")),
+                                METADATA_WEAKNESSES, subject="oidc")
+    if request.get("weakness") == "issuer_mismatch":
+        outcome["comparison"]["expected_issuer_declared_by_caller"] = bool(
+            request.get("expected_issuer"))
+    return outcome
+
+
 ORACLES = {
     "object_authorization": object_authorization,
     "function_authorization": function_authorization,
@@ -493,4 +591,8 @@ ORACLES = {
     "ssti": ssti,
     "path_traversal": path_traversal,
     "security_header": security_header,
+    "session_management": session_management,
+    "jwt": jwt,
+    "oauth2": oauth2,
+    "oidc": oidc,
 }

@@ -90,6 +90,40 @@ engagement is `active`, `execution_enabled` and `authorization_verified` and an 
 supplied. It never executes anything not marked `READY`, never auto-runs state-changing
 tests, and the executor cannot widen authorization — it only reports an observation.
 
+## Granular coverage
+
+The planner is the **only** planner: there is no second one. It keeps the coverage ledger
+(`core/coverage/`, see [COVERAGE_INTELLIGENCE.md](COVERAGE_INTELLIGENCE.md)) as a projection of
+what it does, and reads the ledger's gaps as one more source of candidates.
+
+- `declare_surface()` runs once per `run()`, so every discovered element exists as a cell at
+  `NOT_TESTED` — a gap with a name, rather than an absence nobody can query.
+- `sync_from_hypotheses()` at the end of each candidate refresh records what the planner now
+  intends, as `PLANNED` — never as coverage.
+- `start_for_hypothesis()` before execution, `record_hypothesis_outcome()` after it. An
+  executor that reports a conclusion without an execution is downgraded to `INCONCLUSIVE` with
+  reason `conclusion_without_execution`; the ledger refuses `SUPPORTED`, `REFUTED` or `TESTED`
+  on an unexecuted cell in Python **and** in SQLite.
+- `coverage_proposals_per_cycle` (default 5, max 25) bounds how many gap proposals enter a
+  cycle. They become ordinary hypotheses through `candidate_from_proposal` and face the same
+  policy, scope and budget checks as any other; the proposer only ever proposes the five
+  classes a parameter name can decide, and never `ssrf`, which needs an operator-run listener.
+- Every ledger call goes through `_coverage_call`, which audits `planner.coverage_failed` and
+  **never raises**: a coverage bookkeeping error must not abort an engagement's testing.
+
+`AdaptivePlanner.coverage()` therefore reports both views — the hypothesis counts (what the
+planner did) and a `granular` block (what the engagement covered). They answer different
+questions and are deliberately not merged.
+
+## Authorization characterisation
+
+Hypotheses on authorization paths carry what the control plane declares about the two sides: the
+privilege relation (`horizontal` / `vertical` / `lateral`) and whether the access crosses a
+declared tenant boundary, from `core/graph/authz.py`. A vertical escalation or a tenant crossing
+raises the hypothesis's risk to `critical`; with nothing declared, the notes say the relation is
+**not characterised** rather than assuming one. No extra hypothesis and no extra request comes
+from this — see [EXPLOIT_VALIDATION.md](EXPLOIT_VALIDATION.md).
+
 ## Observability
 
 Every selected task writes a `planner_decisions` row with: why it was selected (score +
@@ -114,4 +148,6 @@ an LLM proposal blocked by policy, and decision-record observability.
 
 Wire the real executor through the broker + Phase 4 validation engine; feed `GraphQuery`
 coverage signals into `coverage_value`; add contradictory-evidence handling and
-`DEFERRED→READY` re-activation as validation results arrive.
+`DEFERRED→READY` re-activation as validation results arrive. The coverage-gap proposer has not
+been driven by a lab engagement, so its contribution to a run's selection remains
+`implemented_unverified`.

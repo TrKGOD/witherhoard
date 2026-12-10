@@ -6,6 +6,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from core.store import StateStore, utc_now
 from core.evidence import EvidenceVault, EvidenceError
 from core.active_executor import _validate_request, _validate_request_scope
+from core.artifacts.model import STATES_WITH_EVIDENCE
 from core.execution_policy import validate_execution_limits
 from scripts.skill_registry import load_registry, select_skills
 from core.evidence_contracts import validate_evidence_contract, EvidenceContractError
@@ -419,19 +420,24 @@ class Workflow:
             for update in handoff["subsystem_updates"]:
                 if not set(update["evidence_refs"]) <= set(handoff["evidence_refs"]):
                     raise WorkflowError("Subsystem updates may reference only handoff evidence")
-        # Artifact claims are metadata, not proof. Any artifact marked collected must
-        # match a registered evidence record by engagement, path and digest.
+        # Artifact claims are metadata, not proof. Any artifact whose state claims stored bytes
+        # must match a registered evidence record by engagement, path and digest. The set comes
+        # from core.artifacts.model so that adding a state cannot quietly skip this check: a
+        # `generated` artifact substantiates nothing, but it does have bytes, and a handoff that
+        # names bytes nobody can verify is not a handoff.
         for artifact in handoff.get("evidence_artifacts", []):
-            if artifact["collection_status"] in {"collected", "redacted_copy"}:
+            if artifact["collection_status"] in STATES_WITH_EVIDENCE:
                 if artifact.get("sha256") is None:
-                    raise WorkflowError("Collected evidence artifacts require a SHA-256 digest")
+                    raise WorkflowError("An evidence artifact with stored bytes requires a "
+                                        "SHA-256 digest")
                 row_match = self.store.connection.execute(
                     """SELECT evidence_id FROM evidence
                        WHERE engagement_id=? AND local_path=? AND sha256=?""",
                     (row["engagement_id"], artifact["path"], artifact["sha256"]),
                 ).fetchone()
                 if row_match is None or row_match["evidence_id"] not in handoff["evidence_refs"]:
-                    raise WorkflowError("Collected artifact must match a registered evidence reference")
+                    raise WorkflowError("An artifact with stored bytes must match a registered "
+                                        "evidence reference")
                 try:
                     verification = EvidenceVault(self.store, self.project_root).verify(row_match["evidence_id"])
                 except (EvidenceError, OSError) as exc:

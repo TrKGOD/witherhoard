@@ -20,12 +20,15 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from core.browser.execution import EXECUTED, NOT_EXECUTED, ExecutionObservation
+from core.coverage import CoverageLedger
 from core.execution_ledger import ExecutionLedger
 from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory, build_pipeline_registry
 from core.pipeline.executor import (PipelineExecutor, _SQLI_BASELINE_VALUE,
                                    _SQLI_FALSE_VALUE, _SQLI_TRUE_VALUE)
 from core.planner import PlannerBudget
+from core.regression import REGRESSION_DETECTED, RegressionTester
+from core.regression.stage import RETEST_VALIDATOR
 from core.validation_engine import ValidationRecordStore
 from tests.lab import LabEngagement
 
@@ -387,6 +390,233 @@ class TenStepAcceptanceTests(PipelineBase):
     def pipeline_vault(self):
         from core.evidence import EvidenceVault
         return EvidenceVault(self.lab.workflow.store, self.lab.root)
+
+
+class CoverageLedgerWiringTests(PipelineBase):
+    """The granular coverage ledger on the *ordinary* entrypoint, not an opt-in a test supplies.
+
+    `AdaptivePlanner` has accepted a ledger since the coverage subsystem landed and nothing in
+    production passed one, so no real engagement ever wrote a coverage cell -- the subsystem was
+    reachable from its tests alone. These tests pin the wiring and the one property that makes a
+    written cell worth reading: every cell that claims a test ran names an execution that
+    resolves in the execution ledger.
+    """
+    reflect = "raw"
+    sqli_vulnerable = True
+
+    def test_the_ordinary_entrypoint_carries_a_coverage_ledger(self):
+        self.assertIsInstance(self.pipeline().coverage_ledger, CoverageLedger)
+        self.assertIsNone(AssessmentPipeline(
+            self.lab.workflow, self.lab.engagement_id, IdentityDirectory(IDENTITIES),
+            project_root=self.lab.root, coverage=False).coverage_ledger)
+
+    def test_a_real_run_writes_cells_that_name_the_executions_behind_them(self):
+        pipeline = self.pipeline()
+        pipeline.discover(self.origin + "/")
+        self.seed_control_plane(declare_owner=True)
+        report = pipeline.run()
+        self.assertGreater(report["cycles_run"], 0)
+
+        cells = [dict(row) for row in self.connection.execute(
+            "SELECT * FROM coverage_items WHERE engagement_id=?", (self.lab.engagement_id,))]
+        self.assertTrue(cells)
+        executed = [cell for cell in cells if cell["executed"]]
+        self.assertTrue(executed, "a run that sent probes recorded no executed coverage")
+
+        # Every executed cell names a ledger execution of this engagement -- no task
+        # pseudo-reference, no dangling id, nothing from another engagement.
+        owned = {row["execution_id"] for row in self.connection.execute(
+            "SELECT execution_id FROM executions WHERE engagement_id=?", (self.lab.engagement_id,))}
+        self.assertEqual([cell["subject_key"] for cell in executed
+                          if cell["last_execution_id"] not in owned], [])
+
+        # And a conclusion still requires an execution, on the live path as in the unit tests.
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) AS n FROM coverage_items WHERE engagement_id=? AND executed=0 "
+            "AND state IN ('SUPPORTED','REFUTED')", (self.lab.engagement_id,)).fetchone()["n"], 0)
+
+    def test_a_coverage_failure_never_costs_the_engagement_an_outcome(self):
+        # Bookkeeping is not the assessment: a broken ledger is audited and the run goes on.
+        class Broken(CoverageLedger):
+            def declare_surface(self, *_args, **_kwargs):
+                raise RuntimeError("coverage unavailable")
+
+            def sync_from_hypotheses(self, *_args, **_kwargs):
+                raise RuntimeError("coverage unavailable")
+
+        audited = []
+        pipeline = AssessmentPipeline(
+            self.lab.workflow, self.lab.engagement_id, IdentityDirectory(IDENTITIES),
+            project_root=self.lab.root, audit=lambda event, details: audited.append(event),
+            budget=PlannerBudget(max_cycles=1, max_tasks=10, select_per_cycle=5))
+        pipeline.coverage_ledger = Broken(self.connection, self.lab.engagement_id,
+                                          graph=pipeline.graph)
+        pipeline.discover(self.origin + "/")
+        self.seed_control_plane(declare_owner=True)
+        report = pipeline.run()
+        self.assertGreater(report["cycles_run"], 0)
+        self.assertIn("planner.coverage_failed", audited)
+        self.assertGreater(len(self.http_executions()), 0)
+
+
+class RetestProbeTests(PipelineBase):
+    """`PipelineExecutor.retest_probe`: fresh evidence for a retest, and no second verdict.
+
+    A regression retest needs evidence collected now, through the broker, against a finding that
+    was judged earlier. It must not re-adjudicate: the retest's own validator decides, from the
+    evidence this returns. Only the one-request shapes can be retested this way, and a shape that
+    cannot says so rather than returning something a caller might mistake for evidence.
+    """
+    reflect = "raw"
+
+    def _hypothesis(self, category="xss"):
+        pipeline = self.pipeline()
+        pipeline.discover(self.origin + "/")
+        pipeline.run()
+        row = self.hypothesis(category=category)
+        self.assertIsNotNone(row, "the fixture produced no " + category + " hypothesis")
+        return pipeline, dict(row)
+
+    def test_a_retest_collects_fresh_evidence_through_the_broker(self):
+        pipeline, row = self._hypothesis()
+        before = len(self.http_executions())
+        probe = pipeline.executor.retest_probe(row)
+        self.assertNotIn("blocked", probe)
+        self.assertEqual(probe["execution_ids"], [probe["execution_id"]])
+        self.assertGreater(len(self.http_executions()), before)      # it really sent one
+        self.assertTrue(probe["evidence_refs"])
+        for ref in probe["evidence_refs"]:
+            self.assertTrue(pipeline.executor.vault.verify(ref)["valid"], ref)
+        self.assertIn(self.origin, probe["url"])
+
+    def test_a_retest_records_no_second_verdict_of_its_own(self):
+        pipeline, row = self._hypothesis()
+        findings = self.connection.execute("SELECT COUNT(*) AS n FROM findings").fetchone()["n"]
+        status = self.connection.execute(
+            "SELECT status FROM planner_hypotheses WHERE hypothesis_id=?",
+            (row["hypothesis_id"],)).fetchone()["status"]
+        pipeline.executor.retest_probe(row)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) AS n FROM findings").fetchone()["n"], findings)
+        self.assertEqual(self.connection.execute(
+            "SELECT status FROM planner_hypotheses WHERE hypothesis_id=?",
+            (row["hypothesis_id"],)).fetchone()["status"], status)
+
+    def test_a_shape_that_cannot_be_retested_this_way_says_so(self):
+        pipeline, row = self._hypothesis()
+        for category in ("idor_bola", "sqli", "ssrf", "telepathy"):
+            probe = pipeline.executor.retest_probe({**row, "category": category})
+            self.assertIn("blocked", probe)
+            self.assertIn(str(category), probe["blocked"])
+            self.assertNotIn("evidence_refs", probe)
+
+
+class RetestStageWiringTests(PipelineBase):
+    """The retest stage, reached from the ordinary entrypoint, against the live fixture.
+
+    `tests/test_retest_stage.py` covers what the stage selects and refuses, and
+    `tests/test_lab_engagement.py` drives a retest that really sends a request. What can only be
+    shown here is that the stage is *wired*: `AssessmentPipeline.run` reaches it, it recovers the
+    hypothesis behind a real finding, and it calls the real executor. Before this the engine
+    judged retests correctly and nothing ever asked, so a fix went unnoticed
+    (`docs/CAPABILITY_AUDIT.md` section 3 item 5).
+
+    The finding here is a BOLA one, whose shape has no single-request retest. That makes it the
+    useful case for wiring: the stage must reach the executor and then record *why* it could not
+    retest, rather than reporting an outcome it never established.
+
+    The fixture is the permissive one -- cross-identity access succeeds -- because a BOLA finding
+    is what this test needs and an enforcing fixture correctly produces none.
+    """
+    enforce_ownership = False
+
+    def _engagement(self):
+        pipeline = self.pipeline()
+        pipeline.discover(self.origin + "/")
+        self.seed_control_plane(declare_owner=True)
+        report = pipeline.run()
+        return pipeline, report
+
+    def _resolved_finding(self):
+        """Walk a validated finding to `resolved`, as an operator claiming a fix would."""
+        row = self.connection.execute(
+            "SELECT finding_id,proposed_by FROM findings WHERE engagement_id=? AND status=? "
+            "ORDER BY created_at LIMIT 1", (self.lab.engagement_id, "validated")).fetchone()
+        self.assertIsNotNone(row, "the fixture confirmed no finding to resolve")
+        self.store = self.lab.workflow.store
+        self.store.transition_finding(row["finding_id"], "reported", "report-agent")
+        self.store.transition_finding(row["finding_id"], "resolved", "report-agent")
+        return row["finding_id"]
+
+    def test_the_ordinary_entrypoint_runs_the_retest_stage(self):
+        _pipeline, report = self._engagement()
+        self.assertIn("retests", report)
+        self.assertIn("considered", report["retests"])
+        # Nothing is resolved yet, so there is nothing to retest and nothing was sent.
+        self.assertEqual(report["retests"]["considered"], 0)
+        self.assertEqual(report["retests"]["retested"], [])
+
+    def test_a_claimed_fix_is_picked_up_without_being_asked(self):
+        pipeline, _report = self._engagement()
+        finding_id = self._resolved_finding()
+        report = pipeline.run()
+        retests = report["retests"]
+        self.assertEqual(retests["considered"], 1)
+        [entry] = retests["skipped"]
+        self.assertEqual(entry["finding_id"], finding_id)
+        # It reached the real executor and recovered the hypothesis the finding came from.
+        self.assertTrue(entry["hypothesis_id"])
+        self.assertEqual(self.connection.execute(
+            "SELECT category FROM planner_hypotheses WHERE hypothesis_id=?",
+            (entry["hypothesis_id"],)).fetchone()["category"], "idor_bola")
+        # And then said why it could not retest, rather than reporting an outcome.
+        self.assertEqual(entry["reason"], "no_single_request_retest_for:idor_bola")
+        self.assertNotIn("outcome", entry)
+        self.assertEqual(self.connection.execute(
+            "SELECT status FROM findings WHERE finding_id=?",
+            (finding_id,)).fetchone()["status"], "resolved")
+        self.assertEqual(RegressionTester(
+            self.lab.workflow.store, self.lab.engagement_id,
+            pipeline.executor.vault).history(finding_id), [])
+
+    def test_a_retest_that_cannot_run_sends_nothing(self):
+        pipeline, _report = self._engagement()
+        self._resolved_finding()
+        before = len(self.http_executions())
+        hits = len(AccessPolicyFixture.hits)
+        pipeline.run()
+        self.assertEqual(len(self.http_executions()), before)
+        self.assertEqual(len(AccessPolicyFixture.hits), hits)
+
+    def test_the_retest_is_not_judged_by_the_agent_that_proposed_the_finding(self):
+        pipeline, _report = self._engagement()
+        finding_id = self._resolved_finding()
+        proposer = self.connection.execute(
+            "SELECT proposed_by FROM findings WHERE finding_id=?",
+            (finding_id,)).fetchone()["proposed_by"]
+        self.assertEqual(proposer, pipeline.executor.PROPOSER)
+        self.assertNotEqual(RETEST_VALIDATOR, proposer)
+        pipeline.run()
+
+    def test_a_finding_the_stage_could_not_retest_stays_visible_as_a_gap(self):
+        # A skip writes no history, so the finding is still due next run. That is the right side
+        # to err on for a *blocked* retest: an unretestable claimed fix is a gap an operator has
+        # to see, and re-selecting it costs nothing because no request is sent.
+        pipeline, _report = self._engagement()
+        self._resolved_finding()
+        self.assertEqual(pipeline.run()["retests"]["considered"], 1)
+        again = pipeline.run()["retests"]
+        self.assertEqual(again["considered"], 1)
+        self.assertEqual(again["retested"], [])
+        self.assertTrue(again["skipped"][0]["reason"])
+
+    def test_the_stage_can_be_turned_off(self):
+        pipeline = AssessmentPipeline(
+            self.lab.workflow, self.lab.engagement_id, IdentityDirectory(IDENTITIES),
+            project_root=self.lab.root, retest=False,
+            budget=PlannerBudget(max_cycles=1, max_tasks=4, select_per_cycle=2))
+        self.assertFalse(pipeline.retest_enabled)
+        self.assertNotIn("retests", pipeline.run())
 
 
 class NegativeCaseTests(PipelineBase):

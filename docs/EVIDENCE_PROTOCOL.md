@@ -4,18 +4,32 @@
 Every candidate finding should have an evidence package that lets another tester understand the claim, reproduce it safely where authorized, and distinguish observed behavior from a proposed test. Evidence quality is part of the finding's acceptance criteria, not a report-writing afterthought.
 
 ## Storage layout
-Store engagement artifacts locally, never in Git:
+
+Engagement artifacts stay local, never in Git. **The layout below is what the implementation
+actually does**, and it is not the per-finding directory tree earlier versions of this document
+described.
+
+Bytes live once, content-addressed, in the Evidence Vault:
 
 ```text
-.local/evidence/<finding-id>/
-├── screenshots/
-├── requests/
-├── responses/
-├── reproduction.md
-└── manifest.json
+.local/evidence/<engagement_id>/<sha256-of-stored-bytes><suffix>
 ```
 
-Use `templates/evidence-manifest.schema.json`. Reference artifacts by stable relative path and artifact_id. Preserve originals; create separate sanitized report copies.
+Where an artifact *belongs* is a **logical** path, derived in the database by
+`core.artifacts.model.logical_path` and rooted at `engagements/<engagement_id>/`
+(executions, findings, reproduction packages, imports, reports). One artifact can appear in
+several findings' manifests; it is still one row and one file. The full tree, the path
+precedence rules and the schema are in [ARTIFACT_MANAGEMENT.md](ARTIFACT_MANAGEMENT.md).
+
+A **manifest is derived on every call** from `artifacts`, `artifact_findings`, `evidence` and
+`validation_records` (`core.artifacts.manifest`). There is no `manifest.json` that the framework
+maintains as a second source of truth; one is written only by an explicit export
+(`core.artifacts.export`), for handing a package to someone else, and
+`verify_manifest()` can later check an exported copy against current state.
+
+Preserve originals. A sanitized copy is a **new** `redacted_copy` artifact carrying a
+`redacted_from` relationship to the retained original; nothing is overwritten and nothing is
+silently relabelled.
 
 ## Required evidence categories
 - **Screenshots:** capture the relevant application state and result, with enough surrounding context to identify the behavior. Use numbered names such as `01-request-context.png` and `02-observed-impact.png`. Do not crop away context needed to interpret the result.
@@ -25,14 +39,34 @@ Use `templates/evidence-manifest.schema.json`. Reference artifacts by stable rel
 - **Reproduction notes:** list prerequisites, exact steps, expected behavior, observed behavior, cleanup (if applicable), and environment details.
 
 ## Evidence state vocabulary
+
+Six states, as implemented in `core.artifacts.model`:
+
 - `collected`: authentic artifact exists and was supplied/collected.
 - `proposed_not_executed`: a request or procedure was drafted but not run.
 - `missing`: evidence is required but has not been collected.
 - `redacted_copy`: sanitized derivative of a retained original.
+- `generated`: produced by this framework — a reproduction script, a PoC document. **Generation
+  is not execution**, and a generated file is never evidence that the vulnerability was
+  reproduced.
+- `validated`: a validation record that itself verified these bytes against the vault judged
+  this artifact. Reached only through `mark_validated`, never inferred.
 
 Never label a proposed request as collected. Never invent screenshots, responses, timestamps, or successful reproduction outcomes. If collection status cannot be established, use `missing` and explain the limitation.
 
+An evidence gap is reported as a gap. `missing_for_finding()` reports both what was explicitly
+booked as `missing` and what `core.evidence_contracts.CLASS_REQUIREMENTS` requires but no
+substantiating artifact provides, and the reporting engine carries both per finding.
+
 ## Reproduction package
+
+Generated packages are produced by `core.reproduction` — see
+[REPRODUCTION_PACKAGES.md](REPRODUCTION_PACKAGES.md) for the `generated` →
+`executed` → `independently_validated` states, the one-format-per-class rule, and the
+environment placeholders that keep credentials out of generated files. The generator has no
+network transport at all, and every executable file it renders refuses to send anything until
+invoked with `--confirm-authorized`.
+
 The exploitation-agent should provide:
 1. Sanitized curl command, if applicable.
 2. Raw HTTP request suitable for Burp Repeater, if applicable.
@@ -56,5 +90,18 @@ The active-testing-agent can execute only operator-reviewed JSON request manifes
 
 The broker is not a sandbox and does not verify the legal authorization document itself. The operator must attest to written authorization, exact scope, and rules using the approval command. Run the framework in an isolated environment with outbound network policy. Screenshots remain a manual capture step.
 
+## Retesting
+
+A retest goes through `core.regression` — see [REGRESSION_TESTING.md](REGRESSION_TESTING.md).
+The original validation record and the original reproduction package version are *referenced*
+by the retest history, never overwritten, so the evidence that supported a finding months ago is
+still there when the fix is checked.
+
 ## Report requirements
 The reporting-agent includes only approved evidence references, labels unexecuted request templates, adds screenshot captions, and discloses evidence gaps. Keep evidence and manifests in `.local/`, which is ignored by Git.
+
+Every free-text field a report carries — a finding's title, description, impact, preconditions
+and validation notes, and an artifact's display name and description — passes through
+`core.redaction` as the report is assembled, in every format. That filter catches a secret
+written beside the name of what it is; an unlabelled credential in free text is not detectable,
+so do not park one in a note.

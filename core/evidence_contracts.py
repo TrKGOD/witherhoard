@@ -19,6 +19,13 @@ CLASS_REQUIREMENTS = {
     "source_code": {"source_excerpt", "reproduction_notes"},
     "sast": {"source_excerpt", "call_graph"},
     "dast": {"http_request", "http_response", "reproduction_notes"},
+    # Authentication and session configuration classes. Each is judged from one captured
+    # artifact (core/validation_engine/oracles.py), so the contract names that artifact and
+    # the notes needed to reproduce the observation -- not a second request that was never made.
+    "session_management": {"http_response", "reproduction_notes"},
+    "jwt": {"http_response", "reproduction_notes"},
+    "oauth2": {"http_request", "reproduction_notes"},
+    "oidc": {"http_response", "reproduction_notes"},
 }
 
 def validate_evidence_contract(contract, evidence_items, integrity):

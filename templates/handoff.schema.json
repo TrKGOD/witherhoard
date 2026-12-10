@@ -95,7 +95,9 @@
               "collected",
               "proposed_not_executed",
               "missing",
-              "redacted_copy"
+              "redacted_copy",
+              "generated",
+              "validated"
             ]
           },
           "description": {

@@ -9,6 +9,7 @@ keeps the oracle inconclusive rather than letting an unverified claim confirm a 
 """
 from __future__ import annotations
 
+from core.graph import authz
 from core.graph.store import AttackGraph
 
 _ENDPOINT_TYPES = ("endpoint", "route")
@@ -54,6 +55,32 @@ class GraphFacts:
             if role is not None and role["node_type"] == "role":
                 roles.add(role["key"])
         return frozenset(roles)
+
+    # Privilege ordering and tenancy are control-plane facts of exactly the same kind as
+    # ownership, and `core/graph/authz.py` is their single reader. Delegated rather than
+    # reimplemented: two definitions of "which privilege level does this identity have" would
+    # eventually disagree, and an oracle and a planner disagreeing about that is how a
+    # comparison gets planned, sent, and then refused at validation.
+    def role_privilege_level(self, role_key: str):
+        return authz.role_privilege_level(self.graph, role_key)
+
+    def identity_privilege_level(self, identity_key: str):
+        return authz.identity_privilege_level(self.graph, identity_key)
+
+    def identity_tenant(self, identity_key: str):
+        return authz.identity_tenant(self.graph, identity_key)
+
+    def privilege_relation(self, actor_key: str, other_key: str) -> dict:
+        return authz.privilege_relation(self.graph, actor_key, other_key)
+
+    def crosses_tenant_boundary(self, actor_key: str, other_key: str) -> dict:
+        return authz.crosses_tenant_boundary(self.graph, actor_key, other_key)
+
+    def role_escalation(self, actor_key: str, restricted_role: str) -> dict:
+        return authz.role_escalation(self.graph, actor_key, restricted_role)
+
+    def highest_privilege_role(self, role_keys) -> str | None:
+        return authz.highest_privilege_role(self.graph, role_keys)
 
     def role_restriction(self, function_key: str, restricted_to_role: str, excluded_role: str) -> bool:
         """True iff the operator declared the function reachable by ``restricted_to_role`` and
