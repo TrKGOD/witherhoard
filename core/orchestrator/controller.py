@@ -15,8 +15,9 @@ This controller runs the engagement as a loop. Each cycle:
    decide whether replanning is even warranted.
 3. **execute** — hand the ready DAG to :class:`~core.scheduler.scheduler.TaskScheduler`, which
    runs independent specialists concurrently under the engagement's own limits.
-4. **evaluate** — fold the results back in: proposals were already adjudicated as each handoff
-   landed, so new tasks are visible to the next cycle; identify branches that produced nothing;
+4. **evaluate** — fold the results back in: task proposals are adjudicated as each handoff
+   lands, and after the scheduler wave the hypothesis adjudicator checks peer corroboration
+   against integrity-verified Evidence Vault artifacts; identify branches that produced nothing;
    decide whether to continue, stop, or hand back to the operator.
 
 Every cycle's observation and decision is persisted in ``orchestrator_cycles``, so "why did it
@@ -37,9 +38,11 @@ from dataclasses import replace
 from core.agents.session import AgentSessionStore
 from core.budget import BudgetLedger
 from core.execution_policy import ExecutionLimitError, load_limits
+from core.evidence import EvidenceVault
 from core.intelligence.bus import DiscoveryBus
 from core.orchestration import Workflow, _scope_assets
 from core.orchestrator.proposals import ProposalAdjudicator
+from core.validation_engine.corroboration import HypothesisAdjudicator
 from core.scheduler import CancellationToken, SchedulerOptions, TaskScheduler
 from core.store import new_id, utc_now
 
@@ -72,6 +75,19 @@ class AdaptiveOrchestrator:
         if self.project_root is None:
             return Workflow(self.db_path)
         return Workflow(self.db_path, project_root=self.project_root)
+
+    def _adjudicate_hypotheses(self) -> list[dict]:
+        """Persist deterministic hypothesis verdicts after a complete scheduler wave.
+
+        This runs only after workers have finished, so the adjudicator reads a stable set of
+        discoveries and evidence. It never promotes a hypothesis without independently
+        corroborating evidence whose bytes verify in the engagement's Evidence Vault.
+        """
+        with self._workflow() as workflow:
+            vault = EvidenceVault(workflow.store, workflow.project_root)
+            adjudicator = HypothesisAdjudicator(
+                workflow.store.connection, self.engagement_id, vault=vault)
+            return adjudicator.adjudicate_all(persist=True)
 
     # -- 1. observe --------------------------------------------------------------------
     def observe(self) -> dict:
@@ -129,6 +145,8 @@ class AdaptiveOrchestrator:
                 "('INTERRUPTED','RECONCILIATION_REQUIRED')", (self.engagement_id,)
             ).fetchone()["n"]
             proposals = ProposalAdjudicator(workflow.store, self.engagement_id).summary()
+            hypothesis_adjudications = HypothesisAdjudicator(
+                connection, self.engagement_id).summary()
 
         return {
             "observed_at": utc_now(),
@@ -151,6 +169,7 @@ class AdaptiveOrchestrator:
             "agent_sessions": len(session_rows),
             "executions_awaiting_operator": awaiting,
             "proposals": proposals,
+            "hypothesis_adjudications": hypothesis_adjudications,
         }
 
     # -- 2. plan ----------------------------------------------------------------------
@@ -315,6 +334,9 @@ class AdaptiveOrchestrator:
                 break
             self._apply_priorities(decision)
             run = self.execute(hook)
+            # Adjudicate only after the wave completes: all peer discoveries are now visible,
+            # and evidence verification runs against the persisted vault artifacts.
+            hypothesis_adjudications = self._adjudicate_hypotheses()
             after = self.observe()
             assessment = self.evaluate(observation, after, run)
             self._persist_cycle(index, "evaluate", after, assessment)
@@ -328,7 +350,8 @@ class AdaptiveOrchestrator:
                     "elapsed_seconds": run["elapsed_seconds"],
                     "concurrency_evidence": run.get("concurrency_evidence"),
                     "results": run["results"]},
-                "assessment": assessment})
+                "assessment": assessment,
+                "hypothesis_adjudications": hypothesis_adjudications})
             previous_observation = observation
             if not assessment["continue"]:
                 stop_reason = assessment["stop_reason"]
@@ -342,6 +365,10 @@ class AdaptiveOrchestrator:
             proposal_history = proposals.history()
             sessions = AgentSessionStore(workflow.store.connection, self.engagement_id)
             concurrency = sessions.concurrency_windows()
+            hypothesis_judge = HypothesisAdjudicator(
+                workflow.store.connection, self.engagement_id)
+            hypothesis_history = hypothesis_judge.history()
+            hypothesis_summary = hypothesis_judge.summary()
         statuses = set(final["tasks_by_status"])
         if statuses and statuses == {"completed"}:
             status = "completed"
@@ -362,6 +389,8 @@ class AdaptiveOrchestrator:
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "final_observation": final,
             "proposals": proposal_history,
+            "hypothesis_adjudications": hypothesis_history,
+            "hypothesis_summary": hypothesis_summary,
             "concurrency_evidence": concurrency,
         }
 
