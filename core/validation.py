@@ -36,7 +36,12 @@ FINDING_TRANSITIONS = {
     "reported": {"retest_pending", "resolved"},
     "retest_pending": {"validated", "needs_more_evidence", "resolved"},
     "rejected": set(),
-    "resolved": set(),
+    # A resolved finding may be retested, and only that. Without this edge a verified fix was
+    # terminal, so a vulnerability that came back could not be recorded against the finding it
+    # belongs to -- there was no way to express a regression at all, only a new finding that
+    # looked unrelated. The single onward edge keeps the state machine as narrow as it was:
+    # whatever the retest concludes, it concludes from `retest_pending`.
+    "resolved": {"retest_pending"},
 }
 
 

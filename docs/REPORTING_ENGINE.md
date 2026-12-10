@@ -1,8 +1,9 @@
 # Reporting Engine
 
-**Component G.** Status: `lab_verified`. Turns persisted engagement state into technical,
-executive, attack-surface, tool-execution and evidence-package reports in Markdown, HTML, JSON
-and SARIF. It reuses the existing validated-findings gate and the evidence vault: **only
+**Component G.** Status: `lab_verified` for the finding and rendering paths; the artifact,
+coverage and regression sections added in template 1.1 are `implemented_unverified`. Turns
+persisted engagement state into technical, executive, attack-surface, tool-execution,
+evidence-package and coverage reports in Markdown, HTML, JSON and SARIF. It reuses the existing validated-findings gate and the evidence vault: **only
 independently validated, integrity-verified findings appear in confirmed sections**; unvalidated
 findings and scanner candidates are kept separate and never presented as confirmed.
 
@@ -14,7 +15,7 @@ ReportContext (normalize state) -> template builder (structured dict) -> rendere
 
 `ReportingEngine(store, project_root)` is the entry point:
 
-- `report_types()` → the five supported types.
+- `report_types()` → the six supported types.
 - `build(report_type, engagement_id)` → the structured report dict (template applied).
 - `render(structured, fmt)` → a string in the chosen format.
 - `generate(report_type, engagement_id, fmt)` → build + render in one call.
@@ -46,6 +47,43 @@ template or a renderer:
 - `tool_execution()` — `worker_executions` broker records plus observation counts grouped by tool
   (`detected` / `candidates` / `errors`).
 
+Every free-text field passes through `core.redaction` here, at the one place the report
+assembles them: a finding's title, description, impact, preconditions and validation notes, an
+unvalidated finding's fields, a hypothesis's target and reason, and graph node labels and
+attributes. A report is the document that leaves the engagement, and nothing stops an agent from
+pasting a request that carries a token into a precondition. (The filter catches a secret written
+beside the name of what it is; an unlabelled string in free text is not detectable.)
+
+### Template 1.1: the evidence-driven sections
+
+Each reads the owning subsystem's own query API, so there is nothing for the report and the
+ledger to disagree about, and each degrades to a **stated reason** rather than to silence — an
+empty section meaning "the table does not exist yet" must not look like one meaning "nothing was
+found".
+
+- `artifact_inventory()` — `core.artifacts.manifest.engagement_manifest` verbatim: counts by
+  category and collection state, integrity status per artifact, and the logical root. References
+  and hashes only.
+- `evidence_completeness()` — per finding, the artifact layer's own answer: recorded gaps plus
+  unmet `CLASS_REQUIREMENTS`. A package holding only a generated script is reported as
+  incomplete.
+- `finding_manifests()` — one derived manifest per confirmed finding (evidence-package report).
+- `reproduction_packages()` — package references with `reproduction_state` **as recorded**,
+  never upgraded: `generated` renders as "GENERATED ONLY — not run, not proof of reproduction".
+  Also `record_intact`, `usable_for_retest` and any `drifted_source_artifacts`.
+- `validation_history()` — every validation record of every finding, in order, with validator
+  provenance and record integrity re-verified at report time. Refuted and inconclusive records
+  are **kept**: a finding refuted once and supported later is a different claim from one
+  supported first time.
+- `coverage_intelligence()` — `CoverageIntelligence.report()`: coverage by endpoint and
+  vulnerability class, the untested attack surface, inconclusive / blocked / needs-operator
+  cells, the top gaps, and the classes with no automation.
+- `regression_history()` — `RegressionTester.report()`: retest outcomes per finding with the
+  record and package behind each, and the blocked retests with their reasons.
+
+Building a report **writes nothing**; `tests/test_engagement_end_to_end.py::SourceOfTruthTests`
+pins that, and that the report's numbers equal the ledgers' own.
+
 ## Confirmed-only guarantee
 
 The confirmed sections of every template are built **solely** from `confirmed_findings()[0]`.
@@ -58,6 +96,16 @@ counts. Concretely, this preserves non-negotiable rules 7–9 and the Component 
   downgraded silently — report-time integrity is independent of the stored status.
 - SARIF `results` are emitted only for confirmed findings, so machine consumers inherit the same
   gate as the human-readable report.
+- A **generated** reproduction package is never rendered as proof. Only
+  `independently_validated` means a validator other than the proposer judged the evidence of an
+  execution of that package.
+- Gaps are not a footnote. Blocked tests, inconclusive cells, classes with no automation,
+  incomplete evidence packages, packages generated but never executed, regressions after a
+  verified fix and blocked retests each reach the report's `limitations`, derived from the
+  ledgers rather than written by hand (`templates._coverage_limitations`).
+- The executive summary carries `conclusive` and `gaps` side by side and names any regression
+  after a verified fix, because a report that hides either misleads the person deciding what to
+  do.
 
 ## Formats (`core/reporting/render.py`)
 
@@ -98,7 +146,28 @@ and keeps the confirmed count, SARIF is 2.1.0 with the confirmed finding's rule)
 evidence is excluded from confirmed at report time**; unknown type/format raise; Nessus imports as
 a hypothesis and requires redaction.
 
+`tests/test_engagement_end_to_end.py` (30) drives one synthetic engagement through graph
+declaration, coverage, execution, independent validation, the artifact catalogue, a reproduction
+package and two retests, then asserts the reports: every section present; every format renders
+for every type, including on an engagement where nothing happened; a generated package is never
+presented as proof; a discovered-but-untested endpoint, a blocked test and a class with no
+automation stay visible; a regression reaches the executive summary; tampered evidence drops the
+finding from confirmed **and** shows as an integrity failure in the inventory; **no secret
+reaches any report type in any format**; and building a report changes nothing.
+
+## Report types
+
+| Type | Carries |
+|---|---|
+| `executive` | Confirmed findings by severity, key risks, the coverage headline, regressions after a verified fix, fixes verified |
+| `technical` | Everything: findings with evidence hashes, unvalidated material, planner and granular coverage, artifact inventory, evidence completeness, reproduction packages, validation history, regression history, execution summary, limitations |
+| `attack_surface` | The discovered surface by node type and trust tier |
+| `tool_execution` | Worker and tool telemetry |
+| `evidence_package` | Per-finding derived manifests with logical paths, integrity, completeness, packages and history — the handover document |
+| `coverage` | Coverage and regression without the findings: the between-engagements question of where the gaps are |
+
 ## Follow-ups
 
-Wire `tool_execution` to richer broker telemetry once more real adapters run end-to-end; add a
-diff/retest report over the finding lifecycle's `retest_pending` → `resolved` transition.
+Wire `tool_execution` to richer broker telemetry once more real adapters run end-to-end. The
+coverage and regression sections are driven by synthetic fixtures only; running them from a lab
+engagement is what would move them from `implemented_unverified` to `lab_verified`.

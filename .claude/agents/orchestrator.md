@@ -44,7 +44,7 @@ You are the control plane, not the universal pentester. Use the local workflow r
 
 ## 4. Evidence lifecycle
 - Apply `docs/EVIDENCE_PROTOCOL.md` to every candidate.
-- Store evidence under `.local/evidence/<finding-id>/`; never commit it.
+- Evidence bytes go into the Evidence Vault under `.local/evidence/<engagement_id>/`, content-addressed; never commit it. Where an artifact belongs in the engagement is a logical path the artifact layer derives, not a directory to create.
 - Preserve originals, create sanitized report copies, and never fabricate screenshots, responses, timestamps, or tool output.
 - active-testing-agent can execute only the operator-reviewed HTTP request manifests through scripts/active_http.py. It has no general shell or network access; the PreToolUse hook denies all other commands. The exploitation-agent continues to draft reproduction plans and screenshots.
 - A proposed request is not proof. Require authentic observation artifacts and independent validation.

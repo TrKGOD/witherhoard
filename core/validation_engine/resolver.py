@@ -92,6 +92,28 @@ SPECS = {
         "roles": {"response": RESPONSE},
         "inline": ("response_headers",),
         "context": ("required_header",)},
+    # Authentication and session configuration. Each judges ONE named weakness of one artifact,
+    # the same shape as security_header: the caller says which weakness is under test and the
+    # oracle reads the answer out of the evidence. `weakness` is a name from a closed vocabulary
+    # in core/auth/analysis.py, never a verdict, and the artifact is the only source of fact.
+    "session_management": {
+        "roles": {"response": RESPONSE},
+        "inline": ("cookie_security_flags", "response_headers"),
+        "context": ("weakness",)},
+    "jwt": {
+        "roles": {"response": RESPONSE},
+        "inline": ("response_body", "token"),
+        "context": ("weakness",)},
+    "oauth2": {
+        "roles": {"request": REQUEST},
+        "inline": ("request_url",),
+        "context": ("weakness",)},
+    # `expected_issuer` is an operator-declared expectation, which is why the oracle records that
+    # the caller supplied it rather than treating a mismatch as self-evident.
+    "oidc": {
+        "roles": {"response": RESPONSE},
+        "inline": ("response_body",),
+        "context": ("weakness", "expected_issuer")},
 }
 
 
@@ -144,6 +166,11 @@ class EvidenceResolver:
         result = {"status_code": status, "response_headers": payload.get("headers") or {},
                   "response_excerpt": payload.get("body"),
                   "response_body_truncated": bool(payload.get("body_truncated")),
+                  # Cookie ATTRIBUTE flags, which the broker records because it redacts
+                  # Set-Cookie itself. Read here, never asserted: an artifact captured before
+                  # this field existed has None, and the session oracle then stays inconclusive
+                  # rather than reporting a cookie with no flags as insecure.
+                  "cookie_security_flags": payload.get("cookie_security_flags"),
                   "url": payload.get("url"), "evidence_refs": [evidence_id]}
         return result, descriptor
 
@@ -452,3 +479,17 @@ class EvidenceResolver:
 
     def _build_security_header(self, loaded, context, facts, executions=None):
         return {**context, "response_headers": loaded["response"]["response_headers"]}
+
+    def _build_session_management(self, loaded, context, facts, executions=None):
+        # The flags come from the artifact, which is the only place they exist: the broker
+        # redacts Set-Cookie itself, so no cookie name or value is available to anyone here.
+        return {**context, "cookie_security_flags": loaded["response"]["cookie_security_flags"]}
+
+    def _build_jwt(self, loaded, context, facts, executions=None):
+        return {**context, "response_body": loaded["response"]["response_excerpt"]}
+
+    def _build_oauth2(self, loaded, context, facts, executions=None):
+        return {**context, "request_url": loaded["request"]["url"]}
+
+    def _build_oidc(self, loaded, context, facts, executions=None):
+        return {**context, "response_body": loaded["response"]["response_excerpt"]}

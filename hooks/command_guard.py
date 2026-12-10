@@ -37,6 +37,12 @@ QA_MODULE_COMMANDS = frozenset({
 # engagement's scope from that server's ephemeral port, so the broker it drives cannot reach
 # anything else; like every QA command it is still refused while an engagement is active.
 QA_BENCHMARK = "scripts/run_discovery_benchmark.py"
+# The lab engagement that measures the evidence & artifact program (docs/LAB_ENGAGEMENT.md). Same
+# shape as the benchmark above: it starts its own loopback lab, builds the engagement's scope from
+# that server's ephemeral port, and is refused while any engagement is active. It also writes an
+# engagement database, reports and a rendered package, so its output directory is confined to
+# `.local/` -- which is both where engagement evidence belongs and out of Git.
+QA_LAB_ENGAGEMENT = "scripts/run_lab_engagement.py"
 _QA_CATEGORY = re.compile(r"[a-z][a-z0-9_]{1,31}\Z")
 # tests.test_x, tests.test_x.ClassName, tests.test_x.ClassName.test_method
 _QA_TEST_TARGET = re.compile(r"tests\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}\Z")
@@ -107,6 +113,18 @@ def allow():
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow",
     }}))
+
+
+def safe_local_dir(path):
+    """A relative directory under ``.local/``: where engagement output is allowed to land."""
+    candidate = Path(path)
+    return (
+        not candidate.is_absolute()
+        and ".." not in candidate.parts
+        and candidate.parts[:1] == (".local",)
+        and len(candidate.parts) > 1
+        and not candidate.suffix
+    )
 
 
 def safe_local_json(path):
@@ -413,6 +431,36 @@ def _qa_benchmark_flags(flags) -> bool:
     return True
 
 
+def _qa_lab_engagement_flags(flags) -> bool:
+    """True if every lab-engagement flag is recognised and its value confined."""
+    index = 0
+    seen: set = set()
+    while index < len(flags):
+        flag = flags[index]
+        if flag in seen:
+            return False
+        seen.add(flag)
+        if flag == "--json-out":
+            if index + 1 >= len(flags) or not safe_local_json(flags[index + 1]):
+                return False
+            index += 2
+        elif flag == "--out-dir":
+            if index + 1 >= len(flags) or not safe_local_dir(flags[index + 1]):
+                return False
+            index += 2
+        elif flag == "--max-cycles":
+            if index + 1 >= len(flags) or not flags[index + 1].isdigit():
+                return False
+            if not 1 <= int(flags[index + 1]) <= 20:
+                return False
+            index += 2
+        elif flag in ("--browser", "--require-all-claims"):
+            index += 1
+        else:
+            return False
+    return True
+
+
 def qa_args(argv):
     """Repository QA commands from README "Local checks", or ``None``.
 
@@ -429,6 +477,8 @@ def qa_args(argv):
         return {"kind": rest[1]}
     if rest[:1] == (QA_BENCHMARK,):
         return {"kind": "benchmark"} if _qa_benchmark_flags(rest[1:]) else None
+    if rest[:1] == (QA_LAB_ENGAGEMENT,):
+        return {"kind": "lab-engagement"} if _qa_lab_engagement_flags(rest[1:]) else None
     if rest[:2] == ("-m", "unittest"):
         flags = [arg for arg in rest[2:] if arg == "-v"]
         targets = [arg for arg in rest[2:] if arg != "-v"]

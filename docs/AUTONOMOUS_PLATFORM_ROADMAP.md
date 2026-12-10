@@ -130,6 +130,37 @@ Report per-class and aggregate precision/recall/F1, false-positive rate, evidenc
 6. Implement Mobile, Cloud and Active Directory as separate domain adapters with lab acceptance tests.
 7. Expand KB and reporting based on observed investigation failures and validated finding requirements.
 
+## Evidence & artifact program (Roadmap 3)
+
+Implemented on `feat/evidence-artifacts-coverage-regression`, all `implemented_unverified` —
+see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the per-item register and
+[CAPABILITY_AUDIT.md](CAPABILITY_AUDIT.md) §2.2 for what reaches each class.
+
+1. **Artifact management** ([ARTIFACT_MANAGEMENT.md](ARTIFACT_MANAGEMENT.md)) — a logical
+   organization layer *over* the content-addressed Evidence Vault. Six collection states,
+   derived logical paths, derived manifests. No evidence byte is duplicated and no second
+   evidence store exists.
+2. **Reproduction packages** ([REPRODUCTION_PACKAGES.md](REPRODUCTION_PACKAGES.md)) — built from
+   vault-verified evidence only, with no network transport in the generator at all.
+   `generated` is never proof.
+3. **Granular coverage** ([COVERAGE_INTELLIGENCE.md](COVERAGE_INTELLIGENCE.md)) — a ledger of
+   cells written from execution and validation events, not from intent. Gaps are first-class:
+   a discovered endpoint, a proposed test and a blocked test are gaps, not coverage.
+4. **Regression testing** ([REGRESSION_TESTING.md](REGRESSION_TESTING.md)) — retests with
+   blocking preconditions and append-only history, so a fix that never worked and a verified
+   fix that has broken again are different facts.
+5. **Authentication / authorization expansion** — four deterministic oracles on evidence the
+   broker already stored, plus control-plane privilege ordering and tenancy that *characterise*
+   the BOLA/BFLA paths rather than adding new ones.
+6. **Reporting integration** ([REPORTING_ENGINE.md](REPORTING_ENGINE.md)) — template 1.1 carries
+   the artifact inventory, evidence completeness, package status, validation history, coverage
+   and regression history, with ledger-derived limitations.
+
+Item 3 of the immediate sequence above — "prove discovery → reproduction → independent
+validation → report" — now has the *machinery* and a synthetic end-to-end test
+(`tests/test_engagement_end_to_end.py`). What is still missing is the lab run itself: nothing
+here has been driven against the vulnerable lab, so none of it is `lab_verified`.
+
 ## Status vocabulary
 
 - `documented`: methodology or contract exists.

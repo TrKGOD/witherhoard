@@ -48,6 +48,10 @@ class PlannerBudget:
     select_per_cycle: int = 3
     max_candidates_per_cycle: int = 200
     max_attempts_per_hypothesis: int = 2
+    #: How many coverage-gap proposals may be added per cycle when a coverage ledger is
+    #: attached. Small on purpose: a gap becomes one more candidate competing on score, not a
+    #: sweep of every empty cell. See core/coverage/intelligence.py for what is proposable.
+    coverage_proposals_per_cycle: int = 5
 
     def validate(self) -> "PlannerBudget":
         if not 1 <= self.max_cycles <= 50:
@@ -58,17 +62,25 @@ class PlannerBudget:
             raise PlannerError("select_per_cycle must be 1..50")
         if not 1 <= self.max_attempts_per_hypothesis <= 5:
             raise PlannerError("max_attempts_per_hypothesis must be 1..5")
+        if not 0 <= self.coverage_proposals_per_cycle <= 25:
+            raise PlannerError("coverage_proposals_per_cycle must be 0..25")
         return self
 
 
 class AdaptivePlanner:
     def __init__(self, store, engagement_id: str, graph: AttackGraph, *, executor=None,
                  budget: PlannerBudget | None = None, audit=None,
-                 require_validation_record: bool = False, execution_status=None):
+                 require_validation_record: bool = False, execution_status=None,
+                 coverage_ledger=None):
         self.store = store
         self.engagement_id = engagement_id
         self.graph = graph
         self.executor = executor
+        #: Optional :class:`core.coverage.store.CoverageLedger` (named ``coverage_ledger``
+        #: because ``coverage()`` is this class's existing report method). When attached, coverage is
+        #: recorded from executions and validation outcomes only, and its gaps are offered back
+        #: as ordinary candidates. The planner behaves identically without one.
+        self.coverage_ledger = coverage_ledger
         self.budget = (budget or PlannerBudget()).validate()
         self.audit = audit or (lambda event, details: None)
         self.require_validation_record = require_validation_record
@@ -168,10 +180,44 @@ class AdaptivePlanner:
             return False
         return self.execution_status(row) in _UNRESOLVED_EXECUTION
 
+    # -- coverage feedback ---------------------------------------------------------------
+    def _coverage_call(self, what: str, call):
+        """Coverage accounting must never cost the engagement a test or an outcome."""
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 - bookkeeping failure, not a planning failure
+            self.audit("planner.coverage_failed", {"step": what, "reason": redact(str(exc))[:200]})
+            return None
+
+    def _coverage_proposals(self, cycle: int) -> int:
+        """Offer the highest-ranked coverage gaps as ordinary candidates.
+
+        A gap becomes a *proposal*, never a scheduled test: it passes the same deterministic
+        policy and the same scoring as a generated candidate, and competes with them on score.
+        """
+        if self.coverage_ledger is None or not self.budget.coverage_proposals_per_cycle:
+            return 0
+        from core.coverage.intelligence import CoverageIntelligence
+
+        self._coverage_call("declare_hypotheses",
+                            lambda: self.coverage_ledger.declare_for_hypotheses(self.hyp.list()))
+        proposals = self._coverage_call(
+            "proposals", lambda: CoverageIntelligence(self.coverage_ledger, graph=self.graph).proposals(
+                limit=self.budget.coverage_proposals_per_cycle)) or []
+        if not proposals:
+            return 0
+        added = self.add_proposals(proposals, source="coverage-gap")
+        self.audit("planner.coverage_gaps_proposed",
+                   {"cycle": cycle, "proposed": len(added),
+                    "gaps": [{"subject": p.get("parameter"), "category": p.get("category")}
+                             for p in proposals]})
+        return len(added)
+
     def _refresh_candidates(self, cycle: int = 0):
         targeted = self._targeted_endpoint_ids()
         for candidate in generate_candidates(self.graph, self.engagement_id)[:self.budget.max_candidates_per_cycle]:
             self.hyp.upsert(candidate)
+        self._coverage_proposals(cycle)
         # Validate and score every non-terminal hypothesis (generated and externally proposed),
         # so an external proposal is subject to exactly the same policy as a generated one.
         for row in self.hyp.list():
@@ -198,6 +244,12 @@ class AdaptivePlanner:
                     self._record_decision(cycle, {**row, "status": status}, selected=False, rationale={
                         "rejected_by": "deterministic_policy", "reason": reason,
                         "category": row["category"], "test_class": row["test_class"]})
+        if self.coverage_ledger is not None:
+            # Fold the current hypothesis picture into coverage: a proposal becomes PLANNED and a
+            # policy refusal becomes BLOCKED/NEEDS_OPERATOR, so a refused test stays a visible gap
+            # instead of disappearing. Conclusions are not taken from here -- they are recorded
+            # from the execution itself, below.
+            self._coverage_call("sync", lambda: self.coverage_ledger.sync_from_hypotheses(self.hyp.list()))
 
     # -- recovery ----------------------------------------------------------------------------
     def _recover_interrupted(self):
@@ -243,6 +295,10 @@ class AdaptivePlanner:
         cycles_run = 0
         stop_reason = None
         self._recover_interrupted()
+        if self.coverage_ledger is not None:
+            # Declare the known surface once per run: every discovered element becomes a cell at
+            # NOT_TESTED, so a gap has a name that can be queried rather than being an absence.
+            self._coverage_call("declare_surface", self.coverage_ledger.declare_surface)
         for cycle in range(self.budget.max_cycles):
             cycles_run = cycle + 1
             self._refresh_candidates(cycle)
@@ -282,6 +338,10 @@ class AdaptivePlanner:
                 self.hyp.set_status(hyp_row["hypothesis_id"], "RUNNING")
                 self.hyp.record_attempt(hyp_row["hypothesis_id"], fingerprint(self.graph, hyp_row))
                 self._hypothesis_node(hyp_row)
+                if self.coverage_ledger is not None:
+                    self._coverage_call(
+                        "start",
+                        lambda row=hyp_row: self.coverage_ledger.start_for_hypothesis(row))
                 result = self._execute(hyp_row)
                 disposition = result.get("disposition", "INCONCLUSIVE")
                 if disposition not in ("SUPPORTED", "REFUTED", "INCONCLUSIVE"):
@@ -296,10 +356,19 @@ class AdaptivePlanner:
                     self.hyp.add_evidence(hyp_row["hypothesis_id"], evidence_refs)
                 self.hyp.set_evidence_requests(hyp_row["hypothesis_id"], result.get("evidence_requests", []))
                 self.hyp.set_last_execution(hyp_row["hypothesis_id"], result.get("execution_id"))
-                if result.get("executed", True):          # executors that omit the flag really ran
+                executed = bool(result.get("executed", True))   # executors that omit it really ran
+                if executed:
                     self.hyp.mark_executed(hyp_row["hypothesis_id"])
                     self._mark_targeted(hyp_row)
                 self._record_outcome(hyp_row, disposition, result)
+                if self.coverage_ledger is not None:
+                    # Coverage is recorded from the execution, not from the disposition: an
+                    # executor that reports a conclusion without having reached the target leaves
+                    # the cell INCONCLUSIVE, with the reason on the record.
+                    self._coverage_call(
+                        "outcome",
+                        lambda row=hyp_row, d=disposition, r=result, e=executed:
+                            self.coverage_ledger.record_hypothesis_outcome(row, d, r, executed=e))
                 attempted_this_cycle.append(hyp_row)
                 self._record_decision(cycle, self.hyp.get(hyp_row["hypothesis_id"]), selected=True,
                                       rationale=rationale, result=result)
@@ -332,7 +401,16 @@ class AdaptivePlanner:
             if hyp["status"] == "BLOCKED" and "operator" in str(hyp["status_reason"]):
                 bucket["awaiting_operator"] += 1
         untested = [node["key"] for node in GraphQuery(self.graph).low_coverage_endpoints()]
-        return {"by_test_class": by_class, "untested_endpoints": untested}
+        report = {"by_test_class": by_class, "untested_endpoints": untested}
+        if self.coverage_ledger is not None:
+            # The granular view answers what this one cannot: which parameter, which class,
+            # which identity, and whether anything actually reached the target.
+            from core.coverage.intelligence import CoverageIntelligence
+            granular = self._coverage_call(
+                "report", lambda: CoverageIntelligence(self.coverage_ledger, graph=self.graph).report())
+            if granular is not None:
+                report["granular"] = granular
+        return report
 
     def _report(self, cycles_run, tasks_used, execution_enabled, stop_reason) -> dict:
         by_status = {}

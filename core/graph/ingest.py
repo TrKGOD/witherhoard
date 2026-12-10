@@ -41,14 +41,32 @@ class GraphIngestor:
         self.audit = audit or (lambda event, details: None)
 
     # -- control plane (operator-authorized facts) -------------------------
-    def register_identity(self, identity_key: str, *, label=None, user=False, provenance="operator") -> str:
-        node_type = "user" if user else "identity"
-        return self.graph.upsert_node(node_type, identity_key, label=label, trust="control_plane",
-                                      provenance=_prov(provenance), confidence=1.0)
+    def register_identity(self, identity_key: str, *, label=None, user=False, tenant=None,
+                          provenance="operator") -> str:
+        """Declare an identity. ``tenant`` is the operator saying which tenant it belongs to.
 
-    def register_role(self, role_key: str, *, permissions=()) -> str:
+        Tenancy is policy, not observation: it decides whether a cross-identity access crosses
+        a tenant boundary, so it may only ever be declared here (see ``core/graph/authz.py``).
+        """
+        node_type = "user" if user else "identity"
+        attributes = {"tenant": str(tenant)} if tenant is not None and str(tenant).strip() else None
+        return self.graph.upsert_node(node_type, identity_key, label=label, trust="control_plane",
+                                      attributes=attributes, provenance=_prov(provenance),
+                                      confidence=1.0)
+
+    def register_role(self, role_key: str, *, permissions=(), privilege_level=None) -> str:
+        """Declare a role. ``privilege_level`` is an integer, higher being more privileged.
+
+        Without it the role cannot be ordered against another, so a test that reaches its
+        functions cannot be called an escalation -- which is reported as a gap in the declared
+        model rather than assumed away (``role_permission_inconsistencies``).
+        """
+        attributes = ({"privilege_level": int(privilege_level)}
+                      if isinstance(privilege_level, (int, float))
+                      and not isinstance(privilege_level, bool) else None)
         rid = self.graph.upsert_node("role", role_key, trust="control_plane",
-                                     provenance=_prov("operator"), confidence=1.0)
+                                     attributes=attributes, provenance=_prov("operator"),
+                                     confidence=1.0)
         for permission in permissions:
             self.grant_permission(role_key, permission)
         return rid

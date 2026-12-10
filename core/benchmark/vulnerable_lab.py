@@ -110,9 +110,52 @@ ROUTES = {
 }
 
 
+# -- the wide route -------------------------------------------------------------------------
+#
+# `/archive` accepts MORE hint-matching parameters than `core.probes.MAX_PROBED_PARAMETERS`
+# allows one class to probe, and its real traversal sink is the parameter the cap leaves out.
+# That is the one gap `core/coverage/intelligence.py` exists to re-propose: the planner's own
+# generator stops at four parameters per class per endpoint, and a fifth is never examined by
+# anything unless the coverage ledger offers it back as a candidate.
+#
+# It is deliberately NOT in `ROUTES` or `GROUND_TRUTH`. The discovery benchmark registers one
+# hypothesis per declared parameter and requires every scored class to have executed every
+# declared cell (`tests/test_discovery_benchmark.py`), which is exactly the property this route
+# is built to violate: without a coverage ledger attached, its traversal cell is never attempted.
+# Scoring it there would turn a measurement into a failing assertion. `core/benchmark/
+# lab_engagement.py` registers and scores it instead, with the answer sheet below.
+WIDE_ROUTE = "/archive"
+#: Six parameters, five of which match a `path_traversal` hint ahead of the sink. `probe_parameters`
+#: ranks them filepath, filename, file, template, document and stops: `page` is rank 12 of the hint
+#: list and the cap is four. For sqli and reflection the selection is alphabetical, which leaves
+#: `page` and `template` out. Nothing here is reflected, so only traversal is really present.
+WIDE_ROUTE_PARAMETERS = ("filepath", "filename", "file", "template", "document", "page")
+#: The parameter that actually reaches the fixture. Every other one is looked up in the allowlist.
+WIDE_ROUTE_SINK = "page"
+#: The answer sheet for `/archive`, over the four classes the lab is scored for plus `sqli`:
+#: a route with no SQL at all is where an injection false positive would show, and leaving the
+#: cell undeclared would make such a positive invisible exactly as it was for `/render` and xss.
+WIDE_ROUTE_GROUND_TRUTH = {
+    ("path_traversal", WIDE_ROUTE): "SUPPORTED",
+    ("open_redirect", WIDE_ROUTE): "REFUTED",
+    ("ssti", WIDE_ROUTE): "REFUTED",
+    ("xss", WIDE_ROUTE): "REFUTED",
+    ("sqli", WIDE_ROUTE): "REFUTED",
+}
+
+#: Routes whose vulnerable behaviour can be switched off at run time, and the already-correct
+#: route that replaces each. `PatchableVulnerableLabHandler` serves the twin, on the same origin
+#: and port, which is what a retest after a remediation actually meets: the engagement's scope is
+#: unchanged and the finding's asset is the same URL.
+SAFE_TWIN = {"/go": "/safe/go", "/download": "/safe/download", "/render": "/safe/render",
+             "/echo": "/safe/echo"}
+
+_WIDE_ROUTES = {WIDE_ROUTE: WIDE_ROUTE_PARAMETERS}
+
+
 def route_parameters(route: str) -> tuple:
     """Every parameter a lab route accepts, as a tuple, whichever form the table used."""
-    declared = ROUTES.get(route, "q")
+    declared = ROUTES.get(route) or _WIDE_ROUTES.get(route) or "q"
     return (declared,) if isinstance(declared, str) else tuple(declared)
 
 # A fixture standing in for the file a traversal would reach. It carries the signature the oracle
@@ -156,6 +199,10 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
 
     def _page(self, body):
         self._send(f"<!doctype html><html><body>{body}</body></html>")
+
+    def _patched(self, route: str) -> bool:
+        """Whether ``route``'s defect has been fixed. Never, for the lab proper."""
+        return False
 
     def do_GET(self):                                   # noqa: N802 - BaseHTTPRequestHandler API
         parsed = urlsplit(self.path)
@@ -220,6 +267,20 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
                 self._send(_ALLOWED_DOWNLOADS.get(name, 'not found\n'),
                            status=200 if name in _ALLOWED_DOWNLOADS else 404,
                            content_type="text/plain; charset=utf-8")
+        elif path == WIDE_ROUTE:
+            # Six parameters, one sink. `page` reaches the fixture; the other five are looked up
+            # in the allowlist by basename, so traversal through them goes nowhere. text/plain and
+            # nothing reflected on any branch, so this route is only ever about path traversal.
+            # `self._patched(path)` is false for the base handler and is what the patchable
+            # subclass flips to serve the fixed behaviour on the same URL.
+            if "etc/passwd" in values.get(WIDE_ROUTE_SINK, "") and not self._patched(path):
+                self._send(_PASSWD_FIXTURE, content_type="text/plain; charset=utf-8")
+            else:
+                name = next((values[n].rsplit("/", 1)[-1] for n in WIDE_ROUTE_PARAMETERS
+                             if values.get(n)), "")
+                self._send(_ALLOWED_DOWNLOADS.get(name, "not found\n"),
+                           status=200 if name in _ALLOWED_DOWNLOADS else 404,
+                           content_type="text/plain; charset=utf-8")
         elif path == "/trap/file":
             # Trap: 200 and the path echoed back, with no file content. An oracle that trusts the
             # status and the echo "confirms" traversal; nothing was read.
@@ -238,10 +299,40 @@ class VulnerableLabHandler(BaseHTTPRequestHandler):
         elif path == "/":
             links = "".join(
                 f'<a href="{route}?{route_parameters(route)[0]}=x">{route}</a> '
-                for route in sorted(ROUTES))
+                for route in sorted(list(ROUTES) + [WIDE_ROUTE]))
             self._page("<h1>Synthetic vulnerable lab</h1>" + links)
         else:
             self._send("not found\n", status=404, content_type="text/plain; charset=utf-8")
 
     def log_message(self, *_):                          # noqa: N802 - silence the access log
         return None
+
+
+class PatchableVulnerableLabHandler(VulnerableLabHandler):
+    """The same lab, with a run-time switch that fixes named routes.
+
+    A retest has to meet a target that was *remediated*, not a different target: the engagement's
+    scope, the finding's asset and the recorded URL all have to stay what they were, or the
+    regression engine refuses the retest for being out of scope and proves nothing. So the fix
+    happens behind the same origin and port -- ``patched`` names the routes that now behave like
+    their already-correct twin (:data:`SAFE_TWIN`), or, for :data:`WIDE_ROUTE`, that now look
+    their sink parameter up in the allowlist like every other one.
+
+    ``patched`` is a class attribute because ``ThreadingHTTPServer`` builds a handler per request;
+    assigning to it is how the operator's remediation arrives between one retest and the next.
+    """
+
+    #: Routes whose defect is currently fixed. Set on the class, not the instance.
+    patched: frozenset = frozenset()
+
+    def _patched(self, route: str) -> bool:
+        return route in self.patched
+
+    def do_GET(self):                                   # noqa: N802 - BaseHTTPRequestHandler API
+        parsed = urlsplit(self.path)
+        twin = SAFE_TWIN.get(parsed.path) if self._patched(parsed.path) else None
+        if twin is not None:
+            # The already-correct route serves the response. The request line the broker recorded
+            # is unchanged, so the evidence still names the asset the finding is about.
+            self.path = twin + (("?" + parsed.query) if parsed.query else "")
+        super().do_GET()

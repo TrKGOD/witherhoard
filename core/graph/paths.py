@@ -175,5 +175,15 @@ def detect_function_level_escalation(graph: AttackGraph) -> list[AttackPath]:
 
 
 def propose_attack_paths(graph: AttackGraph) -> list[dict]:
+    """The paths the graph supports, each characterised by privilege ordering and tenancy.
+
+    Characterisation adds no path. A horizontal escalation, a vertical one and a cross-tenant
+    access are *the same two requests* as the BOLA or BFLA comparison that found them, so
+    emitting them as separate paths would propose a second hypothesis for one test and spend the
+    engagement's request budget twice. What the annotation changes is which identity pair is
+    worth choosing and what the resulting finding is called.
+    """
+    from core.graph.authz import characterise_paths
+
     paths = detect_cross_identity_object_access(graph) + detect_function_level_escalation(graph)
-    return [path.to_dict() for path in paths]
+    return characterise_paths(graph, [path.to_dict() for path in paths])

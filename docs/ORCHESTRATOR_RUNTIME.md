@@ -101,7 +101,7 @@ The benchmark runner passes prompts through stdin because the Claude CLI's `--to
 
 ## Evidence package
 
-Read `docs/EVIDENCE_PROTOCOL.md` and use `templates/evidence-manifest.schema.json`. Each finding should have a local evidence directory under `.local/evidence/<finding-id>/`, a manifest, sanitized request artifacts where applicable, authentic response evidence, and a screenshot capture plan.
+Read `docs/EVIDENCE_PROTOCOL.md` and use `templates/evidence-manifest.schema.json`. Evidence bytes are stored once, content-addressed, by the Evidence Vault; a finding's package is a set of *references* catalogued by the artifact layer, whose manifest is derived on demand (`docs/ARTIFACT_MANAGEMENT.md`). There is no per-finding directory to create. Each finding should have sanitized request artifacts where applicable, authentic response evidence, a screenshot capture plan, and its remaining evidence gaps recorded as `missing` rather than left implicit.
 
 The active discovery runner collects bounded HTTP request/response artifacts through the broker. The exploitation-agent can execute a minimal pinned read-only reproduction request. The validation-agent must be different from the proposer and can perform a fresh brokered reproduction only with its own separately pinned manifest; otherwise it reviews supplied evidence and must not claim fresh active reproduction. Browser screenshot capture is not implemented.
 

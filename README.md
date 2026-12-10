@@ -52,6 +52,59 @@ An evidence-driven planning loop that decides what to test next, documented in [
 
 Makes the framework evidence-first, documented in [docs/EXPLOIT_VALIDATION.md](docs/EXPLOIT_VALIDATION.md). Deterministic oracles (BOLA/IDOR, BFLA, SQLi, reflected XSS, security headers) map observed evidence to a SUPPORTED/REFUTED/INCONCLUSIVE disposition **independently of the proposer's claim**; each run is a tamper-evident, integrity-hashed validation record; the finding lifecycle is driven through the existing state machine and its proposer≠validator gate; findings can be safely retested after remediation; and only confirmed findings can be reported. A hypothesis is not a finding, an accepted payload is not impact, and an inconclusive result never becomes a confirmation.
 
+## Evidence, Coverage and Regression
+
+Four subsystems that make the framework's evidence auditable, its coverage honest, and its
+findings retestable. All four have now been **driven by one real engagement** against the
+vulnerable lab and are `lab_verified` in part — what that run established, and the longer list of
+paths it could not reach, is in [docs/LAB_ENGAGEMENT.md](docs/LAB_ENGAGEMENT.md)
+(`scripts/run_lab_engagement.py`, re-run by `tests/test_lab_engagement.py`). The run found five
+defects that unit tests had missed, the first being that **no engagement had ever written a
+coverage cell**: the planner accepted a ledger and the pipeline never passed one. It also found
+that **nothing ever initiated a retest** — the engine judged one correctly and never noticed a
+fix — which `core/regression/stage.py` closed; the measurement was then re-run through that
+stage.
+
+- **Artifact management** ([docs/ARTIFACT_MANAGEMENT.md](docs/ARTIFACT_MANAGEMENT.md)) — a
+  *logical* organization layer over the content-addressed Evidence Vault, not a second store.
+  Six collection states (`collected`, `proposed_not_executed`, `missing`, `redacted_copy`,
+  `generated`, `validated`), the many-to-many finding link the vault could not express,
+  provenance relationships, and manifests **derived on every call** so no document becomes a
+  rival source of truth. No evidence byte is duplicated; a logical path says where an artifact
+  belongs, not where a copy lives.
+- **Reproduction packages**
+  ([docs/REPRODUCTION_PACKAGES.md](docs/REPRODUCTION_PACKAGES.md)) — built only from
+  vault-verified evidence, one format per class, credentials as named environment placeholders.
+  The generator imports no network transport at all (a test parses its imports to keep it that
+  way), and every executable file it renders refuses to send anything without
+  `--confirm-authorized`. `generated` → `executed` → `independently_validated`: **a generated
+  package is never proof that the vulnerability was reproduced.**
+- **Granular coverage intelligence**
+  ([docs/COVERAGE_INTELLIGENCE.md](docs/COVERAGE_INTELLIGENCE.md)) — a ledger of
+  (dimension, subject, vulnerability class, identity) cells written from execution and
+  validation events, never from intent. A discovered endpoint is not a tested endpoint, a
+  proposed test is not coverage, and a blocked test stays visible as a gap; a conclusion
+  requires an execution, enforced in Python *and* in SQLite. It feeds the existing planner with
+  bounded gap proposals rather than introducing a second planner.
+- **Regression testing** ([docs/REGRESSION_TESTING.md](docs/REGRESSION_TESTING.md)) — wraps the
+  existing retest path with four blocking preconditions (out of scope, drifted package,
+  unapproved state change, an unreconciled earlier execution) and append-only
+  integrity-hashed history, so a fix that never worked (`STILL_PRESENT`) and a verified fix
+  that has broken again (`REGRESSION_DETECTED`) are recorded as the different facts they are.
+  The original validation record and reproduction package version are referenced, never
+  overwritten. `AssessmentPipeline.run` retests a `resolved` finding whose fix was never checked
+  without being asked, bounded and terminating; a finding whose retest cannot be planned is
+  skipped with its reason and stays visible as a gap, never given an outcome.
+
+Authentication and authorization testing is extended in place: four deterministic oracles
+(session cookies, JWT structure, OAuth 2.0 authorization requests, OIDC metadata) judge
+evidence the broker already stored and record no token, signature or claim value, while
+control-plane privilege ordering and tenancy *characterise* the existing BOLA/BFLA paths rather
+than adding new ones — so an escalation or a tenant crossing changes what a finding is called
+and how it is ranked, without spending the request budget twice. Nothing in the planner reaches
+those four oracles; [docs/CAPABILITY_AUDIT.md](docs/CAPABILITY_AUDIT.md) §2.2 records them as
+`implemented_disconnected`.
+
 ## Isolated Execution Workers
 
 Separates agent reasoning from tool execution, documented in [docs/ISOLATED_EXECUTION.md](docs/ISOLATED_EXECUTION.md). A worker manager provisions a per-engagement, per-task worker with an isolated working directory, runs only registered and allowlisted tools with injection-safe argument validation, caps and sanitizes output, bounds resources, isolates artifacts per engagement, records full observability, and cleans up. The portable subprocess backend bounds time/output/resources but is **explicitly not a security sandbox**; the hardened container backend (read-only root, dropped capabilities, no-new-privileges, pids/memory/cpu limits, no host network by default, never privileged, no docker socket) is the real isolation boundary. The threat model and residual risks are documented, not glossed over.
@@ -110,7 +163,12 @@ Maturity vocabulary: `documented` → `implemented_unverified` → `lab_verified
 - `core/tools/`: Tool Registry & Adapter Framework (Component D) — an extended tool registry over the Phase 5 worker contract (capabilities, vulnerability classes, honest availability), the four execution profiles (PASSIVE/SAFE/ACTIVE_CONTROLLED/RESTRICTED) with a deterministic policy (RESTRICTED is never auto-selected), and a brokered adapter that runs tools only through the Phase 5 worker broker — no raw shell. See [docs/TOOL_REGISTRY.md](docs/TOOL_REGISTRY.md), [docs/TOOL_EXECUTION_POLICIES.md](docs/TOOL_EXECUTION_POLICIES.md) and [docs/TOOL_ADAPTER_DEVELOPMENT.md](docs/TOOL_ADAPTER_DEVELOPMENT.md).
 - `core/tools/parsers.py` and `core/tools/catalog.py`: initial tool adapters (Component E) — real adapters for subfinder/dnsx/httpx/katana/ffuf/nuclei/dalfox with real tested output parsers (scanner results marked as candidates), correct profiles, and honest availability (binaries aren't bundled, so each reports `requires_operator_configuration`). See [docs/TOOL_CATALOG.md](docs/TOOL_CATALOG.md).
 - `core/tools/selection.py`, `core/tools/observations.py` and `database/migrations/013_tool_observations.sql`: agent-to-tool intelligence (Component F) — capability-based deterministic tool selection (authorized, available, non-redundant; RESTRICTED never auto-selected) and a normalized observation model with explicit dispositions (DETECTED/CANDIDATE/SUPPORTED/REFUTED/INCONCLUSIVE/ERROR), secret-redacted and correlated into the graph as observed structure (candidates stay leads, never findings). See [docs/AGENT_TOOL_INTELLIGENCE.md](docs/AGENT_TOOL_INTELLIGENCE.md).
-- `core/reporting/` and the Nessus adapter in `core/evidence_adapters.py`: reporting engine (Component G) — versioned templates (executive/technical/attack-surface/tool-execution/evidence-package) rendered to Markdown/HTML/JSON/SARIF, built over a report context that reuses the validated-findings gate and evidence vault. Only independently validated findings with report-time-re-verified evidence integrity appear in confirmed sections; unvalidated findings and scanner candidates stay separate and are never presented as confirmed. PDF is produced by printing the HTML (not a faked format); `import_nessus` lands scanner items as redaction-required hypotheses, never validated. See [docs/REPORTING_ENGINE.md](docs/REPORTING_ENGINE.md) and [docs/REPORT_TEMPLATES.md](docs/REPORT_TEMPLATES.md).
+- `core/reporting/` and the Nessus adapter in `core/evidence_adapters.py`: reporting engine (Component G) — versioned templates (executive/technical/attack-surface/tool-execution/evidence-package) rendered to Markdown/HTML/JSON/SARIF, built over a report context that reuses the validated-findings gate and evidence vault. Only independently validated findings with report-time-re-verified evidence integrity appear in confirmed sections; unvalidated findings and scanner candidates stay separate and are never presented as confirmed. PDF is produced by printing the HTML (not a faked format); `import_nessus` lands scanner items as redaction-required hypotheses, never validated. Template 1.1 adds the engagement artifact inventory with integrity status, evidence completeness per finding, reproduction package references with their execution status, the full validation history, granular coverage by endpoint and class with the untested surface, regression history, and a `coverage` report type — with the limitations list derived from those ledgers rather than written by hand, so a gap, a blocked test, a package that was generated but never run and a regression after a verified fix all reach the report. Every free-text field passes through `core/redaction.py` as the report is assembled, in every format. See [docs/REPORTING_ENGINE.md](docs/REPORTING_ENGINE.md) and [docs/REPORT_TEMPLATES.md](docs/REPORT_TEMPLATES.md).
+- `core/artifacts/` and `database/migrations/018_artifact_management.sql`: artifact management — the logical organization layer over the Evidence Vault, with six collection states, derived logical paths, a role-carrying many-to-many finding link, provenance relationships, per-artifact integrity reporting, evidence-gap computation against `core/evidence_contracts.py`, derived manifests and an explicit export. No evidence byte is duplicated and no second evidence store exists. See [docs/ARTIFACT_MANAGEMENT.md](docs/ARTIFACT_MANAGEMENT.md).
+- `core/reproduction/` and `database/migrations/019_reproduction_packages.sql`: reproduction and PoC package generation from vault-verified evidence only, with insufficient evidence reported rather than invented, one format per vulnerability class, credentials as named environment placeholders, `--confirm-authorized` on every executable file, versioned immutable package records, and the `generated`/`executed`/`independently_validated` distinction. The module imports no network transport. See [docs/REPRODUCTION_PACKAGES.md](docs/REPRODUCTION_PACKAGES.md).
+- `core/coverage/` and `database/migrations/020_coverage_intelligence.sql`: granular coverage intelligence — a ledger of cells across attack surface, identity, vulnerability class and business logic, nine states, append-only events, a conclusion-requires-an-execution rule and an `executed` ratchet enforced in Python and by trigger, facet rollup, ranked gaps, and bounded gap proposals routed through the existing planner. See [docs/COVERAGE_INTELLIGENCE.md](docs/COVERAGE_INTELLIGENCE.md).
+- `core/regression/` and `database/migrations/021_regression_history.sql`: regression testing — four blocking preconditions each leaving the finding untouched, append-only integrity-hashed history referencing the original record and package version, and the `FIX_VERIFIED` / `STILL_PRESENT` / `REGRESSION_DETECTED` / `INCONCLUSIVE` / `BLOCKED` outcomes over the **existing** finding state machine (one new edge, no second machine). `stage.py` is the caller the engagement flow reaches, selecting a `resolved` finding whose fix was never checked and recording a reason for any it cannot retest. See [docs/REGRESSION_TESTING.md](docs/REGRESSION_TESTING.md).
+- `core/auth/analysis.py` and `core/graph/authz.py`: authentication and authorization expansion — deterministic analyzers for session-cookie attribute flags, JWT structure, OAuth 2.0 authorization requests and OIDC metadata (no network, no secret recorded, no signature verified or forged), registered as four oracles with resolver specs and evidence contracts; plus control-plane-only privilege ordering, tenancy and declared-model consistency checks that characterise the existing authorization paths. See [docs/EXPLOIT_VALIDATION.md](docs/EXPLOIT_VALIDATION.md).
 - `core/benchmark/intelligence.py` (+ rank-aware `core/benchmark/metrics.py`) and `scripts/run_intelligence_benchmark.py`: intelligence-layer benchmarking (Component H) — deterministic, CI-safe retrieval-quality (precision@k/recall@k/MRR/mAP/nDCG), tool-selection-quality (accuracy + policy invariants) and reporting-quality (confirmed-only / integrity) evaluators that run the real retriever, selector and reporting engine on synthetic data, with a regression gate that fails hard on any safety violation (a RESTRICTED tool auto-selected, or a candidate/tampered-evidence finding reaching a confirmed section). See [docs/INTELLIGENCE_BENCHMARKING.md](docs/INTELLIGENCE_BENCHMARKING.md).
 - `core/llm_orchestrator.py` and `scripts/run_orchestrator.py`: ask the orchestrator agent for a plan with tools disabled, validate exact scope and persist it, then optionally dispatch the dependency graph sequentially. Native Task-tool delegation is not enabled.
 - `scripts/parse_program_policy.py`: extract a draft scope profile from operator-supplied bug bounty policy text, preserving source quotes and ambiguities. It does not browse program sites or approve authorization.
@@ -136,6 +194,7 @@ python scripts/validate_agent_contracts.py --check-docs
 python -m compileall -q core scripts tests hooks
 python -m unittest discover -s tests -v
 python scripts/run_discovery_benchmark.py           # real pipeline vs. the local vulnerable lab
+python scripts/run_lab_engagement.py                # one engagement, measuring coverage/repro/regression
 python scripts/evaluate_benchmark.py --cases benchmarks/cases --predictions benchmarks/predictions.example.json --allow-missing
 pre-commit run --all-files
 ```
@@ -176,7 +235,7 @@ Never commit authorization references, client names, scope, contacts, credential
 
 ## Evidence handling
 
-See [docs/EVIDENCE.md](docs/EVIDENCE.md) for the operator-driven artifact vault, hash verification, usage, and limitations. See [docs/FINDING_LIFECYCLE.md](docs/FINDING_LIFECYCLE.md) for evidence scoring, duplicate triage and validated-only report generation. The `redacted` flag is an operator assertion; the text redaction helper is best-effort and cannot guarantee that an artifact contains no secrets or personal data.
+See [docs/EVIDENCE.md](docs/EVIDENCE.md) for the byte store — the content-addressed artifact vault, hash verification, usage, and limitations — and [docs/ARTIFACT_MANAGEMENT.md](docs/ARTIFACT_MANAGEMENT.md) for the layer above it that says what an artifact is, where it belongs and what it substantiates. [docs/EVIDENCE_PROTOCOL.md](docs/EVIDENCE_PROTOCOL.md) carries the collection protocol and states the storage layout as implemented. See [docs/FINDING_LIFECYCLE.md](docs/FINDING_LIFECYCLE.md) for evidence scoring, duplicate triage and validated-only report generation. The `redacted` flag is an operator assertion; the text redaction helper is best-effort and cannot guarantee that an artifact contains no secrets or personal data.
 
 ## Knowledge base
 
@@ -283,6 +342,10 @@ This is a fixed sequential specialist-pipeline simulation, not autonomous Orches
 - Authentication-state, XXE, NoSQL-injection, file-upload and mass-assignment families: no hypothesis, no executor and no oracle. They are named in the methodology and are not implemented (see "What is implemented" above).
 - **Input locations other than the query string.** Every probe the pipeline sends travels in a query (or GET-form) parameter of a read-only endpoint. A POST body, a JSON document, a header and a cookie are untested transports, and so is stored (as opposed to reflected) XSS. This bounds all eight automated classes at once and is the largest single coverage gap.
 - **Technique breadth within each class.** One quote-delimited boolean pair for SQLi (no numeric-context, UNION, stacked, time-based or error-extraction variant); one canonical `../` form for path traversal (no encoding or filter-bypass variant); three template syntaxes and no blind oracle for SSTI. A target that needs a variant is refuted, which is a recall limit the purpose-built lab cannot reveal.
+- **JWT signature attacks, and live OAuth / OIDC / MFA flows.** The four authentication oracles read artifacts: structure, parameter presence and advertised metadata. No signature is verified or forged, no algorithm-confusion token is re-signed, no HMAC secret is attacked, and no flow is driven. Multi-factor workflow testing is not implemented at all.
+- **Horizontal and vertical privilege escalation and multi-tenant isolation as classes of their own.** They characterise the existing BOLA/BFLA paths — the executed test is the same paired read-only comparison — and remain in `MANUAL_CLASSES`. Characterisation depends on operator-declared `privilege_level` and `tenant`; with nothing declared, a path is reported as uncharacterised.
+- **The paths one lab run could not reach.** The evidence, coverage and regression program *has* now been driven by a real engagement (above), so what is outstanding is narrower and listed per row in [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md): the `identity` and `business_logic` coverage dimensions (the lab declares neither), five of the nine coverage states, four of the six artifact collection states, the derivation chains, `verify_manifest` and the logical-tree export, the `independently_validated` reproduction state, and `RETEST_INCONCLUSIVE`. One lab is not a benchmark.
+- **Automatic retests cover only the one-request classes.** `core/regression/stage.py` initiates a retest for a `resolved` finding, but the evidence comes from `PipelineExecutor.retest_probe`, which handles `single`-shape strategies only. A BOLA, BFLA, SQLi or SSRF finding is selected, reaches the executor and is skipped with its reason recorded, so those classes still need an operator to retest them.
 - A benchmark against a real application: Juice Shop, DVWA, crAPI and WebGoat all need a container runtime, which the development environment does not have, so none has been run and nothing is claimed about them.
 - Repeated authenticated Model 1/hybrid pipeline runs and a variance-aware benchmark report; the current comparison harness is implemented but has not been executed against a live Claude CLI in this session.
 

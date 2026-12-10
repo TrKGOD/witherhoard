@@ -66,7 +66,44 @@ The engagement must be active, explicitly approved, and allow `authentication-ht
 
 For browser auth, install the optional Playwright dependency and Chromium runtime with `python -m pip install -r requirements.txt -r requirements-browser.txt && python -m playwright install chromium` (`requirements-dev.txt` includes both). The framework and its tests run without Playwright; the browser tests then report an explicit skip.
 
+## Analysis of captured authentication evidence
+
+`core/auth/analysis.py` is the read-only half of this component: deterministic analyzers over
+artifacts the broker already stored, used as validation oracles. No network, no credentials, no
+forging, no cracking.
+
+| Function | Reads | Names |
+|---|---|---|
+| `analyze_session_cookies` | the `cookie_security_flags` of a response artifact | `missing_secure`, `missing_httponly`, `missing_samesite`, `samesite_none` |
+| `find_jwt` / `analyze_jwt` | a response body | `alg_none`, `symmetric_signature`, `missing_exp`, `excessive_lifetime`, `missing_issuer`, `missing_audience`, `unparseable` |
+| `analyze_oauth_authorization_request` | a request URL | `missing_state`, `missing_pkce`, `plain_code_challenge`, `implicit_flow`, `cross_origin_redirect_uri` |
+| `analyze_authorization_server_metadata` | a discovery document | `pkce_unsupported`, `pkce_plain_only`, `implicit_flow_supported`, `id_token_alg_none`, `id_token_symmetric_alg`, `missing_jwks_uri`, `issuer_mismatch`, `token_endpoint_auth_none` |
+
+**No secret is recorded.** A session cookie's name and value never reach the vault (the broker
+redacts `set-cookie` and keeps only the attribute flags), and `analyze_jwt` returns the
+algorithm, which claim *names* are present and the lifetime — never the token, a signature or
+any claim value. A `kid` is reported as a presence flag, because a `kid` is an injection
+*surface* rather than a weakness and its value could name an internal path.
+
+Each analyzer answers from a **closed vocabulary**, which is what makes it usable as an oracle:
+the verdict is a function of the evidence, so two validators reading one artifact agree. A
+response that sets no cookie, carries no token or holds an unparseable document is
+INCONCLUSIVE with an evidence request — never a clean bill of health.
+
+Deliberately absent, and named as coverage gaps rather than implemented badly: signature
+verification or forging, algorithm confusion by re-signing a token, HMAC secret brute force, and
+driving an OAuth, OIDC or MFA flow. Nothing in the planner reaches these oracles
+([CAPABILITY_AUDIT.md](CAPABILITY_AUDIT.md) §2.2 records all four as
+`implemented_disconnected`), so they judge what an operator or an agent hands them.
+
 ## Current validation status
 Maturity: `lab_verified` for the session store, adapters, OIDC validation and the broker transport against synthetic local fixtures; browser login is `lab_verified` only where Chromium is installed (the CI `test` job installs it) and is otherwise exercised through an injected fake. `tests/test_auth_hardening.py` covers header injection, `expires_in`, parked-session refusal, key rotation (including the operator command), ciphertext binding, cross-engagement and cross-identity isolation, secret non-persistence and the browser login guards. These are synthetic-lab checks; they do not prove compatibility with every identity provider or production browser flow.
+
+The analyzers in `core/auth/analysis.py` and the privilege/tenancy functions in
+`core/graph/authz.py` are `implemented_unverified`: `tests/test_auth_authz_expansion.py` (64)
+covers every weakness in each vocabulary, that no token or claim value reaches a validation
+record, that an observed (non-control-plane) role or tenant yields `None` rather than a
+characterisation, and that characterising a path adds no path. They have not been run against a
+real identity provider.
 
 The branch also adds cryptographic OIDC claim/signature tests, a local HTTP integration test crossing the broker transport and encrypted session store, and a real local Playwright login test executed in CI with Chromium. OAuth2/OIDC provider-specific authorization-code bootstrap and operator-mediated interactive challenge completion remain provider/operator responsibilities. Authenticated active-task propagation is validated at plan creation and consumed inside the HTTP broker; end-to-end execution against an external target remains intentionally untested.

@@ -34,6 +34,17 @@ ROW_TITLES = {
     "path_traversal": "Path traversal",
 }
 
+#: Oracles that no `Strategy` reaches, and the §2.2 row that has to say so. They are judged
+#: only on evidence an operator or an agent hands to the validation engine, so each one is a
+#: tested oracle and not a capability this framework exercises on its own.
+ORPHAN_ROWS = {
+    "security_header": "Security misconfiguration",
+    "session_management": "Session management (cookie attributes)",
+    "jwt": "JWT structure",
+    "oauth2": "OAuth 2.0 authorization request",
+    "oidc": "OpenID Connect / authorization server metadata",
+}
+
 #: Statuses that assert a class cannot be executed at all. An automated strategy contradicts them.
 _NOT_EXECUTABLE = ("missing", "prompt_only", "implemented_disconnected")
 
@@ -133,12 +144,16 @@ class CapabilityWiringTests(unittest.TestCase):
                               "the planner proposes a class the pipeline cannot route")
 
     def test_an_oracle_with_no_strategy_is_declared_disconnected(self):
-        """`security_header` is real, tested, and reached by nothing. The audit must say so."""
+        """An oracle nothing reaches is real and tested, but not a capability. Say so."""
         wired = {strategy.vulnerability_class for strategy in STRATEGIES.values()}
         orphans = sorted(set(ORACLES) - wired)
-        self.assertEqual(orphans, ["security_header"],
+        self.assertEqual(orphans, sorted(ORPHAN_ROWS),
                          "a new orphan oracle needs a row in docs/CAPABILITY_AUDIT.md §2.2 "
                          "recording that nothing reaches it")
         rows = _rows()
-        self.assertIn("implemented_disconnected",
-                      rows["Security misconfiguration"][-1].lower())
+        for vulnerability_class, title in sorted(ORPHAN_ROWS.items()):
+            with self.subTest(vulnerability_class=vulnerability_class):
+                self.assertIn(title, rows, "no §2.2 row for this orphan oracle")
+                self.assertIn("implemented_disconnected", rows[title][-1].lower())
+                self.assertIn("none", rows[title][1].lower(),
+                              "the row claims a hypothesis the planner does not generate")

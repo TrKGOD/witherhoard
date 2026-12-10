@@ -1,10 +1,21 @@
 # Evidence artifact handling
 
+This file describes the **byte store**. What an artifact *is*, where it belongs in an
+engagement and what it substantiates is the artifact layer's job — see
+[ARTIFACT_MANAGEMENT.md](ARTIFACT_MANAGEMENT.md), which is built on top of this vault and never
+copies its bytes.
+
 ## Current behavior
 
-`core.evidence.EvidenceVault` stores **operator-supplied bytes** under
+`core.evidence.EvidenceVault` stores **already-collected bytes** under
 `.local/evidence/<engagement_id>/`. It does not make network requests, collect
 from targets, invoke scanners, or start agents.
+
+Storage is **content-addressed**: a captured artifact is written to
+`.local/evidence/<engagement_id>/<sha256-of-stored-bytes><suffix>`, so capturing the same bytes
+twice stores one file. There are no per-finding directories on disk; the relationship between
+an artifact and the findings it supports lives in the database
+(`artifacts`, `artifact_findings`), where one artifact can support several findings.
 
 - Writes are staged in the destination directory and atomically renamed.
 - Files are created with owner-only permissions where the platform supports them.
@@ -38,6 +49,13 @@ with StateStore(".local/state.sqlite") as store:
 ```
 
 The `redacted` value is an operator assertion, not an automated inspection result. The specialist dispatcher accepts only evidence IDs already registered in the same engagement; it rejects invented IDs. A handoff artifact labelled `collected` or `redacted_copy` must match a registered evidence record by engagement, path and SHA-256. Proposed artifacts are never treated as collected proof.
+
+The six collection states a catalogued artifact can hold — `collected`,
+`proposed_not_executed`, `missing`, `redacted_copy`, `generated`, `validated` — and the rules
+that keep `generated` from reading as proof are documented in
+[ARTIFACT_MANAGEMENT.md](ARTIFACT_MANAGEMENT.md). A sanitized copy is a **new** artifact with a
+`redacted_from` relationship to the retained original; the original is never overwritten.
+
 Review and redact secrets, credentials, tokens, personal data, and client-sensitive
 content **before** calling `capture`. A best-effort helper is available:
 
@@ -47,9 +65,11 @@ python scripts/redact_text_evidence.py --input .local/raw-capture.txt --output .
 
 The helper masks common token/header/credential patterns and email addresses, never
 overwrites the source, and reports counts. It is not a complete secret/PII detector;
-manual review is mandatory before marking the resulting artifact as redacted. This
-release does not include content-type validation, malware scanning, encryption at
-rest, retention or deletion policies, or immutable/WORM storage.
+manual review is mandatory before marking the resulting artifact as redacted.
+
+Encryption at rest is available and opt-in (see below). This release does not include
+content-type validation, malware scanning, retention or deletion policies, or immutable/WORM
+storage.
 
 The vault uses filesystem checks suitable for a local single-operator workflow; it
 is not a hardened multi-user evidence service. Do not expose the evidence directory

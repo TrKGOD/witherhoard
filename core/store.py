@@ -22,6 +22,34 @@ def new_id(prefix):
     return prefix + "_" + uuid.uuid4().hex
 
 
+def immediate_transaction(connection):
+    """A ``BEGIN IMMEDIATE`` context manager that composes with an outer transaction.
+
+    Write-serialising transactions are needed in several places (the discovery bus, the
+    artifact catalogue, the coverage ledger) and each needs the same two properties: take the
+    database's write lock *before* reading, so a compare-and-swap cannot interleave; and do
+    nothing at all when the caller already holds a transaction, so a nested helper cannot
+    commit half of its caller's work. This is that helper, once.
+    """
+    class _Immediate:
+        def __enter__(inner):
+            inner.nested = connection.in_transaction
+            if not inner.nested:
+                connection.execute("BEGIN IMMEDIATE")
+            return inner
+
+        def __exit__(inner, exc_type, *_):
+            if inner.nested:
+                return False
+            if exc_type is None:
+                connection.commit()
+            else:
+                connection.rollback()
+            return False
+
+    return _Immediate()
+
+
 class StateStore:
     def __init__(self, db_path):
         self.db_path = str(db_path)

@@ -36,7 +36,12 @@ def _is_state_changing(endpoint: dict) -> bool:
     return str(attrs.get("method", "GET")).upper() in _STATE_CHANGING_METHODS or bool(attrs.get("state_changing"))
 
 
-def _accessing_identity(graph: AttackGraph, endpoint_id: str) -> str | None:
+def accessing_identity(graph: AttackGraph, endpoint_id: str) -> str | None:
+    """The identity a test against this endpoint should run as, from the graph.
+
+    Public because three callers need exactly this answer and three copies of it would
+    drift: candidate generation, experience-driven leads and coverage-gap proposals.
+    """
     for edge_type in ("CAN_ACCESS", "OBSERVED_ACCESS"):
         for edge in graph.edges(edge_type, dst_id=endpoint_id):
             node = graph.get_node_by_id(edge["src"])
@@ -55,16 +60,48 @@ def _endpoint_parameters(graph: AttackGraph, endpoint_id: str) -> list[dict]:
 
 
 def _hyp(engagement_id, category, endpoint, *, required_identity=None, proposed_test, expected,
-         supporting=(), state_changing=False, confidence=0.2, preconditions=(), parameter=None):
+         supporting=(), state_changing=False, confidence=0.2, preconditions=(), parameter=None,
+         risk=None):
     meta = FAMILIES[category]
     return Hypothesis(
         parameter=parameter,
         engagement_id=engagement_id, category=category, test_class=meta["test_class"],
-        skill=meta["skill"], risk=meta["risk"], target_node_id=endpoint["node_id"],
+        skill=meta["skill"], risk=risk or meta["risk"], target_node_id=endpoint["node_id"],
         target_label=endpoint.get("label") or endpoint.get("key"),
         required_identity=required_identity, proposed_test=proposed_test, expected_outcomes=expected,
         supporting_evidence=list(supporting), state_changing=state_changing, confidence=confidence,
         preconditions=list(preconditions))
+
+
+def _characterisation_notes(path: dict) -> list[str]:
+    """What the control plane says about this path, as preconditions the operator can read.
+
+    ``core/graph/authz.py`` characterises a BOLA path as horizontal escalation or a tenant
+    crossing, and a BFLA path as vertical or lateral. The test executed is the same paired
+    comparison either way, so this changes no request -- it records what the comparison means,
+    and says plainly when the control plane has not declared enough to mean anything.
+    """
+    detail = path.get("authorization_characterisation") or {}
+    notes = []
+    escalation = detail.get("escalation")
+    if escalation:
+        notes.append("privilege relation between the two sides: " + str(escalation))
+    if detail.get("crosses_tenant_boundary"):
+        notes.append(f"crosses the declared tenant boundary "
+                     f"{detail.get('actor_tenant')} -> {detail.get('other_tenant')}")
+    elif detail.get("crosses_tenant_boundary") is False:
+        notes.append("both identities are in the same declared tenant")
+    for reason in detail.get("undeclared") or ():
+        notes.append("not characterised: " + str(reason))
+    return notes
+
+
+def _characterised_risk(path: dict, default: str) -> str:
+    """A vertical escalation or a tenant crossing is worse than a lateral one, when declared."""
+    detail = path.get("authorization_characterisation") or {}
+    if detail.get("escalation") == "vertical" or detail.get("crosses_tenant_boundary"):
+        return "critical"
+    return default
 
 
 def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothesis]:
@@ -83,7 +120,9 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                 proposed_test=path["proposed_test"], expected=path["expected_observation"],
                 supporting=path["supporting_evidence"], state_changing=_is_state_changing(endpoint),
                 confidence=path["confidence"],
-                preconditions=[f"object {path['target'].get('object')} owned by {path['target'].get('owner')}"]))
+                preconditions=[f"object {path['target'].get('object')} owned by "
+                               f"{path['target'].get('owner')}"] + _characterisation_notes(path),
+                risk=_characterised_risk(path, "high")))
         elif path["category"] == "function_level_privilege_escalation":
             endpoint_key = path["target"]["endpoint"]
             endpoint = graph.get_node("endpoint", endpoint_key) or graph.get_node("route", endpoint_key)
@@ -95,13 +134,16 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
                 proposed_test=path["proposed_test"], expected=path["expected_observation"],
                 supporting=path["supporting_evidence"], state_changing=_is_state_changing(endpoint),
                 confidence=path["confidence"],
-                preconditions=[f"restricted to role {path['target'].get('restricted_to_role')}"]))
+                preconditions=[f"restricted to role "
+                               f"{path['target'].get('restricted_to_role')}"]
+                              + _characterisation_notes(path),
+                risk=_characterised_risk(path, "high")))
 
     # 2. Per-endpoint families, gated by the evidence that makes each test meaningful.
     for endpoint in graph.nodes("endpoint"):
         eid = endpoint["node_id"]
         params = _endpoint_parameters(graph, eid)
-        identity = _accessing_identity(graph, eid)
+        identity = accessing_identity(graph, eid)
         state_changing = _is_state_changing(endpoint)
         attrs = endpoint.get("attributes", {})
         path_text = str(attrs.get("path", endpoint.get("label", "")))
@@ -240,14 +282,22 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
 
 
 def candidate_from_proposal(engagement_id: str, proposal: dict) -> Hypothesis:
-    """Build a hypothesis from an external (e.g. LLM) proposal. Still subject to policy."""
+    """Build a hypothesis from an external (e.g. LLM) proposal. Still subject to policy.
+
+    ``parameter`` is carried through when the proposal names one. Without it a proposal about a
+    specific input collapsed onto the endpoint-level hypothesis id (migration 015 made the
+    parameter part of that identity), so a coverage-gap proposal for the fifth parameter of an
+    endpoint silently became a duplicate of the first parameter's hypothesis and was never run.
+    """
     category = proposal.get("category")
     if category not in FAMILIES:
         from core.planner.hypothesis import PlannerError
         raise PlannerError("Unknown hypothesis category: " + str(category))
     meta = FAMILIES[category]
+    parameter = proposal.get("parameter")
     return Hypothesis(
         engagement_id=engagement_id, category=category, test_class=meta["test_class"], skill=meta["skill"],
+        parameter=str(parameter) if parameter else None,
         risk=meta["risk"], target_node_id=proposal.get("target_node_id"),
         target_label=proposal.get("target_label"), required_identity=proposal.get("required_identity"),
         proposed_test=proposal.get("proposed_test", "operator-defined test"),

@@ -16,6 +16,7 @@ current-engagement evidence in the planner's transparent scoring.
 from __future__ import annotations
 
 from core.graph.store import AttackGraph
+from core.planner.candidates import accessing_identity
 
 # validation-engine vulnerability class (as stored in experience) -> planner hypothesis category
 CATEGORY_MAP = {
@@ -26,15 +27,6 @@ CATEGORY_MAP = {
 }
 LEAD_CONFIDENCE_CAP = 0.3
 _READ = ("GET", "HEAD")
-
-
-def _accessing_identity(graph: AttackGraph, endpoint_id: str):
-    for edge_type in ("CAN_ACCESS", "OBSERVED_ACCESS"):
-        for edge in graph.edges(edge_type, dst_id=endpoint_id):
-            node = graph.get_node_by_id(edge["src"])
-            if node and node["node_type"] in ("identity", "user"):
-                return node["key"]
-    return None
 
 
 def propose_from_experience(experience_store, graph: AttackGraph, engagement_id: str, *,
@@ -57,7 +49,7 @@ def propose_from_experience(experience_store, graph: AttackGraph, engagement_id:
                     "category": category,
                     "target_node_id": endpoint["node_id"],
                     "target_label": endpoint["label"] or endpoint["key"],
-                    "required_identity": _accessing_identity(graph, endpoint["node_id"]),
+                    "required_identity": accessing_identity(graph, endpoint["node_id"]),
                     "proposed_test": (f"Re-test, within this engagement's scope, the pattern independently validated "
                                       f"in a previous engagement ({experience['experience_id']}): "
                                       f"{experience['execution_methodology'] or 'see experience record'}"),

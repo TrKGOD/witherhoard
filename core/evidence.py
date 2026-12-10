@@ -20,9 +20,17 @@ class EvidenceError(ValueError):
     """Raised when an evidence artifact cannot be safely stored or verified."""
 
 
+#: Extensions the vault accepts. The list is a storage-hygiene allowlist, not a security
+#: boundary: artifacts are written without the execute bit and are never run from the vault.
+#:
+#: ``.md``, ``.py``, ``.sh``, ``.ps1`` and ``.js`` were added for the reproduction package
+#: generator (``core.reproduction``), whose README and scripts are artifacts like any other and
+#: must live in the one content-addressed store with one integrity record. The alternative --
+#: storing ``reproduce.py`` under a ``.txt`` name so it would pass this check -- would have made
+#: the vault's own record of what an artifact is deliberately wrong.
 _ALLOWED_SUFFIXES = {
-    ".bin", ".csv", ".html", ".jpeg", ".jpg", ".json", ".log", ".pdf",
-    ".png", ".txt", ".xml", ".yaml", ".yml",
+    ".bin", ".csv", ".html", ".jpeg", ".jpg", ".js", ".json", ".log", ".md", ".pdf",
+    ".png", ".ps1", ".py", ".sh", ".txt", ".xml", ".yaml", ".yml",
 }
 
 
