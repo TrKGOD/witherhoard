@@ -1,0 +1,600 @@
+"""Integrated, evidence-driven reconnaissance using Witherhoard's existing components.
+
+The orchestrator composes the Tool Registry/CapabilityRunner, AttackGraph,
+DiscoveryBus and AssessmentPipeline. It does not execute commands itself and
+does not create a parallel HTTP or assessment architecture.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+from core.intelligence.bus import DiscoveryBus
+
+
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_SENSITIVE_NAMES = re.compile(
+    r"(?:pass(?:word)?|secret|token|session|cookie|auth|api[_-]?key|credential|jwt|csrf)",
+    re.I,
+)
+
+
+class ReconError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class ReconConfig:
+    """Safe operator bounds. Tool-level defaults are intentionally conservative."""
+
+    enabled_tools: tuple[str, ...] = (
+        "subfinder", "assetfinder", "amass", "waymore", "gau",
+        "waybackurls", "httpx", "hakrawler", "katana", "uro", "dnsx",
+    )
+    passive_only: bool = False
+    max_concurrency: int = 2
+    request_timeout_seconds: int = 5
+    rate_limit_per_second: int = 2
+    max_hosts: int = 100
+    max_urls: int = 5000
+    max_crawl_depth: int = 2
+    max_pages: int = 30
+    max_requests: int = 150
+    historical_url_collection: bool = True
+    javascript_crawling: bool = True
+
+    def validate(self) -> "ReconConfig":
+        if not 1 <= self.max_concurrency <= 4:
+            raise ReconError("max_concurrency must be between 1 and 4")
+        if not 1 <= self.request_timeout_seconds <= 60:
+            raise ReconError("request_timeout_seconds must be between 1 and 60")
+        if not 1 <= self.rate_limit_per_second <= 5:
+            raise ReconError("rate_limit_per_second must be between 1 and 5")
+        if not 1 <= self.max_hosts <= 500:
+            raise ReconError("max_hosts must be between 1 and 500")
+        if not 1 <= self.max_urls <= 20000:
+            raise ReconError("max_urls must be between 1 and 20000")
+        if not 1 <= self.max_crawl_depth <= 4:
+            raise ReconError("max_crawl_depth must be between 1 and 4")
+        if not 1 <= self.max_pages <= 100 or not 1 <= self.max_requests <= 500:
+            raise ReconError("browser bounds are max_pages 1..100 and max_requests 1..500")
+        return self
+
+
+def _domain(value: str) -> str:
+    raw = str(value or "").strip()
+    parsed = urlsplit(raw if "://" in raw else "//" + raw)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or len(host) > 253:
+        raise ReconError("A valid root domain is required")
+    try:
+        ipaddress.ip_address(host)
+        raise ReconError("Reconnaissance root must be a DNS domain, not an IP literal")
+    except ValueError:
+        pass
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ReconError("Root domain is not valid IDNA") from exc
+    labels = host.split(".")
+    if len(labels) < 2 or any(not _DOMAIN_LABEL.fullmatch(label) for label in labels):
+        raise ReconError("Root domain is malformed")
+    return host
+
+
+def _in_domain(host: str, root: str) -> bool:
+    host = str(host or "").lower().rstrip(".")
+    return host == root or host.endswith("." + root)
+
+
+def _safe_url(value: str) -> str | None:
+    try:
+        parsed = urlsplit(str(value))
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username or parsed.password:
+            return None
+        host = parsed.hostname.lower().rstrip(".")
+        port = parsed.port
+        netloc = host if port is None or (parsed.scheme == "https" and port == 443) or (
+            parsed.scheme == "http" and port == 80) else f"{host}:{port}"
+        return urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "/", "", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parameter_names(value: str) -> list[str]:
+    try:
+        names = {
+            name for name, _ in parse_qsl(urlsplit(value).query, keep_blank_values=True,
+                                          max_num_fields=100)
+            if name and not _SENSITIVE_NAMES.search(name)
+        }
+        return sorted(names)
+    except ValueError:
+        return []
+
+
+def classify_endpoint(url: str, parameter_names=()) -> list[dict]:
+    """Create investigation leads only; no hypothesis is executed here."""
+    parsed = urlsplit(url)
+    path = (parsed.path or "/").lower()
+    names = {str(name).lower() for name in parameter_names}
+    leads = []
+    def add(category, rationale):
+        leads.append({"category": category, "rationale": rationale,
+                      "status": "investigation_lead_not_a_finding"})
+    if re.search(r"/(login|signin|auth|oauth|sso|session)(/|$)", path):
+        add("authentication_session", "Authentication or session-related route.")
+    if re.search(r"/(admin|manage|dashboard|users|roles)(/|$)", path):
+        add("authorization_bola_bfla", "Administrative or privileged route.")
+    if re.search(r"/(upload|download|file|export|import)(/|$)", path):
+        add("file_handling", "File-related route; investigate validation and storage controls.")
+    if re.search(r"/(api|graphql|v[0-9]+)(/|$)", path):
+        add("api_security", "API-shaped route; assess API-specific controls.")
+    if re.search(r"/[^/]*[0-9a-f]{8,}[^/]*", path):
+        add("object_identifier", "Path contains a dynamic-looking identifier.")
+    if names & {"url", "uri", "callback", "webhook", "redirect", "next", "dest", "target", "link", "fetch"}:
+        add("ssrf_open_redirect", "URL-like parameter name; generate a controlled hypothesis.")
+    if names & {"q", "query", "search", "filter", "sort", "name"}:
+        add("injection_reflection", "Search/filter input may warrant injection and reflection review.")
+    if path.endswith((".js", ".mjs")):
+        add("client_side_discovery", "JavaScript bundle may reveal client-side routes and API calls.")
+    return leads
+
+
+class ReconnaissancePipeline:
+    """Orchestrate existing brokered policy, tools, graph, bus and adaptive planner inputs."""
+
+    def __init__(self, capability_runner, assessment_pipeline, *, config: ReconConfig | None = None,
+                 discovery_bus: DiscoveryBus | None = None, audit=None):
+        self.tools = capability_runner
+        self.assessment = assessment_pipeline
+        self.config = (config or ReconConfig()).validate()
+        self.graph = assessment_pipeline.graph
+        self.bus = discovery_bus or DiscoveryBus(
+            assessment_pipeline.workflow.store.connection,
+            assessment_pipeline.engagement_id, graph=self.graph)
+        self.audit = audit or (lambda event, details: None)
+        self._observations = {}
+
+    def _run(self, capability, *, target, task_id, stdin_data=None, tool_options=None):
+        result = self.tools.run(
+            capability, target=target, task_id=task_id,
+            max_profile="safe" if self.config.passive_only else None,
+            stdin_data=stdin_data, tool_options=tool_options)
+        by_id = {item["observation_id"]: item for item in self.tools.observations.list()}
+        observations = []
+        for item in result.get("runs", []):
+            for observation_id in item.get("observation_ids", []):
+                observation = by_id.get(observation_id)
+                if observation:
+                    observations.append(observation)
+                    self._observations[observation_id] = observation
+        self.audit("recon.capability_completed", {
+            "capability": capability, "target": target,
+            "ran": result.get("ran", []), "refused": result.get("refused"),
+            "observation_count": len(observations)})
+        return result, observations
+
+    def _scope_reason(self, target: str) -> str | None:
+        return self.tools._scope_gate(target)
+
+    def _publish(self, *, kind, key, asset, payload, trust, evidence_refs=(), task_id):
+        return self.bus.publish(
+            kind=kind, key=key, asset=asset, payload=payload, trust=trust,
+            confidence=0.65 if trust == "observed" else 0.35,
+            published_by="reconnaissance-pipeline", evidence_refs=evidence_refs,
+            task_id=task_id)
+
+    def _tool_node(self, tool_id: str) -> str:
+        return self.graph.upsert_node("tool", tool_id, label=tool_id, trust="observed",
+                                      provenance=[{"source": "tool-registry", "tool_id": tool_id}],
+                                      confidence=1.0)
+
+    def _record_asset(self, host: str, root: str, *, state: str, sources, task_id,
+                      evidence_refs=(), reason=None):
+        host_id = self.graph.upsert_node(
+            "host", host, label=host,
+            attributes={"surface_state": state, "parent_domain": root,
+                        **({"scope_exclusion_reason": reason} if reason else {})},
+            trust="observed" if state != "scope_excluded" else "inferred",
+            provenance=[{"source": "recon", "tool_id": source, "task_id": task_id}
+                        for source in sorted(set(sources))],
+            confidence=0.7 if state != "scope_excluded" else 0.3)
+        if host != root:
+            root_id = self.graph.upsert_node("host", root, attributes={"root_domain": True},
+                                             trust="observed",
+                                             provenance=[{"source": "recon-root", "task_id": task_id}],
+                                             confidence=1.0)
+            self.graph.upsert_edge(host_id, "SUBDOMAIN_OF", root_id, trust="observed",
+                                   provenance=[{"source": "recon", "task_id": task_id}])
+        for source in sorted(set(sources)):
+            tool_id = self._tool_node(source)
+            self.graph.upsert_edge(host_id, "DISCOVERED_BY", tool_id, trust="observed",
+                                   provenance=[{"source": "recon", "task_id": task_id}])
+        self._publish(kind="asset", key=host, asset=root,
+                      payload={"surface_state": state, "sources": sorted(set(sources)),
+                               "scope_exclusion_reason": reason},
+                      trust="observed" if state != "scope_excluded" else "inferred",
+                      evidence_refs=evidence_refs, task_id=task_id)
+        return host_id
+
+    def _record_dns(self, host_id: str, host: str, observations, *, task_id):
+        ips = set()
+        sources = set()
+        for obs in observations:
+            if obs.get("observation_type") != "dns_record":
+                continue
+            data = obs.get("data") or {}
+            sources.add(obs.get("tool_id"))
+            values = data.get("a_records") or []
+            if isinstance(values, str):
+                values = [values]
+            for value in values:
+                try:
+                    ips.add(str(ipaddress.ip_address(str(value))))
+                except ValueError:
+                    continue
+        for ip in sorted(ips):
+            service_id = self.graph.upsert_node(
+                "service", f"dns://{host}/{ip}", label=ip,
+                attributes={"service_type": "dns_address", "ip_address": ip,
+                            "surface_state": "dns_resolved"},
+                trust="observed",
+                provenance=[{"source": "dnsx", "task_id": task_id}], confidence=0.75)
+            self.graph.upsert_edge(host_id, "RESOLVES_TO", service_id, trust="observed",
+                                   provenance=[{"source": "dnsx", "task_id": task_id}])
+        return sorted(ips)
+
+    def _record_http_service(self, host_id: str, observation, *, task_id):
+        data = observation.get("data") or {}
+        url = _safe_url(data.get("url") or observation.get("endpoint_reference") or "")
+        if not url:
+            return None
+        parsed = urlsplit(url)
+        service_key = f"{parsed.scheme}://{parsed.netloc}"
+        attributes = {
+            "service_type": "http", "scheme": parsed.scheme,
+            "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+            "status_code": data.get("status"), "title": data.get("title"),
+            "content_length": data.get("content_length"), "server": data.get("server"),
+            "technologies": data.get("technologies") or [],
+            "redirect_destination": _safe_url(data.get("redirect") or "") if data.get("redirect") else None,
+            "response_time": data.get("response_time"), "surface_state": "http_reachable",
+        }
+        service_id = self.graph.upsert_node(
+            "service", service_key, label=service_key, attributes=attributes,
+            trust="observed", provenance=[{"source": observation.get("tool_id"),
+                                           "observation_id": observation.get("observation_id")}],
+            confidence=0.8)
+        self.graph.upsert_edge(host_id, "HOSTS", service_id, trust="observed",
+                               provenance=[{"source": "httpx", "task_id": task_id}])
+        tool_id = self._tool_node(observation.get("tool_id", "httpx"))
+        self.graph.upsert_edge(service_id, "DISCOVERED_BY", tool_id, trust="observed",
+                               provenance=[{"source": "recon", "task_id": task_id}])
+        for tech in attributes["technologies"]:
+            if not isinstance(tech, str) or not tech.strip():
+                continue
+            technology_id = self.graph.upsert_node(
+                "technology", tech.strip(), trust="observed",
+                provenance=[{"source": "httpx", "task_id": task_id}], confidence=0.7)
+            self.graph.upsert_edge(service_id, "USES", technology_id, trust="observed",
+                                   provenance=[{"source": "httpx", "task_id": task_id}])
+            self._publish(kind="technology", key=f"{service_key}:{tech.strip()}",
+                          asset=parsed.hostname, payload={"technology": tech.strip(),
+                          "service": service_key}, trust="observed", task_id=task_id)
+        return service_key
+
+    def run(self, domain: str, *, task_id: str, run_planner: bool = False) -> dict:
+        root = _domain(domain)
+        root_url = "https://" + root
+        reason = self._scope_reason(root_url)
+        if reason:
+            raise ReconError("Root domain is not an authorized engagement asset: " + reason)
+
+        started = datetime.now(timezone.utc).isoformat()
+        report = {
+            "status": "running", "root_domain": root, "task_id": task_id,
+            "started_at": started, "tools": [], "assets": [], "excluded_assets": [],
+            "historical_urls": [], "live_urls": [], "services": [], "endpoints": [],
+            "endpoint_leads": [], "limitations": [],
+        }
+
+        # 1. Passive subdomain discovery: no active brute force or DNS probing here.
+        sub_result, sub_obs = self._run(
+            "subdomain_discovery", target=root, task_id=task_id,
+            tool_options={"subfinder": {"timeout": self.config.request_timeout_seconds,
+                                        "rate_limit": self.config.rate_limit_per_second},
+                          "amass": {"timeout": 5}})
+        report["tools"].append(sub_result)
+        candidates = {root: set()}
+        for obs in sub_obs:
+            if obs.get("observation_type") != "subdomain":
+                continue
+            host = str((obs.get("data") or {}).get("host") or "").lower().rstrip(".")
+            if not host or not _in_domain(host, root):
+                continue
+            candidates.setdefault(host, set()).add(obs.get("tool_id") or "unknown")
+        in_scope_assets = []
+        host_ids = {}
+        for host in sorted(candidates)[:self.config.max_hosts]:
+            scope_reason = self._scope_reason(host)
+            sources = candidates[host] or {"operator_scope"}
+            if scope_reason:
+                self._record_asset(host, root, state="scope_excluded", sources=sources,
+                                   task_id=task_id, reason=scope_reason)
+                report["excluded_assets"].append({"host": host, "reason": scope_reason})
+                continue
+            host_ids[host] = self._record_asset(
+                host, root, state="discovered_unverified", sources=sources, task_id=task_id)
+            in_scope_assets.append(host)
+            report["assets"].append({"host": host, "state": "discovered_unverified",
+                                     "sources": sorted(sources)})
+
+        # 2. DNS resolution is a separate, bounded step; every host is rechecked against scope.
+        dns_by_host = {}
+        for host in in_scope_assets:
+            dns_result, dns_obs = self._run("dns_resolution", target=host, task_id=task_id)
+            report["tools"].append(dns_result)
+            ips = self._record_dns(host_ids[host], host, dns_obs, task_id=task_id)
+            dns_by_host[host] = ips
+            if ips:
+                self.graph.upsert_node("host", host, attributes={"surface_state": "dns_resolved"},
+                                       trust="observed", provenance=[{"source": "dnsx"}], confidence=0.75)
+            for item in report["assets"]:
+                if item["host"] == host:
+                    item.update({"surface_state": "dns_resolved" if ips else "unverified",
+                                 "ip_addresses": ips})
+
+        # 3. Historical URL intelligence remains historical; it is never proof of liveness.
+        historical = []
+        if self.config.historical_url_collection:
+            hist_result, hist_obs = self._run(
+                "historical_url_discovery", target=root, task_id=task_id,
+                stdin_data={"waybackurls": root + "\n"},
+                tool_options={"gau": {"threads": self.config.max_concurrency,
+                                      "timeout": self.config.request_timeout_seconds}})
+            report["tools"].append(hist_result)
+            for obs in hist_obs:
+                if obs.get("observation_type") != "historical_url":
+                    continue
+                data = obs.get("data") or {}
+                safe = _safe_url(data.get("url") or "")
+                if not safe:
+                    continue
+                host = (urlsplit(safe).hostname or "").lower()
+                if not _in_domain(host, root):
+                    report["excluded_assets"].append({"host": host, "reason": "historical_url_outside_root_domain"})
+                    continue
+                scope_reason = self._scope_reason(safe)
+                if scope_reason:
+                    report["limitations"].append("An out-of-scope historical URL was excluded before contact.")
+                    continue
+                names = data.get("query_param_names") or []
+                historical.append({"url": safe, "parameter_names": names,
+                                   "source": obs.get("tool_id"), "state": "historical_only"})
+        historical = self._dedupe_urls(historical)[:self.config.max_urls]
+        report["historical_urls"] = historical
+
+        # 4. Active HTTP probing is opt-in via engagement policy and only for in-scope hosts.
+        http_observations = []
+        reachable = []
+        if not self.config.passive_only:
+            for host in in_scope_assets:
+                probe_target = "https://" + host
+                scope_reason = self._scope_reason(probe_target)
+                if scope_reason:
+                    report["excluded_assets"].append({"host": host, "reason": scope_reason})
+                    continue
+                http_result, http_obs = self._run(
+                    "http_probing", target=probe_target, task_id=task_id,
+                    tool_options={"httpx": {"timeout": self.config.request_timeout_seconds,
+                                            "rate_limit": self.config.rate_limit_per_second}})
+                report["tools"].append(http_result)
+                http_observations.extend(http_obs)
+                for obs in http_obs:
+                    if obs.get("observation_type") != "http_service":
+                        continue
+                    data = obs.get("data") or {}
+                    service = self._record_http_service(host_ids[host], obs, task_id=task_id)
+                    if service and data.get("status") is not None:
+                        reachable.append(service)
+                        report["services"].append({"url": service, "status": data.get("status"),
+                                                   "title": data.get("title"),
+                                                   "technologies": data.get("technologies") or []})
+
+        # 5. Controlled route discovery runs only against services confirmed reachable above.
+        live_observations = []
+        if not self.config.passive_only:
+            for service in sorted(set(reachable))[:self.config.max_hosts]:
+                scope_reason = self._scope_reason(service)
+                if scope_reason:
+                    report["limitations"].append("A redirect or discovered service outside scope was not crawled.")
+                    continue
+                route_result, route_obs = self._run(
+                    "route_discovery", target=service, task_id=task_id,
+                    stdin_data={"hakrawler": service + "\n"},
+                    tool_options={
+                        "katana": {"depth": self.config.max_crawl_depth,
+                                   "concurrency": self.config.max_concurrency,
+                                   "rate_limit": self.config.rate_limit_per_second},
+                        "hakrawler": {"depth": self.config.max_crawl_depth,
+                                      "threads": self.config.max_concurrency,
+                                      "timeout": self.config.request_timeout_seconds},
+                    })
+                report["tools"].append(route_result)
+                live_observations.extend(route_obs)
+
+                # Runtime JS discovery uses the existing Playwright + HTTP broker path.
+                if self.config.javascript_crawling:
+                    try:
+                        browser_result = self.assessment.discover_browser(
+                            service, max_pages=self.config.max_pages,
+                            max_requests=self.config.max_requests)
+                        report["tools"].append({"capability": "brokered_browser_discovery",
+                                                "ran": True, "task_id": browser_result.get("task_id")})
+                    except Exception as exc:
+                        report["limitations"].append(
+                            "Browser JS discovery unavailable for " + service + ": " + type(exc).__name__)
+
+        # 6. Merge URL sources, then invoke URO through the isolated worker using bounded stdin.
+        all_urls = list(historical)
+        for obs in live_observations:
+            if obs.get("observation_type") != "route":
+                continue
+            data = obs.get("data") or {}
+            safe = _safe_url(data.get("url") or "")
+            if not safe:
+                continue
+            host = (urlsplit(safe).hostname or "").lower()
+            if not _in_domain(host, root):
+                continue
+            scope_reason = self._scope_reason(safe)
+            if scope_reason:
+                continue
+            all_urls.append({"url": safe, "parameter_names": data.get("query_param_names") or [],
+                             "source": obs.get("tool_id"), "state": "currently_observed"})
+        all_urls = self._dedupe_urls(all_urls)[:self.config.max_urls]
+        uro_input = "".join(item["url"] + "\n" for item in all_urls)
+        normalized = []
+        if uro_input:
+            uro_result, uro_obs = self._run(
+                "url_normalization", target=root, task_id=task_id,
+                stdin_data={"uro": uro_input})
+            report["tools"].append(uro_result)
+            normalized_urls = {
+                _safe_url((obs.get("data") or {}).get("url") or "")
+                for obs in uro_obs if obs.get("observation_type") == "route"
+            }
+            normalized_urls.discard(None)
+            if normalized_urls:
+                original = {item["url"]: item for item in all_urls}
+                normalized = [original[url] for url in sorted(normalized_urls) if url in original]
+            else:
+                report["limitations"].append(
+                    "URO did not produce normalized output; deterministic in-process deduplication was used and recorded.")
+                normalized = all_urls
+        else:
+            normalized = all_urls
+        normalized = normalized[:self.config.max_urls]
+
+        # 7. Historical-only routes are graph context, not planner-ready live endpoints.
+        for item in normalized:
+            url = item["url"]
+            if item["state"] == "historical_only":
+                route_id = self.graph.upsert_node(
+                    "route", url, label=url,
+                    attributes={"surface_state": "historical_only", "method_observed": False,
+                                "parameter_names": item.get("parameter_names", [])},
+                    trust="inferred",
+                    provenance=[{"source": item.get("source"), "task_id": task_id}],
+                    confidence=0.35)
+                tool_id = self._tool_node(item.get("source") or "historical-archive")
+                self.graph.upsert_edge(route_id, "DISCOVERED_BY", tool_id, trust="inferred",
+                                       provenance=[{"source": "recon", "task_id": task_id}])
+                self._publish(kind="surface_note", key="historical:" + url, asset=root,
+                              payload={"url": url, "surface_state": "historical_only",
+                                       "parameter_names": item.get("parameter_names", []),
+                                       "source": item.get("source")},
+                              trust="inferred", task_id=task_id)
+
+        # 8. Project only currently observed crawler routes into the standard endpoint graph.
+        live = [item for item in normalized if item["state"] == "currently_observed"]
+        grouped = {}
+        for item in live:
+            parsed = urlsplit(item["url"])
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            grouped.setdefault(origin, []).append(item)
+        for origin, items in grouped.items():
+            urls = [item["url"] for item in items]
+            endpoint_parameters = [
+                {"url": item["url"], "method": "GET", "parameter_names": item.get("parameter_names", []),
+                 "trust": "observed"}
+                for item in items if item.get("parameter_names")
+            ]
+            projected = self.assessment.observe({
+                "observed_endpoints": urls,
+                "inferred_javascript_endpoints": [],
+                "endpoint_parameters": endpoint_parameters,
+                "api_operations": [],
+                "observations": [],
+            }, origin=origin)
+            report["endpoints"].extend(urls)
+            for item in items:
+                leads = classify_endpoint(item["url"], item.get("parameter_names", []))
+                report["endpoint_leads"].extend(
+                    [{"url": item["url"], **lead} for lead in leads])
+                parsed = urlsplit(item["url"])
+                endpoint_key = f"GET {origin}{parsed.path or '/'}"
+                self._publish(kind="endpoint", key=endpoint_key, asset=parsed.hostname,
+                              payload={"url": item["url"], "method": "GET",
+                                       "parameter_names": item.get("parameter_names", []),
+                                       "discovery_source": item.get("source"),
+                                       "surface_state": "currently_observed",
+                                       "planner_projection": projected},
+                              trust="observed", task_id=task_id)
+                for name in item.get("parameter_names", []):
+                    self._publish(kind="parameter",
+                                  key=f"GET {origin}{parsed.path or '/'}?query:{name}",
+                                  asset=parsed.hostname,
+                                  payload={"name": name, "location": "query",
+                                           "endpoint": endpoint_key},
+                                  trust="observed", task_id=task_id)
+
+        report["live_urls"] = live
+        report["endpoints"] = sorted(set(report["endpoints"]))
+        report["endpoint_leads"] = self._dedupe_leads(report["endpoint_leads"])
+        report["status"] = "completed" if report["tools"] else "no_tools_selected"
+        report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        report["planner_input_ready"] = bool(report["endpoints"] or report["assets"])
+        report["security_invariants"] = {
+            "out_of_scope_assets_contacted": False,
+            "historical_urls_marked_live": False,
+            "query_values_persisted": False,
+            "http_probes_require_engagement_policy": True,
+            "network_tools_require_isolated_worker_and_egress_attestation": True,
+            "scanner_candidates_are_not_findings": True,
+        }
+        self.audit("recon.completed", {
+            "domain": root, "assets": len(report["assets"]),
+            "historical_urls": len(report["historical_urls"]),
+            "live_urls": len(report["live_urls"]),
+            "excluded_assets": len(report["excluded_assets"])})
+        if run_planner and report["planner_input_ready"]:
+            report["planner"] = self.assessment.run()
+        return report
+
+    @staticmethod
+    def _dedupe_urls(items):
+        merged = {}
+        for item in items:
+            url = _safe_url(item.get("url") or "")
+            if not url:
+                continue
+            key = url.lower()
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = {**item, "url": url,
+                               "parameter_names": sorted(set(item.get("parameter_names") or []))}
+            else:
+                existing["parameter_names"] = sorted(
+                    set(existing.get("parameter_names") or []) |
+                    set(item.get("parameter_names") or []))
+                if existing.get("state") == "historical_only" and item.get("state") == "currently_observed":
+                    existing["state"] = "currently_observed"
+                    existing["source"] = item.get("source")
+        return [merged[key] for key in sorted(merged)]
+
+    @staticmethod
+    def _dedupe_leads(items):
+        seen, out = set(), []
+        for item in items:
+            key = (item.get("url"), item.get("category"))
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+        return out
