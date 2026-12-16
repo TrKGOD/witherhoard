@@ -64,7 +64,8 @@ def _validate_readonly_pair(left: dict, right: dict, identity_mode: str) -> None
 
 def execute_readonly_pair(executor, engagement_id: str, task_id: str,
                           first_file: str, second_file: str, *, identity_mode: str,
-                          first_label: str, second_label: str) -> dict[str, Any]:
+                          first_label: str, second_label: str,
+                          second_task_id: str | None = None) -> dict[str, Any]:
     if not first_label.strip() or not second_label.strip() or first_label == second_label:
         raise ActiveExecutionError("Two distinct non-empty identity labels are required")
     first = _load_manifest(executor, first_file)
@@ -72,7 +73,7 @@ def execute_readonly_pair(executor, engagement_id: str, task_id: str,
     _validate_readonly_pair(first, second, identity_mode)
     first_result = executor.execute_request_file(engagement_id, task_id, first_file)
     try:
-        second_result = executor.execute_request_file(engagement_id, task_id, second_file)
+        second_result = executor.execute_request_file(engagement_id, second_task_id or task_id, second_file)
     except Exception as exc:
         return {
             "status": "partial_execution", "first_label": first_label, "second_label": second_label,
