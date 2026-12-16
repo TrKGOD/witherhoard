@@ -320,6 +320,87 @@ class ReconnaissancePipeline:
                                    provenance=[{"source": "dnsx", "task_id": task_id}])
         return sorted(ips)
 
+    def _record_browser_form(self, form: dict, *, origin: str, task_id: str) -> dict | None:
+        url = _safe_url(form.get("url") or "")
+        if not url:
+            return None
+        parsed = urlsplit(url)
+        method = str(form.get("method") or "GET").upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            return None
+        template, _ = normalize_route(parsed.path or "/")
+        endpoint_key = f"{method} {origin}{template}"
+        evidence_refs = form.get("evidence_refs") or []
+        existing = self.graph.get_node_by_id(self.graph.node_id("endpoint", endpoint_key)) or {}
+        existing_state = (existing.get("attributes") or {}).get("surface_state")
+        surface_state = "currently_observed" if existing_state == "currently_observed" else "form_observed"
+        endpoint_id = self.graph.upsert_node(
+            "endpoint", endpoint_key,
+            attributes=self._seen_attributes("endpoint", endpoint_key, {
+                "surface_state": surface_state, "method": method, "method_observed": True,
+                "form_observed": True, "state_changing": bool(form.get("state_changing")),
+                "destructive": bool(form.get("destructive")),
+                "auto_submit_allowed": bool(form.get("auto_submit_allowed")),
+                "source_route": form.get("source_route"),
+            }),
+            trust="observed",
+            provenance=[{"source": "browser-form", "task_id": task_id,
+                         "evidence_refs": list(evidence_refs)}],
+            confidence=0.85)
+        service_id = self.graph.node_id("service", origin)
+        self.graph.upsert_edge(service_id, "EXPOSES", endpoint_id, trust="observed",
+                               provenance=[{"source": "browser-form", "task_id": task_id}],
+                               evidence_refs=evidence_refs)
+        tool_id = self._tool_node("browser")
+        self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", tool_id, trust="observed",
+                               provenance=[{"source": "browser-form", "task_id": task_id}],
+                               evidence_refs=evidence_refs)
+        self._publish(
+            kind="endpoint", key=endpoint_key, asset=parsed.hostname,
+            payload={"url": url, "method": method, "surface_state": surface_state,
+                     "form_observed": True, "state_changing": bool(form.get("state_changing")),
+                     "destructive": bool(form.get("destructive")),
+                     "auto_submit_allowed": bool(form.get("auto_submit_allowed")),
+                     "source_route": form.get("source_route")},
+            trust="observed", evidence_refs=evidence_refs, task_id=task_id)
+
+        fields = list(form.get("fields") or [])
+        fields.extend({"name": name, "type": "hidden", "required": False}
+                      for name in (form.get("hidden_field_names") or []))
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            name = _safe_parameter_names([field.get("name")])
+            if not name:
+                continue
+            name = name[0]
+            parameter_key = f"{endpoint_key}#form:{name}"
+            attributes = self._seen_attributes("parameter", parameter_key, {
+                "name": name, "location": "form",
+                "input_type": str(field.get("type") or "text")[:32],
+                "required": bool(field.get("required")),
+            })
+            parameter_id = self.graph.upsert_node(
+                "parameter", parameter_key, attributes=attributes, trust="observed",
+                provenance=[{"source": "browser-form", "task_id": task_id,
+                             "evidence_refs": list(evidence_refs)}],
+                confidence=0.85)
+            self.graph.upsert_edge(endpoint_id, "ACCEPTS", parameter_id, trust="observed",
+                                   provenance=[{"source": "browser-form", "task_id": task_id}],
+                                   evidence_refs=evidence_refs)
+            self._publish(
+                kind="parameter", key=parameter_key, asset=parsed.hostname,
+                payload={"name": name, "location": "form", "input_type": str(field.get("type") or "text")[:32],
+                         "required": bool(field.get("required")), "endpoint": endpoint_key},
+                trust="observed", evidence_refs=evidence_refs, task_id=task_id)
+        return {"url": url, "method": method, "surface_state": surface_state,
+                "state_changing": bool(form.get("state_changing")),
+                "destructive": bool(form.get("destructive")),
+                "auto_submit_allowed": bool(form.get("auto_submit_allowed")),
+                "parameter_names": sorted({name for field in fields if isinstance(field, dict)
+                                            for name in _safe_parameter_names([field.get("name")])}),
+                "evidence_refs": evidence_refs}
+
     def _service_summary(self, service_key: str) -> dict:
         node = self.graph.get_node_by_id(self.graph.node_id("service", service_key)) or {}
         attributes = node.get("attributes", {})
