@@ -61,6 +61,10 @@ class ReconConfig:
             raise ReconError("max_crawl_depth must be between 1 and 4")
         if not 1 <= self.max_pages <= 100 or not 1 <= self.max_requests <= 500:
             raise ReconError("browser bounds are max_pages 1..100 and max_requests 1..500")
+        known = {"subfinder", "assetfinder", "amass", "waymore", "gau", "waybackurls",
+                 "httpx", "hakrawler", "katana", "uro", "dnsx"}
+        if len(set(self.enabled_tools)) != len(self.enabled_tools) or set(self.enabled_tools) - known:
+            raise ReconError("enabled_tools contains duplicates or unknown tool IDs")
         return self
 
 
@@ -387,6 +391,7 @@ class ReconnaissancePipeline:
         # 4. Active HTTP probing is opt-in via engagement policy and only for in-scope hosts.
         http_observations = []
         reachable = []
+        browser_live_items = []
         if not self.config.passive_only:
             for host in in_scope_assets:
                 probe_target = "https://" + host
@@ -400,16 +405,34 @@ class ReconnaissancePipeline:
                                             "rate_limit": self.config.rate_limit_per_second}})
                 report["tools"].append(http_result)
                 http_observations.extend(http_obs)
+                found_status = False
                 for obs in http_obs:
                     if obs.get("observation_type") != "http_service":
                         continue
                     data = obs.get("data") or {}
                     service = self._record_http_service(host_ids[host], obs, task_id=task_id)
                     if service and data.get("status") is not None:
+                        found_status = True
                         reachable.append(service)
                         report["services"].append({"url": service, "status": data.get("status"),
                                                    "title": data.get("title"),
                                                    "technologies": data.get("technologies") or []})
+                if http_result.get("ran") and not found_status:
+                    http_fallback, fallback_obs = self._run(
+                        "http_probing", target="http://" + host, task_id=task_id,
+                        tool_options={"httpx": {"timeout": self.config.request_timeout_seconds,
+                                                "rate_limit": self.config.rate_limit_per_second}})
+                    report["tools"].append(http_fallback)
+                    http_observations.extend(fallback_obs)
+                    for obs in fallback_obs:
+                        if obs.get("observation_type") == "http_service":
+                            data = obs.get("data") or {}
+                            service = self._record_http_service(host_ids[host], obs, task_id=task_id)
+                            if service and data.get("status") is not None:
+                                reachable.append(service)
+                                report["services"].append({"url": service, "status": data.get("status"),
+                                                           "title": data.get("title"),
+                                                           "technologies": data.get("technologies") or []})
 
         # 5. Controlled route discovery runs only against services confirmed reachable above.
         live_observations = []
@@ -441,12 +464,40 @@ class ReconnaissancePipeline:
                             max_requests=self.config.max_requests)
                         report["tools"].append({"capability": "brokered_browser_discovery",
                                                 "ran": True, "task_id": browser_result.get("task_id")})
+                        browser_report = browser_result.get("report") or {}
+                        browser_evidence = browser_report.get("evidence_refs") or []
+                        for network_item in browser_report.get("network_endpoints", []):
+                            if not isinstance(network_item, dict):
+                                continue
+                            candidate = _safe_url(str(network_item.get("origin", "")) +
+                                                  str(network_item.get("path_template", "")))
+                            if not candidate:
+                                continue
+                            candidate_host = (urlsplit(candidate).hostname or "").lower()
+                            if not _in_domain(candidate_host, root) or self._scope_reason(candidate):
+                                report["excluded_urls"].append({"url": candidate,
+                                                                 "reason": "browser_observation_out_of_scope"})
+                                continue
+                            method = str(network_item.get("method") or "GET").upper()
+                            names = [name for name in network_item.get("query_param_names", [])
+                                     if isinstance(name, str) and not _SENSITIVE_NAMES.search(name)]
+                            browser_live_items.append({"url": candidate, "parameter_names": sorted(set(names)),
+                                                       "source": "browser", "state": "currently_observed",
+                                                       "method": method})
+                            self._publish(kind="endpoint", key=f"{method} {candidate}",
+                                          asset=candidate_host,
+                                          payload={"url": candidate, "method": method,
+                                                   "parameter_names": sorted(set(names)),
+                                                   "surface_state": "currently_observed",
+                                                   "source": "brokered_browser"},
+                                          trust="observed", evidence_refs=browser_evidence,
+                                          task_id=task_id)
                     except Exception as exc:
                         report["limitations"].append(
                             "Browser JS discovery unavailable for " + service + ": " + type(exc).__name__)
 
         # 6. Merge URL sources, then invoke URO through the isolated worker using bounded stdin.
-        all_urls = list(historical)
+        all_urls = list(historical) + browser_live_items
         for obs in live_observations:
             if obs.get("observation_type") != "route":
                 continue
@@ -517,8 +568,8 @@ class ReconnaissancePipeline:
         for origin, items in grouped.items():
             urls = [item["url"] for item in items]
             endpoint_parameters = [
-                {"url": item["url"], "method": "GET", "parameter_names": item.get("parameter_names", []),
-                 "trust": "observed"}
+                {"url": item["url"], "method": item.get("method") or "GET",
+                 "parameter_names": item.get("parameter_names", []), "trust": "observed"}
                 for item in items if item.get("parameter_names")
             ]
             projected = self.assessment.observe({
@@ -530,13 +581,29 @@ class ReconnaissancePipeline:
             }, origin=origin)
             report["endpoints"].extend(urls)
             for item in items:
+                parsed_item = urlsplit(item["url"])
+                method = item.get("method") or "GET"
+                endpoint_key = f"{method} {origin}{parsed_item.path or '/'}"
+                endpoint_id = self.graph.node_id("endpoint", endpoint_key)
+                service_id = self.graph.node_id("service", origin)
+                try:
+                    self.graph.upsert_edge(service_id, "EXPOSES", endpoint_id, trust="observed",
+                                           provenance=[{"source": item.get("source"), "task_id": task_id}])
+                except Exception:
+                    pass
+                source_tool = self._tool_node(item.get("source") or "browser")
+                self.graph.upsert_node("endpoint", endpoint_key, trust="observed",
+                                       provenance=[{"source": item.get("source"), "task_id": task_id}],
+                                       confidence=0.75)
+                self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
+                                       provenance=[{"source": "recon", "task_id": task_id}])
                 leads = classify_endpoint(item["url"], item.get("parameter_names", []))
                 report["endpoint_leads"].extend(
                     [{"url": item["url"], **lead} for lead in leads])
                 parsed = urlsplit(item["url"])
-                endpoint_key = f"GET {origin}{parsed.path or '/'}"
+                endpoint_key = f"{method} {origin}{parsed.path or '/'}"
                 self._publish(kind="endpoint", key=endpoint_key, asset=parsed.hostname,
-                              payload={"url": item["url"], "method": "GET",
+                              payload={"url": item["url"], "method": method,
                                        "parameter_names": item.get("parameter_names", []),
                                        "discovery_source": item.get("source"),
                                        "surface_state": "currently_observed",
