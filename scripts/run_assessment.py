@@ -143,7 +143,12 @@ def run_assessment(args) -> dict:
             )
             recon_report = pipeline.reconnaissance(
                 args.recon_domain, config=recon_config, capability_runner=capability_runner)
-        result = pipeline.run()
+        if args.seed_url or (recon_report and recon_report.get("planner_input_ready")):
+            result = pipeline.run()
+            result["assessment_status"] = "completed"
+        else:
+            result = {"status": "completed", "assessment_status": "skipped_no_actionable_surface",
+                      "results": []}
         result["reconnaissance"] = recon_report
         result["discovery_runs"] = discoveries
         result["identity_surface_comparisons"] = comparisons
