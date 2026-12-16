@@ -54,7 +54,7 @@ _PII_PATTERNS = (
 )
 
 
-_ABSOLUTE_URL = re.compile(r"https?://[^\\s\\\"'<>]+")
+_ABSOLUTE_URL = re.compile(r"https?://[^\s\"'<>]+")
 
 
 def _redact_url_query_values(value: str) -> str:
