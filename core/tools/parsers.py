@@ -39,6 +39,72 @@ def parse_subfinder(raw: str) -> list[dict]:
     return out
 
 
+def _parse_host_lines(raw: str, *, source: str) -> list[dict]:
+    seen, out = set(), []
+    for host in _lines(raw):
+        host = host.strip().lower().rstrip(".")
+        if host and host not in seen and "." in host:
+            seen.add(host)
+            out.append({"type": "subdomain", "host": host, "source": source})
+    return out
+
+
+def parse_assetfinder(raw: str) -> list[dict]:
+    return _parse_host_lines(raw, source="assetfinder")
+
+
+def parse_amass(raw: str) -> list[dict]:
+    rows = list(_jsonl(raw))
+    if rows:
+        out = []
+        for row in rows:
+            host = row.get("name") or row.get("domain") or row.get("host")
+            if isinstance(host, str) and host.strip():
+                out.append({"type": "subdomain", "host": host.lower().rstrip("."),
+                            "source": "amass", "collection_mode": "passive"})
+        return out
+    return _parse_host_lines(raw, source="amass")
+
+
+def _parse_url_lines(raw: str, *, source: str, observation_type: str = "historical_url") -> list[dict]:
+    seen, out = set(), []
+    for line in _lines(raw):
+        value = line.split()[0].strip()
+        if value.startswith(("http://", "https://")) and value not in seen:
+            seen.add(value)
+            out.append({"type": observation_type, "url": value, "source": source})
+    return out
+
+
+def parse_waymore(raw: str) -> list[dict]:
+    return _parse_url_lines(raw, source="waymore", observation_type="historical_url")
+
+
+def parse_gau(raw: str) -> list[dict]:
+    return _parse_url_lines(raw, source="gau", observation_type="historical_url")
+
+
+def parse_waybackurls(raw: str) -> list[dict]:
+    return _parse_url_lines(raw, source="waybackurls", observation_type="historical_url")
+
+
+def parse_hakrawler(raw: str) -> list[dict]:
+    rows = list(_jsonl(raw))
+    if rows:
+        out = []
+        for row in rows:
+            url = row.get("url") or row.get("link")
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                out.append({"type": "route", "url": url, "source": "hakrawler",
+                            "method": row.get("method") if isinstance(row.get("method"), str) else None})
+        return out
+    return _parse_url_lines(raw, source="hakrawler", observation_type="route")
+
+
+def parse_uro(raw: str) -> list[dict]:
+    return _parse_url_lines(raw, source="uro", observation_type="route")
+
+
 def parse_dnsx(raw: str) -> list[dict]:
     out = []
     for row in _jsonl(raw):
@@ -55,8 +121,12 @@ def parse_httpx(raw: str) -> list[dict]:
         url = row.get("url") or row.get("input")
         if url:
             out.append({"type": "http_service", "url": url, "status": row.get("status_code"),
-                        "title": row.get("title"),
-                        "technologies": row.get("tech") or row.get("technologies") or []})
+                        "title": row.get("title"), "ip": row.get("host_ip") or row.get("a"),
+                        "content_length": row.get("content_length"),
+                        "server": row.get("webserver") or row.get("server"),
+                        "technologies": row.get("tech") or row.get("technologies") or [],
+                        "redirect": row.get("location"), "tls": row.get("tls"),
+                        "response_time": row.get("time") or row.get("response_time")})
     return out
 
 
@@ -119,9 +189,12 @@ def passthrough(raw: str) -> list[dict]:
 
 
 PARSERS = {
-    "subfinder": parse_subfinder, "dnsx": parse_dnsx, "httpx": parse_httpx,
-    "katana": parse_katana, "nuclei": parse_nuclei, "dalfox": parse_dalfox,
-    "ffuf": parse_ffuf, "passthrough": passthrough,
+    "subfinder": parse_subfinder, "assetfinder": parse_assetfinder, "amass": parse_amass,
+    "waymore": parse_waymore, "gau": parse_gau, "waybackurls": parse_waybackurls,
+    "hakrawler": parse_hakrawler, "uro": parse_uro,
+    "dnsx": parse_dnsx, "httpx": parse_httpx, "katana": parse_katana,
+    "nuclei": parse_nuclei, "dalfox": parse_dalfox, "ffuf": parse_ffuf,
+    "passthrough": passthrough,
 }
 
 
