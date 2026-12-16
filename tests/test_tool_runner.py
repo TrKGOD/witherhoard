@@ -20,7 +20,8 @@ from core.tools.catalog import build_default_catalog
 from core.tools import ACTIVE_CONTROLLED, ProfilePolicy, SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
 from core.tools.runner import (EGRESS_ATTESTATION, REQUEST_BUDGET_ATTESTATION,
-                               TOOL_EXECUTION_CLASS, CapabilityRunner, ToolRunError)
+                               TOOL_EXECUTION_CLASS, CapabilityRunner, ToolRunError,
+                               _extract_tool_version)
 from core.workers import ContainerWorkerBackend
 from core.workers.tools import ToolSpec
 from scripts.migrate import migrate
@@ -44,6 +45,14 @@ def _rules(**overrides):
     merged = dict(APPROVED)
     merged.update(overrides)
     return merged
+
+
+class ToolVersionProbeTests(unittest.TestCase):
+    def test_common_explicit_version_formats(self):
+        self.assertEqual(_extract_tool_version("httpx version v1.2.3"), "1.2.3")
+        self.assertEqual(_extract_tool_version("ffuf version: 2.1.0"), "2.1.0")
+        self.assertEqual(_extract_tool_version("v3.4.5"), "3.4.5")
+        self.assertIsNone(_extract_tool_version("usage: tool --version"))
 
 
 class RunnerBase(unittest.TestCase):
