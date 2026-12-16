@@ -50,6 +50,12 @@ def main():
     auth.add_argument("--engagement-id", required=True)
     auth.add_argument("--identity-id", required=True)
     auth.add_argument("--scope-asset", action="append", help="Explicit in-scope asset for network-backed authentication")
+    refresh = sub.add_parser("refresh", help="Force safe session refresh/reauthentication")
+    refresh.add_argument("--engagement-id", required=True)
+    refresh.add_argument("--identity-id", required=True)
+    refresh.add_argument("--session-id", required=True)
+    refresh.add_argument("--scope-asset", action="append",
+                         help="Explicit in-scope asset for network-backed authentication")
     listing = sub.add_parser("list")
     listing.add_argument("--engagement-id", required=True)
     listing.add_argument("--identity-id", required=True)
@@ -101,7 +107,33 @@ def main():
                 session_id = manager.authenticate(args.identity_id, transport=transport)
                 print(json.dumps({"identity_id": args.identity_id, "session_id": session_id,
                                   "authenticated": True}))
+            elif args.command == "refresh":
+                scope, rules = _authorized_identity(workflow, args.engagement_id, args.identity_id)
+                identity = store.identity(args.engagement_id, args.identity_id)
+                transport = None
+                browser_runner = None
+                if identity["adapter"] in {"form", "oauth2", "oidc"}:
+                    if not args.scope_asset:
+                        raise ValueError("Network-backed authentication requires at least one --scope-asset")
+                    if "authentication-http" not in set(rules.get("allowed_test_classes", [])):
+                        raise ValueError("Engagement does not explicitly allow authentication-http")
+                    transport = BrokerAuthTransport(
+                        workflow, args.engagement_id, args.scope_asset,
+                        identity["config"].get("base_url", ""),
+                    )
+                elif identity["adapter"] == "browser":
+                    if not args.scope_asset:
+                        raise ValueError("Browser authentication requires at least one --scope-asset")
+                    if "authentication-http" not in set(rules.get("allowed_test_classes", [])):
+                        raise ValueError("Engagement does not explicitly allow authentication-http")
+                    browser_runner = PlaywrightAuthRunner(scope_guard=lambda login_url: _resolve_and_authorize(
+                        login_url, scope, args.scope_asset)[2])
+                manager = AuthenticationManager(
+                    store, args.engagement_id, transport=transport, browser_runner=browser_runner)
+                result = manager.refresh_session(args.session_id, args.identity_id, transport=transport)
+                print(json.dumps(result))
             elif args.command == "list":
+                _authorized_identity(workflow, args.engagement_id, args.identity_id)
                 current = store.latest(args.engagement_id, args.identity_id)
                 details = store.get(current, args.engagement_id, args.identity_id) if current else None
                 print(json.dumps({
@@ -111,6 +143,7 @@ def main():
                     "expires_at": details["expires_at"] if details else None,
                 }))
             elif args.command == "revoke":
+                _authorized_identity(workflow, args.engagement_id, args.identity_id)
                 manager.revoke(args.session_id, args.identity_id)
                 print(json.dumps({"session_id": args.session_id, "revoked": True}))
             elif args.command == "rotate-keys":
