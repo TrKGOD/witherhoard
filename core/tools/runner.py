@@ -183,6 +183,13 @@ class ToolRun:
                 "detail": dict(self.detail)}
 
 
+def _extract_tool_version(output: str) -> str | None:
+    match = re.search(
+        r"(?i)\\b(?:version\\s*[:=]?\\s*v?|v)([0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:[-+][a-z0-9.-]+)?)\\b",
+        str(output or "")[:4096])
+    return match.group(1) if match else None
+
+
 class CapabilityRunner:
     """Run the catalogued tools that satisfy a capability, under every existing control.
 
@@ -447,8 +454,12 @@ class CapabilityRunner:
             return {"tool_id": tool_id, "status": "blocked", "reason": refusal}
         if not definition.version_args:
             return {"tool_id": tool_id, "status": "version_probe_unsupported"}
-        environment = self.environments.for_tool(definition)
-        presence = environment.locate(definition.binary or tool_id)
+        try:
+            environment = self.environments.for_tool(definition)
+            presence = environment.locate(definition.binary or tool_id)
+        except Exception as exc:
+            return {"tool_id": tool_id, "status": "requires_operator_configuration",
+                    "detail": redact(str(exc))[:200]}
         if presence.state != "present":
             return {"tool_id": tool_id, "status": "requires_operator_configuration",
                     "presence": presence.state, "detail": presence.detail}
@@ -482,7 +493,10 @@ class CapabilityRunner:
                     "detail": redact(str(exc))[:200]}
         finally:
             if manager is not None:
-                manager.registry.unregister(probe_id)
+                try:
+                    manager.registry.unregister(probe_id)
+                except Exception:
+                    pass
                 if worker is not None:
                     try:
                         manager.teardown(worker)
