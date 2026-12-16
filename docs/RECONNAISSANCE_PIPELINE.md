@@ -150,3 +150,7 @@ A typical report contains fields similar to:
 ```
 
 The example is illustrative, not a recorded scan result. Real reports include per-tool availability/version status, evidence references, source provenance, planner leads and limitations.
+
+### Browser form intelligence
+
+Brokered Playwright discovery also projects observed forms into the graph and planner. Form action endpoints use the `form_observed` surface state unless independently observed over the network; methods come from the form markup, and field names are retained with `location=form`, input type and required metadata. Sensitive field names are omitted. State-changing/destructive flags and `auto_submit_allowed` are retained, but the reconnaissance pipeline never submits forms. Form evidence references are attached to endpoint/parameter nodes and the workflow handoff.
