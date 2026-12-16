@@ -53,10 +53,6 @@ def _validate_pair(owner: dict[str, Any], other: dict[str, Any], session_ids=Non
     other_secrets = other.get("secret_headers") or {}
     if not isinstance(owner_secrets, dict) or not isinstance(other_secrets, dict):
         raise ActiveExecutionError("Both identities must use broker-managed secret_headers")
-    if not owner_secrets or set(owner_secrets) != set(other_secrets):
-        raise ActiveExecutionError("Both identities must provide the same secret header names")
-    if any(not isinstance(value, str) or not value for value in (*owner_secrets.values(), *other_secrets.values())):
-        raise ActiveExecutionError("Secret headers must contain environment-variable references")
     if session_ids is not None:
         if (not isinstance(session_ids, (list, tuple)) or len(session_ids) != 2
                 or not all(isinstance(value, str) and value for value in session_ids)
@@ -65,6 +61,10 @@ def _validate_pair(owner: dict[str, Any], other: dict[str, Any], session_ids=Non
         if owner_secrets or other_secrets:
             raise ActiveExecutionError("Session-backed comparisons cannot mix session and header credentials")
         return
+    if not owner_secrets or set(owner_secrets) != set(other_secrets):
+        raise ActiveExecutionError("Both identities must provide the same secret header names")
+    if any(not isinstance(value, str) or not value for value in (*owner_secrets.values(), *other_secrets.values())):
+        raise ActiveExecutionError("Secret headers must contain environment-variable references")
     if owner_secrets == other_secrets or set(owner_secrets.values()) & set(other_secrets.values()):
         raise ActiveExecutionError("Owner and comparison identities must use distinct secret references")
 
