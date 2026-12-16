@@ -120,3 +120,9 @@ characterisation, and that characterising a path adds no path. They have not bee
 real identity provider.
 
 The branch also adds cryptographic OIDC claim/signature tests, a local HTTP integration test crossing the broker transport and encrypted session store, and a real local Playwright login test executed in CI with Chromium. OAuth2/OIDC provider-specific authorization-code bootstrap and operator-mediated interactive challenge completion remain provider/operator responsibilities. Authenticated active-task propagation is validated at plan creation and consumed inside the HTTP broker; end-to-end execution against an external target remains intentionally untested.
+
+## Session lifecycle operations
+
+`python scripts/auth.py refresh --engagement-id ... --identity-id ... --session-id ...` forces the normal refresh/reauthentication path and prints metadata only. The CLI gates refresh, listing and local revocation on an active engagement and a pre-authorized identity. `revoke` removes the encrypted local session so Witherhoard can no longer use it; it does not claim to revoke the token at the remote identity provider. Provider-side revocation is not attempted by the current adapters.
+
+Identity configuration is stored as non-secret JSON. Secret-bearing settings must be explicit uppercase environment-variable references (`*_env` or `secret_fields`); literal passwords, tokens, cookies, API keys, nonces and private keys are rejected. OAuth/OIDC token endpoint paths are metadata and are not treated as token values. OIDC expected nonces are resolved from `expected_nonce_env` at runtime.
