@@ -71,6 +71,7 @@ def execute_object_access_comparison(
     owner_identity: str,
     other_identity: str,
     object_reference: str,
+    second_task_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute an equivalent read-only request pair through ActiveHTTPExecutor.
 
