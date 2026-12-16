@@ -61,6 +61,16 @@ class ParserTests(unittest.TestCase):
         out = parse_ffuf('{"results":[{"url":"https://app/admin","status":200,"length":100}]}')
         self.assertEqual(out[0], {"type": "content", "url": "https://app/admin", "status": 200, "length": 100})
 
+    def test_httpx_response_headers_are_allowlisted_and_redacted(self):
+        raw = ('{"url":"https://app.example.com","status_code":200,'
+               '"header":"Content-Type: application/json\\\\r\\\\nSet-Cookie: sid=private\\\\r\\\\n'
+               'Location: https://app.example.com/next?token=secret\\\\r\\\\n"}')
+        headers = parse_httpx(raw)[0]["response_headers"]
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["location"], "https://app.example.com/next")
+        self.assertNotIn("set-cookie", headers)
+        self.assertNotIn("secret", str(headers))
+
     def test_passive_subdomain_parsers_preserve_source(self):
         self.assertEqual(parse_assetfinder("api.example.com\n")[0]["source"], "assetfinder")
         self.assertEqual(parse_amass("api.example.com\n")[0]["collection_mode"], "passive")
