@@ -87,10 +87,14 @@ def run_assessment(args) -> dict:
         for identity in selected_identities:
             by_identity[identity] = []
             for seed_url in args.seed_url:
+                auth_identity_id = getattr(args, "auth_identity_id", None)
+                auth_session_id = getattr(args, "auth_session_id", None)
                 run = pipeline.discover(
                     seed_url, max_pages=args.max_pages, max_depth=args.max_depth, identity=identity,
+                    auth_identity_id=auth_identity_id, auth_session_id=auth_session_id,
                 ) if not args.browser else pipeline.discover_browser(
-                    seed_url, max_pages=args.max_pages, max_requests=args.browser_max_requests, identity=identity,
+                    seed_url, max_pages=args.max_pages, max_requests=args.browser_max_requests,
+                    identity=identity, auth_identity_id=auth_identity_id, auth_session_id=auth_session_id,
                 )
                 discoveries.append(run)
                 by_identity[identity].append(run["report"])
@@ -119,6 +123,8 @@ def main() -> int:
     )
     parser.add_argument("--identities-json", help="Optional JSON file containing identity -> header -> environment-variable mappings")
     parser.add_argument("--identity", action="append", help="Pre-authorized identity ID from --identities-json; repeat to compare identities")
+    parser.add_argument("--auth-identity-id", help="Pre-authorized identity ID with an encrypted session created by scripts/auth.py")
+    parser.add_argument("--auth-session-id", help="Opaque encrypted-session ID; never pass credential material here")
     parser.add_argument("--max-pages", type=int, default=10)
     parser.add_argument("--browser", action="store_true", help="Use broker-backed Playwright SPA discovery")
     parser.add_argument("--browser-max-requests", type=int, default=200)
@@ -134,6 +140,8 @@ def main() -> int:
         parser.error("--max-pages must be 1..100 and --max-depth must be 0..4")
     if not 1 <= args.browser_max_requests <= 5000:
         parser.error("--browser-max-requests must be 1..5000")
+    if bool(args.auth_identity_id) != bool(args.auth_session_id):
+        parser.error("--auth-identity-id and --auth-session-id must be supplied together")
     try:
         result = run_assessment(args)
     except Exception as exc:
