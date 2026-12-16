@@ -1,11 +1,8 @@
-"""Observation stage: project a discovery report into the engagement graph as *observed* structure.
+"""Observation stage: project discovery metadata into the engagement graph.
 
-The report comes from the guarded same-origin discovery runner (``scripts/active_surface.py``),
-which already fetches only through the scope-enforcing broker. Everything projected here is
-``observed`` (or ``inferred`` for endpoints that were only mentioned in JavaScript) with
-provenance ``discovery`` and a confidence below the operator's own declarations. Discovery can
-add structure, but it cannot create an identity, a role or an authorization edge: the graph's
-trust boundary refuses those below control-plane trust, and nothing here attempts them.
+All input is untrusted. Discovery can add endpoints and parameter nodes, but it cannot create
+identities, roles or authorization edges. Documented-but-unexecuted API operations remain
+inferred rather than being presented as live observations.
 """
 from __future__ import annotations
 
@@ -16,28 +13,38 @@ from core.redaction import is_sensitive_name as _is_sensitive_name
 
 
 def _origin_of(url: str) -> str:
-    parsed = urlsplit(url)
-    return f"{parsed.scheme}://{parsed.netloc}"
+    parsed = urlsplit(str(url))
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
 def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
-    """Fold ``report`` into the graph; returns counts. Cross-origin URLs are ignored."""
+    """Fold a guarded discovery report into the graph; ignore malformed/cross-origin URLs."""
     graph = ingestor.graph
     created = {"endpoints": 0, "parameters": 0, "skipped_cross_origin": 0}
     nodes: dict = {}
 
     def endpoint(method: str, url: str, trust: str):
-        if _origin_of(url) != origin:
-            created["skipped_cross_origin"] += 1
+        if not isinstance(url, str) or not url:
             return None
-        template, _query = normalize_route(urlsplit(url).path or "/")
-        key = (method.upper(), template)
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                return None
+            if _origin_of(url) != origin.lower():
+                created["skipped_cross_origin"] += 1
+                return None
+            template, _query = normalize_route(parsed.path or "/")
+        except (TypeError, ValueError):
+            return None
+        method = str(method or "GET").upper()
+        key = (method, template)
         if key not in nodes:
             nodes[key] = ingestor.register_endpoint(method, origin, template, trust=trust, provenance="discovery")
             created["endpoints"] += 1
         return nodes[key]
 
-    def parameter(node_id: str, method: str, template: str, name: str, location: str = "query", trust: str = "observed"):
+    def parameter(node_id: str, method: str, template: str, name: str,
+                  location: str = "query", trust: str = "observed"):
         if not isinstance(name, str) or not name or _is_sensitive_name(name):
             return
         location = str(location or "query").lower()
@@ -53,108 +60,165 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
                           provenance=[{"source": "discovery"}], confidence=0.5)
         created["parameters"] += 1
 
-    for url in report.get("observed_endpoints", []):
+    for url in report.get("observed_endpoints", []) if isinstance(report.get("observed_endpoints", []), list) else []:
         endpoint("GET", url, "observed")
-    for url in report.get("inferred_javascript_endpoints", []):
+    for url in report.get("inferred_javascript_endpoints", []) if isinstance(report.get("inferred_javascript_endpoints", []), list) else []:
         endpoint("GET", url, "inferred")
-    for operation in report.get("api_operations", []):
-        node = endpoint(operation.get("method", "GET"), operation.get("url", ""), "observed")
-        if node is None:
-            continue
-        template, _ = normalize_route(urlsplit(operation["url"]).path or "/")
-        for item in operation.get("parameters", []):
-            if item.get("name"):
-                parameter(node, operation.get("method", "GET"), template, str(item["name"]),
-                          location=item.get("in", "query"), trust=operation_trust)
+
+    operations = report.get("api_operations", [])
+    if isinstance(operations, list):
+        for operation in operations:
+            if not isinstance(operation, dict):
+                continue
+            status = operation.get("status")
+            operation_trust = "inferred" if status == "documented_operation_not_executed" else "observed"
+            node = endpoint(operation.get("method", "GET"), operation.get("url", ""), operation_trust)
+            if node is None:
+                continue
+            parsed = urlsplit(str(operation["url"]))
+            template, _ = normalize_route(parsed.path or "/")
+            parameters = operation.get("parameters", [])
+            if not isinstance(parameters, list):
+                continue
+            for item in parameters:
+                if isinstance(item, dict) and item.get("name"):
+                    parameter(node, operation.get("method", "GET"), template, str(item["name"]),
+                              location=item.get("in", "query"), trust=operation_trust)
+
     # Query keys discovered in links and JavaScript call sites; values never enter the graph.
-    for item in report.get("endpoint_parameters", []):
-        method = str(item.get("method", "GET")).upper()
-        url = str(item.get("url", ""))
-        node = endpoint(method, url, item.get("trust", "observed"))
-        if node is None:
-            continue
-        template, _ = normalize_route(urlsplit(url).path or "/")
-        for name in item.get("parameter_names", []):
-            if isinstance(name, str) and name:
-                parameter(node, method, template, name, location="query", trust=item.get("trust", "observed"))
-    for observation in report.get("observations", []):
-        if observation.get("type") != "form-observed":
-            continue
-        node = endpoint(observation.get("method", "GET"), observation.get("url", ""), "observed")
-        if node is None:
-            continue
-        template, _ = normalize_route(urlsplit(observation["url"]).path or "/")
-        for name in observation.get("parameter_names", []):
-            parameter(node, observation.get("method", "GET"), template, str(name), location="form")
+    endpoint_parameters = report.get("endpoint_parameters", [])
+    if isinstance(endpoint_parameters, list):
+        for item in endpoint_parameters:
+            if not isinstance(item, dict):
+                continue
+            method = str(item.get("method", "GET")).upper()
+            url = str(item.get("url", ""))
+            trust = "inferred" if item.get("trust") == "inferred" else "observed"
+            node = endpoint(method, url, trust)
+            if node is None:
+                continue
+            parsed = urlsplit(url)
+            template, _ = normalize_route(parsed.path or "/")
+            names = item.get("parameter_names", [])
+            if isinstance(names, list):
+                for name in names:
+                    parameter(node, method, template, name, location="query", trust=trust)
+
+    observations = report.get("observations", [])
+    if isinstance(observations, list):
+        for observation in observations:
+            if not isinstance(observation, dict) or observation.get("type") != "form-observed":
+                continue
+            method = str(observation.get("method", "GET")).upper()
+            url = str(observation.get("url", ""))
+            node = endpoint(method, url, "observed")
+            if node is None:
+                continue
+            parsed = urlsplit(url)
+            template, _ = normalize_route(parsed.path or "/")
+            names = observation.get("parameter_names", [])
+            if isinstance(names, list):
+                for name in names:
+                    parameter(node, method, template, name, location="form")
     return created
 
 
 def compare_identity_discovery_reports(identity_a: str, report_a: dict,
                                        identity_b: str, report_b: dict) -> dict:
-    """Compare broker-observed surfaces for two pre-authorized identities.
+    """Compare normalized surfaces for two pre-authorized identities.
 
     Differences are reachability observations only; they do not establish an authorization
-    flaw. Endpoints are normalized so dynamic path identifiers do not inflate the diff.
+    flaw. Query values are never compared or returned.
     """
     def surface(report):
         endpoints = set()
-        for key in ("observed_endpoints", "inferred_javascript_endpoints"):
-            for url in report.get(key, []):
-                parsed = urlsplit(str(url))
-                if parsed.scheme and parsed.netloc:
-                    endpoints.add(("GET", _origin_of(str(url)), normalize_route(parsed.path or "/")[0]))
-        for operation in report.get("api_operations", []):
-            url = str(operation.get("url", ""))
-            parsed = urlsplit(url)
-            if parsed.scheme and parsed.netloc:
-                endpoints.add((str(operation.get("method", "GET")).upper(),
-                               _origin_of(url), normalize_route(parsed.path or "/")[0]))
         parameters = set()
-        for operation in report.get("api_operations", []):
-            url = str(operation.get("url", ""))
-            parsed = urlsplit(url)
-            if not parsed.scheme or not parsed.netloc:
+
+        def normalized(url):
+            try:
+                parsed = urlsplit(str(url))
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    return None
+                return _origin_of(str(url)), normalize_route(parsed.path or "/")[0]
+            except (TypeError, ValueError):
+                return None
+
+        for key in ("observed_endpoints", "inferred_javascript_endpoints"):
+            urls = report.get(key, [])
+            if not isinstance(urls, list):
                 continue
-            method = str(operation.get("method", "GET")).upper()
-            template = normalize_route(parsed.path or "/")[0]
-            operation_parameters = operation.get("parameters", [])
-            if not isinstance(operation_parameters, list):
-                continue
-            for item in operation_parameters:
+            for url in urls:
+                normalized_url = normalized(url)
+                if normalized_url:
+                    origin, template = normalized_url
+                    endpoints.add(("GET", origin, template))
+
+        operations = report.get("api_operations", [])
+        if isinstance(operations, list):
+            for operation in operations:
+                if not isinstance(operation, dict):
+                    continue
+                url = str(operation.get("url", ""))
+                normalized_url = normalized(url)
+                if not normalized_url:
+                    continue
+                origin, template = normalized_url
+                method = str(operation.get("method", "GET")).upper()
+                endpoints.add((method, origin, template))
+                operation_parameters = operation.get("parameters", [])
+                if not isinstance(operation_parameters, list):
+                    continue
+                for item in operation_parameters:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("name")
+                    if not isinstance(name, str) or not name or _is_sensitive_name(name):
+                        continue
+                    location = str(item.get("in") or "query").lower()
+                    if location == "formdata":
+                        location = "form"
+                    parameters.add((method, origin, template, location, name))
+
+        endpoint_parameters = report.get("endpoint_parameters", [])
+        if isinstance(endpoint_parameters, list):
+            for item in endpoint_parameters:
                 if not isinstance(item, dict):
                     continue
-                name = item.get("name")
-                if not isinstance(name, str) or not name or _is_sensitive_name(name):
+                url = str(item.get("url", ""))
+                normalized_url = normalized(url)
+                if not normalized_url:
                     continue
-                location = str(item.get("in") or "query").lower()
-                if location == "formdata":
-                    location = "form"
-                parameters.add((method, _origin_of(url), template, location, name))
-        for item in report.get("endpoint_parameters", []):
-            url = str(item.get("url", ""))
-            parsed = urlsplit(url)
-            if not parsed.scheme or not parsed.netloc:
-                continue
-            method = str(item.get("method", "GET")).upper()
-            template = normalize_route(parsed.path or "/")[0]
-            for name in item.get("parameter_names", []):
-                if isinstance(name, str) and name and not _is_sensitive_name(name):
-                    parameters.add((method, _origin_of(url), template, "query", name))
-        for observation in report.get("observations", []):
-            if not isinstance(observation, dict) or observation.get("type") != "form-observed":
-                continue
-            url = str(observation.get("url", ""))
-            parsed = urlsplit(url)
-            if not parsed.scheme or not parsed.netloc:
-                continue
-            method = str(observation.get("method", "GET")).upper()
-            template = normalize_route(parsed.path or "/")[0]
-            for name in observation.get("parameter_names", []):
-                if isinstance(name, str) and name and not _is_sensitive_name(name):
-                    parameters.add((method, _origin_of(url), template, "form", name))
+                origin, template = normalized_url
+                method = str(item.get("method", "GET")).upper()
+                names = item.get("parameter_names", [])
+                if not isinstance(names, list):
+                    continue
+                for name in names:
+                    if isinstance(name, str) and name and not _is_sensitive_name(name):
+                        parameters.add((method, origin, template, "query", name))
+
+        observations = report.get("observations", [])
+        if isinstance(observations, list):
+            for observation in observations:
+                if not isinstance(observation, dict) or observation.get("type") != "form-observed":
+                    continue
+                url = str(observation.get("url", ""))
+                normalized_url = normalized(url)
+                if not normalized_url:
+                    continue
+                origin, template = normalized_url
+                method = str(observation.get("method", "GET")).upper()
+                names = observation.get("parameter_names", [])
+                if not isinstance(names, list):
+                    continue
+                for name in names:
+                    if isinstance(name, str) and name and not _is_sensitive_name(name):
+                        parameters.add((method, origin, template, "form", name))
+
         return endpoints, parameters
 
-    endpoints_a, parameters_a = surface(report_a)    endpoints_b, parameters_b = surface(report_b)
+    endpoints_a, parameters_a = surface(report_a)
+    endpoints_b, parameters_b = surface(report_b)
     return {
         "identity_a": identity_a,
         "identity_b": identity_b,
