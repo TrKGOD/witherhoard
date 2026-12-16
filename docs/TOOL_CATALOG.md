@@ -1,8 +1,6 @@
 # Tool Catalog
 
-**Component E.** Status: `lab_verified` (adapters + parsers); tool binaries are **not
-bundled**. This catalog lists the initial, real tool adapters and their **honest** integration
-status. A registry entry is never proof a tool is installed.
+**Component E.** Status: `adapter_implemented`; tool binaries are **not bundled** and the new recon pipeline is not yet lab-verified. This catalog lists real tool adapters and their honest integration status. A registry entry is never proof a tool is installed.
 
 ## Honesty policy
 
@@ -18,9 +16,7 @@ finding.
 For most of this catalog's life it had **no caller**. The adapters, the parsers, the profile
 policy, the deterministic selector and the worker broker were all real and all tested, and
 nothing in the product invoked any of them -- so the catalog's breadth bought no capability,
-which is the exact failure mode `CAPABILITY_AUDIT.md` exists to name. `CapabilityRunner` is
-that caller, and `scripts/run_tool_capability.py` is the guarded entrypoint beside
-`active_surface.py` and `active_http.py`.
+which is the exact failure mode `CAPABILITY_AUDIT.md` exists to name. `CapabilityRunner` is that caller. `scripts/run_tool_capability.py` remains the single-capability entrypoint; `scripts/run_assessment.py --recon-domain` invokes the integrated multi-stage reconnaissance orchestrator.
 
 ```bash
 python scripts/run_tool_capability.py --db .local/state.sqlite3 \
@@ -43,13 +39,14 @@ a gate stack, and each gate is a refusal with a named reason rather than a warni
 | Isolation present | `execution_refused` | `WorkerManager(require_isolation=True)` refuses to construct over the subprocess backend |
 | Binary present **in the image** | `requires_operator_configuration`, with `presence` = `absent` or `indeterminate` | a containerized tool runs out of the operator-built image, so that is where its binary has to be; asking the orchestrator's PATH was gap #15 |
 
-The last two are worth reading together. `ISOLATED_EXECUTION.md` already names the default-deny
-nftables ruleset a deployment prerequisite *whenever a tool is allowed any network access*.
-The framework cannot verify a host firewall from inside a process, so the operator attests to
-it once per engagement with `tool_egress_controls_attested`. That attestation is **necessary and
-never sufficient**: with it present and no container runtime on the host, a network tool is
-still refused, because ticking a box does not conjure a sandbox. Every tool in the default
-catalog declares `egress_allowlist`, so this governs all seven of them.
+The last gates are worth reading together. `ISOLATED_EXECUTION.md` names the default-deny
+nftables ruleset a deployment prerequisite whenever a tool is allowed network access. The
+operator attests to it with `tool_egress_controls_attested`, and separately attests that the
+dedicated egress network enforces a per-engagement request quota with
+`tool_request_budget_attested`. Both are **necessary and never sufficient**: with attestations
+present and no isolated worker runtime, a network tool is still refused. Thirteen catalog
+entries use `egress_allowlist`; URO is the sole local-only stdin filter and declares
+`network=none`.
 
 Output is still never a finding: `normalize_tool_result` records DETECTED structure or a
 CANDIDATE lead, and confirmation remains the validation engine's job on its own evidence.
@@ -102,19 +99,25 @@ nuclei's behaviour.
 | Tool | Category | Profile | Capabilities | Parser | Status |
 |---|---|---|---|---|---|
 | subfinder | recon | PASSIVE | subdomain_discovery, asset_discovery | real | adapter_implemented |
+| assetfinder | recon | PASSIVE | subdomain_discovery, asset_discovery | real | adapter_implemented |
+| amass | recon | PASSIVE | subdomain_discovery, asset_discovery | real | adapter_implemented |
 | dnsx | recon | SAFE | dns_resolution | real | adapter_implemented |
 | httpx | recon | SAFE | http_probing, technology_fingerprinting | real | adapter_implemented |
-| katana | enumeration | SAFE | crawling, route_discovery | real | adapter_implemented |
+| waymore | enumeration | PASSIVE | historical_url_discovery, url_discovery | real | adapter_implemented |
+| gau | enumeration | PASSIVE | historical_url_discovery, url_discovery | real | adapter_implemented |
+| waybackurls | enumeration | PASSIVE | historical_url_discovery, url_discovery | real | adapter_implemented |
+| hakrawler | enumeration | SAFE | crawling, route_discovery, url_discovery | real | adapter_implemented |
+| katana | enumeration | SAFE | crawling, route_discovery, url_discovery | real | adapter_implemented |
+| uro | enumeration | SAFE | url_normalization (local-only) | real | adapter_implemented |
 | ffuf | enumeration | ACTIVE_CONTROLLED | content_discovery, parameter_discovery | real | adapter_implemented |
 | nuclei | web | ACTIVE_CONTROLLED | vulnerability_scanning (→ candidates) | real | adapter_implemented |
-| dalfox | web | ACTIVE_CONTROLLED | xss_testing (→ candidates) | real | adapter_implemented |
+| dalfox | web | ACTIVE_CONTROLLED | xss_testing | real | adapter_implemented |
 
 ## Status vocabulary
 
 `planned` → `registered` → `adapter_implemented` → `lab_tested` → `integrated` → `available`;
 plus `disabled` and `requires_operator_configuration`. The catalog above is
-`adapter_implemented`: the adapter and parser exist and are tested, but the binary is not
-installed here, so availability is `requires_operator_configuration`.
+`adapter_implemented`: adapter and parser contracts exist and unit tests cover them, but the external binaries are not bundled and the full toolchain has not been lab-verified. Availability is `requires_operator_configuration` until a worker image contains the binary and the worker-side probe succeeds.
 
 ## Execution
 
@@ -125,13 +128,17 @@ and no catalog tool is RESTRICTED (so none is auto-selected into destructive ter
 
 ## Tests
 
-`tests/test_tool_adapters.py`: the seven parsers against realistic output (nuclei/dalfox
-results marked `CANDIDATE`), catalog honesty (availability is `requires_operator_configuration`,
-never fabricated), injection-safe arguments, and one adapter run **end-to-end through the real
-broker** with a synthetic stand-in and the real parser.
+`tests/test_tool_adapters.py`, `tests/test_tool_runner.py`, `tests/test_worker_hardening.py` and `tests/test_recon_pipeline.py` cover parser contracts, catalog honesty, bounded stdin, version-probe metadata, scope/normalization helpers, artifact redaction and graph relationships. These tests do not prove the external binaries work in a real worker image. No external target scan is claimed.
 
 ## Adding a tool
 
 See TOOL_ADAPTER_DEVELOPMENT.md. In short: add a `ToolSpec` (real command + injection-safe
 params), a parser (`core/tools/parsers.py`), and a `ToolDefinition` with the right profile,
 capabilities and `binary`; register it; keep its status honest until it is lab-tested.
+
+
+## Integrated reconnaissance pipeline
+
+See [RECONNAISSANCE_PIPELINE.md](RECONNAISSANCE_PIPELINE.md) for the end-to-end orchestration, graph and Shared Intelligence Bus projection, historical/live state distinction, CLI, worker image requirements and validation limitations.
+
+Network tools now also require `tool_request_budget_attested=true`. This attestation must only be set when the operator's per-engagement egress control enforces a request quota. Third-party tool requests are not yet debited individually from the HTTP broker's BudgetLedger; the limitation is documented explicitly.
