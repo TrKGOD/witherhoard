@@ -78,6 +78,76 @@ class AssessmentPipeline:
         """Project an existing discovery report into the graph."""
         return project_discovery(self.ingestor, report, origin=origin)
 
+    def reconnaissance(self, domain: str, *, config=None, capability_runner=None,
+                      run_planner: bool = False) -> dict:
+        """Run the integrated recon subsystem as a normal, auditable recon-agent task.
+
+        Tool execution still passes through CapabilityRunner, the engagement policy,
+        container isolation and egress attestation. This method creates the scoped task
+        but never approves or widens an engagement.
+        """
+        from core.recon.pipeline import ReconConfig, ReconnaissancePipeline
+        from core.tools.runner import CapabilityRunner
+
+        parsed = urlsplit(domain if "://" in str(domain) else "https://" + str(domain))
+        if not parsed.hostname:
+            raise ValueError("Reconnaissance requires a valid domain")
+        root_url = f"https://{parsed.hostname.lower().rstrip('.')}"
+        subset = self.executor._scope_subset(root_url)
+        if not subset:
+            raise ValueError("Reconnaissance root is not covered by an explicit engagement asset")
+        task_key = "recon-pipeline-" + uuid.uuid4().hex[:10]
+        created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
+            "task_key": task_key, "agent": "recon-agent",
+            "objective": "Run scope-aware integrated reconnaissance for " + parsed.hostname,
+            "completion_criteria": ["Collect scoped asset and endpoint intelligence with provenance"],
+            "scope_subset": subset, "domain": "web",
+            "skill_tags": ["reconnaissance", "passive-recon"],
+            "active_testing": True,
+        }]})
+        task_id = created[0]["task_id"]
+        self.workflow.start_task(task_id, model="deterministic-reconnaissance")
+        try:
+            runner = capability_runner or CapabilityRunner(
+                self.workflow, self.engagement_id, project_root=self.workflow.project_root,
+                audit=self.audit)
+            recon = ReconnaissancePipeline(
+                runner, self, config=config if isinstance(config, ReconConfig)
+                else ReconConfig(**(config or {})), audit=self.audit)
+            report = recon.run(parsed.hostname, task_id=task_id, run_planner=False)
+            evidence_ref_set = set(report.get("evidence_refs") or [])
+            for tool_result in report.get("tools", []):
+                evidence_ref_set.update(tool_result.get("evidence_refs") or [])
+                for run in tool_result.get("runs", []):
+                    detail = run.get("detail") or {}
+                    evidence = detail.get("evidence") or {}
+                    if isinstance(evidence, dict) and evidence.get("evidence_id"):
+                        evidence_ref_set.add(evidence["evidence_id"])
+            evidence_refs = sorted(evidence_ref_set)
+            report["evidence_refs"] = evidence_refs
+            ran_any = any(tool_result.get("ran") for tool_result in report.get("tools", []))
+            handoff_status = "completed" if ran_any else "needs_operator"
+            self.workflow.accept_handoff(task_id, {
+                "task_id": task_id, "engagement_id": self.engagement_id,
+                "agent": "recon-agent", "status": handoff_status,
+                "scope_subset": subset,
+                "summary": (f"Reconnaissance discovered {len(report.get('assets', []))} in-scope "
+                            f"asset(s), {len(report.get('live_urls', []))} current URL(s), and "
+                            f"{len(report.get('historical_urls', []))} historical URL(s)."),
+                "observations": [], "hypotheses": [], "evidence_refs": evidence_refs,
+                "limitations": report.get("limitations", []),
+                "next_steps": ["Review scope-filtered endpoint leads and run the adaptive planner."]
+            })
+        except Exception as exc:
+            self.workflow.store.update_task(
+                task_id, "failed", {"reconnaissance_error": type(exc).__name__})
+            raise
+        if run_planner:
+            report["planner"] = (self.run() if report.get("planner_input_ready")
+                                 else {"status": "skipped_no_actionable_surface"})
+        report["task_id"] = task_id
+        return report
+
     def discover(self, url: str, *, max_pages: int = 10, max_depth: int = 2,
                  identity: str | None = None, auth_identity_id: str | None = None,
                  auth_session_id: str | None = None) -> dict:
