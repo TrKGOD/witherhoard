@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core.pipeline.executor import PipelineExecutor, _validated_auth_sessions
+from core.pipeline.runner import AssessmentPipeline
 
 
 class _NoHeaderIdentities:
@@ -99,6 +100,25 @@ class AuthSessionPropagationTests(unittest.TestCase):
         self.assertEqual(pair_exec.call_args.kwargs["session_ids"],
                          (executor.auth_sessions["owner"], executor.auth_sessions["actor"]))
         self.assertEqual(result["task_ids"], ["task-owner", "task-actor"])
+
+    def test_recovery_checks_both_task_ledgers_for_paired_session_execution(self):
+        runner = AssessmentPipeline.__new__(AssessmentPipeline)
+        runner.engagement_id = "eng"
+        runner.ledger = Mock()
+        runner.ledger.list.side_effect = [
+            [{"status": "COMPLETED"}],
+            [{"status": "RUNNING"}],
+        ]
+        self.assertEqual(
+            runner._execution_status({"last_execution_id": "tasks:task-owner,task-actor"}),
+            "RUNNING")
+        runner.ledger.list.side_effect = [
+            [{"status": "COMPLETED"}],
+            [{"status": "COMPLETED"}],
+        ]
+        self.assertEqual(
+            runner._execution_status({"last_execution_id": "tasks:task-owner,task-actor"}),
+            "COMPLETED")
 
     def test_missing_identity_session_remains_an_evidence_request(self):
         result = self.executor._needs_credentials("anonymous")
