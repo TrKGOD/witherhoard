@@ -304,7 +304,10 @@ class ReconnaissancePipeline:
         started = datetime.now(timezone.utc).isoformat()
         report = {
             "status": "running", "root_domain": root, "task_id": task_id,
-            "started_at": started, "tools": [], "assets": [], "excluded_assets": [],
+            "started_at": started, "tools": [],
+            "tool_versions": {tool_id: self.tools.detect_version(tool_id, task_id=task_id)
+                              for tool_id in self.config.enabled_tools},
+            "assets": [], "excluded_assets": [],
             "historical_urls": [], "live_urls": [], "excluded_urls": [], "services": [], "endpoints": [],
             "endpoint_leads": [], "limitations": [],
         }
