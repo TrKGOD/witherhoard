@@ -19,8 +19,8 @@ from core.store import StateStore
 from core.tools.catalog import build_default_catalog
 from core.tools import ACTIVE_CONTROLLED, ProfilePolicy, SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
-from core.tools.runner import (EGRESS_ATTESTATION, TOOL_EXECUTION_CLASS, CapabilityRunner,
-                               ToolRunError)
+from core.tools.runner import (EGRESS_ATTESTATION, REQUEST_BUDGET_ATTESTATION,
+                               TOOL_EXECUTION_CLASS, CapabilityRunner, ToolRunError)
 from core.workers import ContainerWorkerBackend
 from core.workers.tools import ToolSpec
 from scripts.migrate import migrate
