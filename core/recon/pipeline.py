@@ -500,14 +500,21 @@ class ReconnaissancePipeline:
             raise ReconError("Root domain is not an authorized engagement asset: " + reason)
 
         started = datetime.now(timezone.utc).isoformat()
+        tool_versions = {}
+        for tool_id in self.config.enabled_tools:
+            try:
+                tool_versions[tool_id] = self.tools.detect_version(tool_id, task_id=task_id)
+            except Exception as exc:
+                tool_versions[tool_id] = {
+                    "tool_id": tool_id, "status": "requires_operator_configuration",
+                    "detail": str(exc)[:200],
+                }
         report = {
             "status": "running", "root_domain": root, "task_id": task_id,
-            "started_at": started, "tools": [],
-            "tool_versions": {tool_id: self.tools.detect_version(tool_id, task_id=task_id)
-                              for tool_id in self.config.enabled_tools},
+            "started_at": started, "tools": [], "tool_versions": tool_versions,
             "assets": [], "excluded_assets": [],
             "historical_urls": [], "live_urls": [], "excluded_urls": [], "services": [], "endpoints": [],
-            "endpoint_leads": [], "limitations": [],
+            "form_endpoints": [], "endpoint_leads": [], "limitations": [],
         }
 
         # 1. Passive subdomain discovery: no active brute force or DNS probing here.
@@ -963,6 +970,7 @@ class ReconnaissancePipeline:
             "http_probes_require_engagement_policy": True,
             "network_tools_require_isolated_worker_and_egress_attestation": True,
             "network_tools_require_request_budget_attestation": True,
+            "destructive_forms_submitted": False,
             "scanner_candidates_are_not_findings": True,
         }
         self.audit("recon.completed", {
