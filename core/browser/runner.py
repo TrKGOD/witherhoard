@@ -238,6 +238,10 @@ class BrowserIntelligenceRunner:
             self.routes.add(final_url, kind="navigation", source="browser")
             self.coverage.record_visit(final_template, self.identity)
 
+            # Network/evidence observations may already exist even when the page is a
+            # challenge interstitial. Ingest them before any early exit.
+            self._ingest_network(page)
+
             if page.challenge:
                 self.audit("browser.challenge_required", {"route": final_template, "identity": self.identity})
                 challenge_hit = True
@@ -246,7 +250,6 @@ class BrowserIntelligenceRunner:
                 self.coverage.record_blocked(_safe_coverage_target(final_url), "challenge_required")
                 continue
 
-            self._ingest_network(page)
             self._ingest_forms(page, final_url, final_template)
             self._record_workflow(page, final_template)
 
