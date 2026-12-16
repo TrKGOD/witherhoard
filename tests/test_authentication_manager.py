@@ -81,12 +81,35 @@ class AuthenticationManagerTests(unittest.TestCase):
         adapter = OIDCAdapter()
         with self.assertRaisesRegex(RuntimeError, "issuer mismatch"):
             adapter.authenticate({"issuer": "https://issuer.example", "client_id": "client",
-                "token_path": "/oauth/token", "expected_nonce": "synthetic",
+                "token_path": "/oauth/token", "expected_nonce_env": "PTF_TEST_NONCE",
                 "discovery_document": {"issuer": "https://attacker.example"}},
-                lambda _: "unused", lambda *args, **kwargs: {})
+                lambda _: "synthetic", lambda *args, **kwargs: {})
+
+    def test_environment_reference_fields_are_validated_and_nonce_is_not_persisted(self):
+        self.manager.register_identity("oidc-user", "oidc", {
+            "issuer": "https://issuer.example", "client_id": "synthetic-client",
+            "token_path": "/oauth/token", "expected_nonce_env": "PTF_TEST_NONCE",
+        })
+        with self.assertRaisesRegex(Exception, "uppercase environment variable"):
+            self.manager.register_identity("bad-env", "api_key", {"key_env": "literal-api-key"})
+        with self.assertRaisesRegex(Exception, "expected_nonce"):
+            self.manager.register_identity("bad-nonce", "oidc", {
+                "issuer": "https://issuer.example", "client_id": "client",
+                "token_path": "/oauth/token", "expected_nonce": "literal-nonce",
+            })
+
+    def test_form_secret_fields_require_environment_variable_names(self):
+        self.manager.register_identity("form-user", "form", {
+            "login_path": "/login", "fields": {"username": "synthetic-user"},
+            "secret_fields": {"password": "PTF_TEST_PASSWORD"},
+        })
+        with self.assertRaisesRegex(Exception, "secret_fields values"):
+            self.manager.register_identity("bad-form", "form", {
+                "login_path": "/login", "secret_fields": {"password": "literal-password"},
+            })
 
     def test_identity_configuration_rejects_nested_literal_secrets(self):
-        with self.assertRaisesRegex(Exception, "must reference environment variables"):
+        with self.assertRaisesRegex(Exception, "Sensitive form fields"):
             self.manager.register_identity("bad", "form", {
                 "login_path": "/login", "fields": {"username": "tester", "password": "literal"}})
 
