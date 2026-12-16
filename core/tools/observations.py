@@ -32,8 +32,8 @@ _redact_value = redact_value  # key-aware: {"password": "x"} is redacted, not ju
 def _safe_url_metadata(value: str) -> tuple[str, list[str]]:
     """Keep URL identity and parameter names; never persist query values or fragments."""
     parsed = urlsplit(str(value))
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return str(value), []
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return "", []
     try:
         names = sorted({name for name, _ in parse_qsl(parsed.query, keep_blank_values=True,
                                                       max_num_fields=100)
