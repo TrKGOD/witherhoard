@@ -113,6 +113,16 @@ class AssessmentPipeline:
                 "auth_identity_id": auth_identity_id,
                 "auth_session_id": auth_session_id,
             })
+        if auth_identity_id and identity and identity != auth_identity_id:
+            raise ValueError("A discovery task cannot mix a header identity with a different session identity")
+        if auth_identity_id:
+            identity = auth_identity_id
+            secret_headers = None  # the encrypted session is the sole credential source for this identity
+        if auth_identity_id and identity and identity != auth_identity_id:
+            raise ValueError("A discovery task cannot mix a header identity with a different session identity")
+        if auth_identity_id:
+            identity = auth_identity_id
+            secret_headers = None  # the encrypted session is the sole credential source for this identity
         if authorized_identities:
             identity_fields["authorized_identity_ids"] = sorted(authorized_identities)
         created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
