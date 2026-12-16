@@ -950,8 +950,15 @@ class PipelineExecutor:
         try:
             record = self.engine.validate(request)
         except ValidationError as exc:
-            for current_task_id in task_ids:
-                self._close_task(current_task_id, subset, ok=False, evidence_refs=all_refs,
+            if paired_session_mode:
+                self._close_task(task_ids[0], subset, ok=False,
+                                 evidence_refs=list(first_result.get("evidence_refs") or []),
+                                 summary="Validation could not run.")
+                self._close_task(task_ids[1], subset, ok=False,
+                                 evidence_refs=list(second_result.get("evidence_refs") or []),
+                                 summary="Validation could not run.")
+            else:
+                self._close_task(task_id, subset, ok=False, evidence_refs=all_refs,
                                  summary="Validation could not run.")
             result = self._inconclusive("validation_error", [evidence_request(
                 "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=all_refs,
@@ -963,8 +970,15 @@ class PipelineExecutor:
         if record.disposition == SUPPORTED:
             finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, all_refs)
         self._project(plan, first_result, second_result)
-        for current_task_id in task_ids:
-            self._close_task(current_task_id, subset, ok=True, evidence_refs=all_refs,
+        if paired_session_mode:
+            self._close_task(task_ids[0], subset, ok=True,
+                             evidence_refs=list(first_result.get("evidence_refs") or []),
+                             summary=f"Comparison validated as {record.disposition}.")
+            self._close_task(task_ids[1], subset, ok=True,
+                             evidence_refs=list(second_result.get("evidence_refs") or []),
+                             summary=f"Comparison validated as {record.disposition}.")
+        else:
+            self._close_task(task_id, subset, ok=True, evidence_refs=all_refs,
                              summary=f"Comparison validated as {record.disposition}.")
         self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
                                                     "disposition": record.disposition, "task_id": task_id})
