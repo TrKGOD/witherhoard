@@ -80,7 +80,12 @@ def _redact_url_query_values(value: str) -> str:
         safe = urlunsplit((parsed.scheme.lower(), netloc, parsed.path, query, ""))
         return safe + suffix
     except (TypeError, ValueError):
-        return trimmed + suffix
+        try:
+            parsed = urlsplit(trimmed)
+            safe = urlunsplit((parsed.scheme, parsed.netloc.split("@")[-1], parsed.path, "", ""))
+            return safe + suffix
+        except Exception:
+            return "[REDACTED_URL]" + suffix
 
 
 def _redact_url_queries(text: str) -> tuple[str, int]:
