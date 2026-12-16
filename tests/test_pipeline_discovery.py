@@ -12,6 +12,8 @@ class IdentityDiscoveryComparisonTests(unittest.TestCase):
                                 "parameters": [{"name": "orderId", "in": "body"}]}],
             "endpoint_parameters": [{"url": "https://app.example/api/users/123",
                                      "method": "GET", "parameter_names": ["page", "ownerId"]}],
+            "observations": [{"type": "form-observed", "url": "https://app.example/search",
+                              "method": "POST", "parameter_names": ["filter"]}],
         }
         bob = {
             "observed_endpoints": ["https://app.example/api/users/987"],
@@ -27,6 +29,7 @@ class IdentityDiscoveryComparisonTests(unittest.TestCase):
         self.assertEqual(diff["parameters_only_a"], [
             ["GET", "https://app.example", "/api/users/{id}", "query", "ownerId"],
             ["POST", "https://app.example", "/api/orders", "body", "orderId"],
+            ["POST", "https://app.example", "/search", "form", "filter"],
         ])
         self.assertEqual(diff["endpoints_shared"], [
             ["GET", "https://app.example", "/api/users/{id}"],

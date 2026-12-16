@@ -130,7 +130,8 @@ def compare_identity_discovery_reports(identity_a: str, report_a: dict,
                 if location == "formdata":
                     location = "form"
                 parameters.add((method, _origin_of(url), template, location, name))
-        for item in report.get("endpoint_parameters", []):            url = str(item.get("url", ""))
+        for item in report.get("endpoint_parameters", []):
+            url = str(item.get("url", ""))
             parsed = urlsplit(url)
             if not parsed.scheme or not parsed.netloc:
                 continue
@@ -139,10 +140,21 @@ def compare_identity_discovery_reports(identity_a: str, report_a: dict,
             for name in item.get("parameter_names", []):
                 if isinstance(name, str) and name and not _is_sensitive_name(name):
                     parameters.add((method, _origin_of(url), template, "query", name))
+        for observation in report.get("observations", []):
+            if not isinstance(observation, dict) or observation.get("type") != "form-observed":
+                continue
+            url = str(observation.get("url", ""))
+            parsed = urlsplit(url)
+            if not parsed.scheme or not parsed.netloc:
+                continue
+            method = str(observation.get("method", "GET")).upper()
+            template = normalize_route(parsed.path or "/")[0]
+            for name in observation.get("parameter_names", []):
+                if isinstance(name, str) and name and not _is_sensitive_name(name):
+                    parameters.add((method, _origin_of(url), template, "form", name))
         return endpoints, parameters
 
-    endpoints_a, parameters_a = surface(report_a)
-    endpoints_b, parameters_b = surface(report_b)
+    endpoints_a, parameters_a = surface(report_a)    endpoints_b, parameters_b = surface(report_b)
     return {
         "identity_a": identity_a,
         "identity_b": identity_b,
