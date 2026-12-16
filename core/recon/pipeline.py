@@ -71,10 +71,23 @@ class ReconConfig:
         return self
 
 
+def _normalize_hostname(value: str) -> str:
+    host = str(value or "").strip().rstrip(".").lower()
+    if not host:
+        return ""
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        try:
+            return host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ReconError("Hostname is not valid IDNA") from exc
+
+
 def _domain(value: str) -> str:
     raw = str(value or "").strip()
     parsed = urlsplit(raw if "://" in raw else "//" + raw)
-    host = (parsed.hostname or "").rstrip(".").lower()
+    host = _normalize_hostname(parsed.hostname or "")
     if not host or len(host) > 253:
         raise ReconError("A valid root domain is required")
     try:
@@ -83,10 +96,6 @@ def _domain(value: str) -> str:
         pass
     else:
         raise ReconError("Reconnaissance root must be a DNS domain, not an IP literal")
-    try:
-        host = host.encode("idna").decode("ascii")
-    except UnicodeError as exc:
-        raise ReconError("Root domain is not valid IDNA") from exc
     labels = host.split(".")
     if len(labels) < 2 or any(not _DOMAIN_LABEL.fullmatch(label) for label in labels):
         raise ReconError("Root domain is malformed")
@@ -94,7 +103,10 @@ def _domain(value: str) -> str:
 
 
 def _in_domain(host: str, root: str) -> bool:
-    host = str(host or "").lower().rstrip(".")
+    try:
+        host = _normalize_hostname(host)
+    except ReconError:
+        return False
     return host == root or host.endswith("." + root)
 
 
@@ -105,10 +117,17 @@ def _safe_url(value: str) -> str | None:
             return None
         if parsed.username or parsed.password:
             return None
-        host = parsed.hostname.lower().rstrip(".")
+        host = _normalize_hostname(parsed.hostname)
+        if not host:
+            return None
+        try:
+            is_ipv6 = ipaddress.ip_address(host).version == 6
+        except ValueError:
+            is_ipv6 = False
+        netloc_host = "[" + host + "]" if is_ipv6 else host
         port = parsed.port
-        netloc = host if port is None or (parsed.scheme == "https" and port == 443) or (
-            parsed.scheme == "http" and port == 80) else f"{host}:{port}"
+        netloc = netloc_host if port is None or (parsed.scheme == "https" and port == 443) or (
+            parsed.scheme == "http" and port == 80) else f"{netloc_host}:{port}"
         return urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "/", "", ""))
     except (TypeError, ValueError):
         return None
