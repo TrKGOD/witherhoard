@@ -132,6 +132,8 @@ def run_assessment(args) -> dict:
                 request_timeout_seconds=args.recon_timeout,
                 rate_limit_per_second=args.recon_rate_limit,
                 max_hosts=args.recon_max_hosts,
+                max_probe_hosts=args.recon_max_probe_hosts,
+                probe_discovered_subdomains=args.recon_probe_subdomains,
                 max_urls=args.recon_max_urls,
                 max_crawl_depth=args.recon_depth,
                 max_pages=args.recon_max_pages,
@@ -183,6 +185,9 @@ def main() -> int:
     parser.add_argument("--recon-timeout", type=int, default=5)
     parser.add_argument("--recon-rate-limit", type=int, default=2)
     parser.add_argument("--recon-max-hosts", type=int, default=100)
+    parser.add_argument("--recon-max-probe-hosts", type=int, default=10)
+    parser.add_argument("--recon-probe-subdomains", action="store_true",
+                        help="Explicitly opt in to HTTP probing discovered in-scope subdomains")
     parser.add_argument("--recon-max-urls", type=int, default=5000)
     parser.add_argument("--recon-depth", type=int, default=2)
     parser.add_argument("--recon-max-pages", type=int, default=30)
@@ -202,7 +207,7 @@ def main() -> int:
     if not 1 <= args.recon_concurrency <= 4 or not 1 <= args.recon_rate_limit <= 5:
         parser.error("--recon-concurrency must be 1..4 and --recon-rate-limit 1..5")
     if not 1 <= args.recon_timeout <= 60 or not 1 <= args.recon_max_hosts <= 500:
-        parser.error("--recon-timeout must be 1..60 and --recon-max-hosts 1..500")
+        parser.error("--recon-timeout must be 1..60, --recon-max-hosts 1..500 and --recon-max-probe-hosts 1..100")
     if not 1 <= args.recon_max_urls <= 20000 or not 1 <= args.recon_depth <= 4:
         parser.error("--recon-max-urls must be 1..20000 and --recon-depth 1..4")
     if not 1 <= args.recon_max_pages <= 100 or not 1 <= args.recon_max_requests <= 500:
