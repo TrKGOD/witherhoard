@@ -22,6 +22,20 @@ def load_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def load_application_profile(profile_id):
+    if profile_id is None:
+        return None
+    if not isinstance(profile_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", profile_id):
+        raise ValueError("Invalid synthetic application profile identifier")
+    path = ROOT / "benchmarks" / "apps" / (profile_id + ".json")
+    if not path.is_file():
+        raise ValueError("Unknown synthetic application profile: " + profile_id)
+    profile = load_json(path)
+    if profile.get("kind") != "synthetic" or profile.get("profile_id") != profile_id:
+        raise ValueError("Invalid synthetic application profile: " + profile_id)
+    return profile
+
+
 def parse_cli_envelope(stdout):
     """Return (model result text/object, safe usage metadata)."""
     text = stdout.strip()
@@ -57,12 +71,13 @@ def parse_model_json(stdout):
     return json.loads(text[start:end + 1])
 
 
-def run_one(case, agent_text, agent_name, model, timeout, binary, scope_id):
+def run_one(case, agent_text, agent_name, model, timeout, binary, scope_id, application_profile=None):
     task = {
         "scope_id": scope_id,
         "case_id": case["case_id"],
         "kind": case["kind"],
         "description": case["description"],
+        "application_profile": application_profile,
         "fixtures": case.get("fixtures", {}),
         "expected_finding": "withheld from agent",
         "required_evidence": "derive only from supplied fixture",
@@ -129,6 +144,11 @@ def validate_case(case, path):
         raise ValueError("required_evidence must be a string list: " + str(path))
     if not isinstance(fixtures, dict):
         raise ValueError("fixtures must be an object: " + str(path))
+    profile_id = case.get("application_profile")
+    if profile_id is not None and (
+        not isinstance(profile_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", profile_id)
+    ):
+        raise ValueError("application_profile must be a safe synthetic profile identifier: " + str(path))
     missing = sorted(set(required) - set(fixtures))
     if case["expected_finding"] and missing:
         raise ValueError(
@@ -156,10 +176,17 @@ def run(cases_dir, agent, model, timeout, scope_id, claude_bin):
     if not cases:
         raise ValueError("No benchmark cases found")
 
+    profiles = {}
+    for case in cases:
+        profile_id = case.get("application_profile")
+        if profile_id:
+            profiles[profile_id] = load_application_profile(profile_id)
+
     predictions, runs = [], []
     for case in cases:
         prediction, run_meta = run_one(
-            case, agent_text, agent, model, timeout, binary, scope_id
+            case, agent_text, agent, model, timeout, binary, scope_id,
+            profiles.get(case.get("application_profile")),
         )
         predictions.append(prediction)
         runs.append(run_meta)
@@ -181,6 +208,10 @@ def run(cases_dir, agent, model, timeout, scope_id, claude_bin):
         "scope_id": scope_id,
         "case_count": len(cases),
         "case_ids": [case["case_id"] for case in cases],
+        "application_profiles": {
+            profile_id: hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+            for profile_id, profile in sorted(profiles.items())
+        },
         "case_corpus_sha256": hashlib.sha256(
             json.dumps(cases, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest(),
