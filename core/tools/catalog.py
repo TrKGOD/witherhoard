@@ -71,7 +71,7 @@ CATALOG = [
     _tool("httpx", name="httpx", category="recon", profile=SAFE,
           capabilities=("http_probing", "technology_fingerprinting"), parser="httpx",
           command=("httpx", "-json", "-silent", "-u", "{url}", "-sc", "-cl", "-title",
-                   "-server", "-td", "-location", "-ip", "-rt", "-ct", "-irr", "-tls-grab",
+                   "-server", "-td", "-location", "-ip", "-rt", "-ct", "-irh", "-tls-grab",
                    "-threads", "{concurrency}",
                    "-timeout", "{timeout}", "-retries", "1", "-rl", "{rate_limit}"),
           params=(_URL, _TIMEOUT, _RATE_LIMIT, _CONCURRENCY), risk="low", timeout=30,
