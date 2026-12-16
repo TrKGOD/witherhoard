@@ -162,6 +162,7 @@ class IsolationGateTests(RunnerBase):
                              registry=self._network_registry())
         result = runner.run("http_probing", target="127.0.0.1", task_id="t1")
         self.assertEqual(result["ran"], [])
+        self.assertEqual(result["refused"], "tool_request_budget_not_attested")
         self.assertEqual(result["rejected"][0]["reason"], "tool_request_budget_not_attested")
 
     def test_a_network_tool_is_refused_without_an_egress_attestation(self):
