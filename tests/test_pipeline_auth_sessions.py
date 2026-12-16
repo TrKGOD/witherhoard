@@ -13,7 +13,7 @@ class AuthSessionPropagationTests(unittest.TestCase):
     def setUp(self):
         self.executor = PipelineExecutor.__new__(PipelineExecutor)
         self.executor.identities = _NoHeaderIdentities()
-        self.executor.auth_sessions = {"tester": "sess_0123456789abcdef"}
+        self.executor.auth_sessions = {"tester": "sess_0123456789abcdef0123456789abcdef"}
 
     def test_single_identity_session_counts_as_provisioned_credentials(self):
         self.assertTrue(self.executor._has_credentials("tester"))
@@ -23,7 +23,7 @@ class AuthSessionPropagationTests(unittest.TestCase):
         fields = self.executor._auth_task_fields("tester")
         self.assertEqual(fields, {
             "auth_identity_id": "tester",
-            "auth_session_id": "sess_0123456789abcdef",
+            "auth_session_id": "sess_0123456789abcdef0123456789abcdef",
             "authorized_identity_ids": ["tester"],
         })
         self.assertNotIn("Authorization", fields)
@@ -35,6 +35,10 @@ class AuthSessionPropagationTests(unittest.TestCase):
         self.assertTrue(self.executor._identities_distinct("tester", "admin"))
 
     def test_paired_session_and_header_identity_fails_closed(self):
+        class HeaderIdentity:
+            def secret_headers(self, identity):
+                return {"Authorization": "synthetic"} if identity == "admin" else None
+        self.executor.identities = HeaderIdentity()
         result = self.executor._needs_credentials("tester", "admin")
         self.assertEqual(result["reason"], "paired_session_and_header_credentials_cannot_be_compared_safely")
         self.assertTrue(result["needs"])
