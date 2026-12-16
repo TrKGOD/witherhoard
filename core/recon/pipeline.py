@@ -567,16 +567,23 @@ class ReconnaissancePipeline:
             grouped.setdefault(origin, []).append(item)
         for origin, items in grouped.items():
             urls = [item["url"] for item in items]
+            get_urls = [item["url"] for item in items if (item.get("method") or "GET") == "GET"]
+            api_operations = [
+                {"url": item["url"], "method": item.get("method"),
+                 "parameters": [{"name": name, "in": "query"}
+                                for name in item.get("parameter_names", [])]}
+                for item in items if (item.get("method") or "GET") != "GET"
+            ]
             endpoint_parameters = [
                 {"url": item["url"], "method": item.get("method") or "GET",
                  "parameter_names": item.get("parameter_names", []), "trust": "observed"}
                 for item in items if item.get("parameter_names")
             ]
             projected = self.assessment.observe({
-                "observed_endpoints": urls,
+                "observed_endpoints": get_urls,
                 "inferred_javascript_endpoints": [],
                 "endpoint_parameters": endpoint_parameters,
-                "api_operations": [],
+                "api_operations": api_operations,
                 "observations": [],
             }, origin=origin)
             report["endpoints"].extend(urls)
