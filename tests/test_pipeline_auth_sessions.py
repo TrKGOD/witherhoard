@@ -1,7 +1,7 @@
 """Regression tests for opaque auth-session propagation into the adaptive executor."""
 import unittest
 
-from core.pipeline.executor import PipelineExecutor
+from core.pipeline.executor import PipelineExecutor, _validated_auth_sessions
 
 
 class _NoHeaderIdentities:
@@ -37,6 +37,17 @@ class AuthSessionPropagationTests(unittest.TestCase):
     def test_missing_identity_session_remains_an_evidence_request(self):
         result = self.executor._needs_credentials("anonymous")
         self.assertEqual(result["reason"], "identity_credentials_not_provisioned")
+
+    def test_session_map_must_use_pre_authorized_identity_and_opaque_id(self):
+        allowed = {"tester"}
+        self.assertEqual(
+            _validated_auth_sessions({"tester": "sess_0123456789abcdef0123456789abcdef"}, allowed),
+            {"tester": "sess_0123456789abcdef0123456789abcdef"},
+        )
+        with self.assertRaisesRegex(ValueError, "not pre-authorized"):
+            _validated_auth_sessions({"admin": "sess_0123456789abcdef0123456789abcdef"}, allowed)
+        with self.assertRaisesRegex(ValueError, "opaque session ID"):
+            _validated_auth_sessions({"tester": "Bearer literal-secret"}, allowed)
 
 
 if __name__ == "__main__":
