@@ -120,7 +120,7 @@ class SessionStore:
             normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
             if normalized in safe_token_metadata:
                 return False
-            return normalized in sensitive_suffixes or normalized.endswith(sensitive_suffixes)
+            return any(fragment in normalized for fragment in sensitive_suffixes)
 
         def is_env_reference(value):
             return isinstance(value, str) and bool(env_name.fullmatch(value))
