@@ -108,26 +108,44 @@ class SessionStore:
     def register_identity(self, engagement_id, identity_id, adapter, config):
         if not engagement_id or not identity_id or len(identity_id) > 100:
             raise SessionStoreError("Invalid engagement or identity identifier")
-        # Config may contain environment-variable references, never literal secrets.
-        encoded = json.dumps(config, sort_keys=True)
-        forbidden = {"password", "passwd", "secret", "token", "access_token", "refresh_token",
-                     "cookie", "authorization", "client_secret", "api_key", "apikey"}
-        def contains_literal_secret(value):
+        # Only non-secret settings and explicit environment-variable names may be persisted.
+        if not isinstance(config, dict):
+            raise SessionStoreError("Identity config must be a JSON object")
+        env_name = re.compile(r"[A-Z][A-Z0-9_]{1,127}")
+        sensitive_fragments = ("password", "passwd", "secret", "token", "cookie",
+                               "authorization", "apikey", "privatekey", "nonce", "bearer")
+
+        def is_sensitive(key):
+            normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            return any(fragment in normalized for fragment in sensitive_fragments)
+
+        def is_env_reference(value):
+            return isinstance(value, str) and bool(env_name.fullmatch(value))
+
+        def validate_config(value, parent_key=""):
             if isinstance(value, dict):
                 for key, child in value.items():
-                    normalized = str(key).lower()
-                    if normalized in forbidden:
-                        # A sensitive field is safe only when its value is an explicit
-                        # uppercase environment-variable reference, never a literal.
-                        if not (isinstance(child, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,127}", child)):
-                            return True
-                    if not normalized.endswith("_env") and normalized not in forbidden and contains_literal_secret(child):
-                        return True
+                    normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                    if normalized == "secretfields":
+                        if not isinstance(child, dict) or not child or not all(
+                                is_env_reference(env) for env in child.values()):
+                            raise SessionStoreError("secret_fields values must be environment-variable names")
+                        continue
+                    if normalized.endswith(("env", "envvar")):
+                        if not is_env_reference(child):
+                            raise SessionStoreError(str(key) + " must name an uppercase environment variable")
+                        continue
+                    if parent_key == "fields" and is_sensitive(key):
+                        raise SessionStoreError("Sensitive form fields must use secret_fields environment references")
+                    if is_sensitive(key):
+                        raise SessionStoreError(str(key) + " must use an explicit *_env reference")
+                    validate_config(child, normalized)
             elif isinstance(value, (list, tuple)):
-                return any(contains_literal_secret(item) for item in value)
-            return False
-        if contains_literal_secret(config):
-            raise SessionStoreError("Identity config must reference environment variables, not contain secrets")
+                for item in value:
+                    validate_config(item, parent_key)
+
+        validate_config(config)
+        encoded = json.dumps(config, sort_keys=True)
         with self.db:
             self.db.execute("""INSERT INTO auth_identities
               (engagement_id,identity_id,adapter,config_json,enabled) VALUES(?,?,?,?,1)
