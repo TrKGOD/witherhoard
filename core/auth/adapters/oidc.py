@@ -65,7 +65,8 @@ class OIDCAdapter(AuthAdapter):
         issuer = str(config.get("issuer", "")).rstrip("/")
         client_id = config.get("client_id")
         token_path = config.get("token_path")
-        expected_nonce = config.get("expected_nonce")
+        expected_nonce = (secret_resolver(config["expected_nonce_env"])
+                          if config.get("expected_nonce_env") else config.get("expected_nonce"))
         if not issuer or not client_id or not token_path or not expected_nonce:
             raise RuntimeError("OIDC requires issuer, client_id, token_path and expected_nonce")
         parsed_issuer = urlsplit(issuer)
