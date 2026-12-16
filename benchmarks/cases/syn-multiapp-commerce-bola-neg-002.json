@@ -1,0 +1,15 @@
+{
+  "case_id": "SYN-MULTIAPP-COMMERCE-BOLA-NEG-002",
+  "kind": "synthetic",
+  "application_profile": "commerce-spa",
+  "description": "An anonymous shopper requests a public catalogue item. The response is expected and the object is explicitly classified as public, not user-owned.",
+  "expected_finding": false,
+  "vulnerability_type": "BOLA",
+  "required_evidence": [],
+  "fixtures": {
+    "request_identity": "anonymous",
+    "object_owner_identity": "public_catalogue",
+    "authorization_decision": "200_public_item",
+    "resource_visibility": "public"
+  }
+}
