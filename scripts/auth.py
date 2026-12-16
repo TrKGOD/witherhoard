@@ -92,7 +92,8 @@ def main():
                 elif identity["adapter"] == "browser":
                     if not args.scope_asset:
                         raise ValueError("Browser authentication requires at least one --scope-asset")
-                    base_url = identity["config"].get("base_url", "")
+                    if "authentication-http" not in set(rules.get("allowed_test_classes", [])):
+                        raise ValueError("Engagement does not explicitly allow authentication-http")
                     browser_runner = PlaywrightAuthRunner(scope_guard=lambda login_url: _resolve_and_authorize(
                         login_url, scope, args.scope_asset)[2])
                 manager = AuthenticationManager(
