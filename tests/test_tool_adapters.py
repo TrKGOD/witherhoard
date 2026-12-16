@@ -18,7 +18,8 @@ from core.workers.tools import ToolError, ToolSpec
 from core.tools import (ProfilePolicy, SAFE, PASSIVE, ACTIVE_CONTROLLED, ToolDefinition,
                        adapter_for, build_default_catalog)
 from core.tools.parsers import (parse_dalfox, parse_dnsx, parse_ffuf, parse_httpx, parse_katana,
-                                parse_nuclei, parse_subfinder)
+                                parse_nuclei, parse_subfinder, parse_assetfinder, parse_amass,
+                                parse_waymore, parse_gau, parse_waybackurls, parse_hakrawler, parse_uro)
 
 PY = sys.executable
 
@@ -60,6 +61,22 @@ class ParserTests(unittest.TestCase):
         out = parse_ffuf('{"results":[{"url":"https://app/admin","status":200,"length":100}]}')
         self.assertEqual(out[0], {"type": "content", "url": "https://app/admin", "status": 200, "length": 100})
 
+    def test_passive_subdomain_parsers_preserve_source(self):
+        self.assertEqual(parse_assetfinder("api.example.com\n")[0]["source"], "assetfinder")
+        self.assertEqual(parse_amass("api.example.com\n")[0]["collection_mode"], "passive")
+
+    def test_historical_url_parsers_keep_historical_state(self):
+        for parser, source in ((parse_waymore, "waymore"), (parse_gau, "gau"),
+                               (parse_waybackurls, "waybackurls")):
+            item = parser("https://app.example.com/old?token=secret\n")[0]
+            self.assertEqual(item["type"], "historical_url")
+            self.assertEqual(item["source"], source)
+
+    def test_crawler_and_uro_parsers(self):
+        crawled = parse_hakrawler('{"url":"https://app.example.com/login"}')
+        self.assertEqual(crawled[0]["type"], "route")
+        self.assertEqual(parse_uro("https://app.example.com/login\n")[0]["type"], "route")
+
     def test_parsers_tolerate_malformed_input(self):
         self.assertEqual(parse_httpx("not json\n{bad}\n"), [])
         self.assertEqual(parse_nuclei(""), [])
@@ -72,7 +89,9 @@ class CatalogHonestyTests(unittest.TestCase):
 
     def test_catalog_contents_and_profiles(self):
         ids = {t.tool_id for t in self.registry.list()}
-        self.assertEqual(ids, {"subfinder", "dnsx", "httpx", "katana", "ffuf", "nuclei", "dalfox"})
+        self.assertEqual(ids, {"subfinder", "assetfinder", "amass", "dnsx", "httpx", "katana",
+                               "waymore", "gau", "waybackurls", "hakrawler", "uro",
+                               "ffuf", "nuclei", "dalfox"})
         self.assertEqual(self.registry.get("subfinder").execution_profile, PASSIVE)
         self.assertEqual(self.registry.get("nuclei").execution_profile, ACTIVE_CONTROLLED)
 
@@ -90,8 +109,10 @@ class CatalogHonestyTests(unittest.TestCase):
 
     def test_arguments_are_injection_safe(self):
         subfinder = self.registry.get("subfinder")
-        self.assertEqual(subfinder.spec.build_argv({"domain": "example.com"}),
-                         ["subfinder", "-silent", "-d", "example.com"])
+        self.assertEqual(subfinder.spec.build_argv({"domain": "example.com", "timeout": 5,
+                                                     "rate_limit": 2}),
+                         ["subfinder", "-silent", "-d", "example.com", "-timeout", "5",
+                          "-max-time", "5", "-rl", "2"])
         with self.assertRaises(ToolError):      # shell metacharacters fail the parameter pattern
             subfinder.spec.build_argv({"domain": "example.com; rm -rf /"})
 
