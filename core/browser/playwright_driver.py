@@ -186,28 +186,42 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
                     url=url, error="navigation_error: " + type(exc).__name__,
                     network=tuple(captured), evidence_refs=refs,
                 )
-            final_url = page.url
-            for selector in self.challenge_selectors:
-                try:
-                    if page.locator(selector).count():
-                        refs = tuple(sorted({
-                            str(ref) for item in captured for ref in (item.get("evidence_refs") or ()) if ref
-                        }))
-                        return PageObservation(url=final_url, challenge=True,
-                                               network=tuple(captured), evidence_refs=refs)
-                except Exception:
-                    continue
-            html = page.content()
-            hrefs = page.eval_on_selector_all(
-                "a[href]", "els => els.slice(0, 500).map(e => e.getAttribute('href'))") or []
-            links = tuple(href for href in hrefs if href)
-            refs = tuple(sorted({
-                str(ref) for item in captured for ref in (item.get("evidence_refs") or ()) if ref
-            }))
-            return PageObservation(url=final_url,
-                                   status=(navigation_response.status if navigation_response else None),
-                                   html=html, links=links, network=tuple(captured),
-                                   evidence_refs=refs)
+            try:
+                final_url = page.url or url
+                for selector in self.challenge_selectors:
+                    try:
+                        if page.locator(selector).count():
+                            refs = tuple(sorted({
+                                str(ref) for item in captured
+                                for ref in (item.get("evidence_refs") or ()) if ref
+                            }))
+                            return PageObservation(url=final_url, challenge=True,
+                                                   network=tuple(captured), evidence_refs=refs)
+                    except Exception:
+                        continue
+                html = page.content()
+                hrefs = page.eval_on_selector_all(
+                    "a[href]", "els => els.slice(0, 500).map(e => e.getAttribute('href'))") or []
+                links = tuple(href for href in hrefs if href)
+                refs = tuple(sorted({
+                    str(ref) for item in captured
+                    for ref in (item.get("evidence_refs") or ()) if ref
+                }))
+                return PageObservation(url=final_url,
+                                       status=(navigation_response.status if navigation_response else None),
+                                       html=html, links=links, network=tuple(captured),
+                                       evidence_refs=refs)
+            except Exception as exc:
+                # DOM extraction can fail after broker responses have already been captured.
+                # Never discard their evidence just because page inspection failed.
+                refs = tuple(sorted({
+                    str(ref) for item in captured
+                    for ref in (item.get("evidence_refs") or ()) if ref
+                }))
+                return PageObservation(
+                    url=page.url or url, error="page_observation_error: " + type(exc).__name__,
+                    network=tuple(captured), evidence_refs=refs,
+                )
         finally:
             context.close()
 
