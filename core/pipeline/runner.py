@@ -77,7 +77,8 @@ class AssessmentPipeline:
         return project_discovery(self.ingestor, report, origin=origin)
 
     def discover(self, url: str, *, max_pages: int = 10, max_depth: int = 2,
-                 identity: str | None = None) -> dict:
+                 identity: str | None = None, auth_identity_id: str | None = None,
+                 auth_session_id: str | None = None) -> dict:
         """Run brokered same-origin discovery, optionally under one pre-authorized identity."""
         from scripts.active_surface import run_discovery      # imported late: the runner pulls in the broker
         parsed = urlsplit(url)
@@ -86,20 +87,32 @@ class AssessmentPipeline:
         if not subset:
             raise ValueError("The discovery target is not covered by an explicit engagement asset")
         secret_headers = None
+        authorized_identities = set()
         identity_fields = {}
+        rules_row = self.workflow.store.connection.execute(
+            "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
+        ).fetchone()
+        rules = json.loads(rules_row["rules_json"])
+        approved_identities = set(rules.get("authorized_identity_ids") or [])
         if identity is not None:
             if identity not in self.identities.known():
                 raise ValueError("Unknown configured identity: " + identity)
-            rules_row = self.workflow.store.connection.execute(
-                "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
-            ).fetchone()
-            rules = json.loads(rules_row["rules_json"])
-            if identity not in set(rules.get("authorized_identity_ids") or []):
+            if identity not in approved_identities:
                 raise ValueError("Identity is not pre-authorized by this engagement: " + identity)
             secret_headers = self.identities.secret_headers(identity)
-            # Header-only identity references are broker-resolved from environment variables;
-            # do not claim a browser-auth session unless a real auth_session_id exists.
-            identity_fields = {"authorized_identity_ids": [identity]}
+            authorized_identities.add(identity)
+        if bool(auth_identity_id) != bool(auth_session_id):
+            raise ValueError("Authenticated discovery requires both auth_identity_id and auth_session_id")
+        if auth_identity_id:
+            if auth_identity_id not in approved_identities:
+                raise ValueError("Authentication identity is not pre-authorized by this engagement")
+            authorized_identities.add(auth_identity_id)
+            identity_fields.update({
+                "auth_identity_id": auth_identity_id,
+                "auth_session_id": auth_session_id,
+            })
+        if authorized_identities:
+            identity_fields["authorized_identity_ids"] = sorted(authorized_identities)
         created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
             "task_key": "pipeline-discovery-" + uuid.uuid4().hex[:10], "agent": "recon-agent",
             "objective": "Same-origin surface discovery for " + origin,
@@ -130,7 +143,8 @@ class AssessmentPipeline:
         return {"report": report, "projected": projected, "task_id": task_id, "identity": identity}
 
     def discover_browser(self, url: str, *, max_pages: int = 10, max_requests: int = 200,
-                         identity: str | None = None) -> dict:
+                         identity: str | None = None, auth_identity_id: str | None = None,
+                         auth_session_id: str | None = None) -> dict:
         """Explore a SPA with Playwright while routing every HTTP request through the broker."""
         from core.active_executor import ActiveExecutionError, _is_sensitive_name
         from core.browser import BrowserBudget, BrowserIntelligenceRunner, ChallengeRequired, OriginScope
@@ -143,18 +157,32 @@ class AssessmentPipeline:
         if not subset:
             raise ValueError("The browser target is not covered by an explicit engagement asset")
         secret_headers = None
+        authorized_identities = set()
         identity_fields = {}
+        rules_row = self.workflow.store.connection.execute(
+            "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
+        ).fetchone()
+        rules = json.loads(rules_row["rules_json"])
+        approved_identities = set(rules.get("authorized_identity_ids") or [])
         if identity is not None:
             if identity not in self.identities.known():
                 raise ValueError("Unknown configured identity: " + identity)
-            rules_row = self.workflow.store.connection.execute(
-                "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
-            ).fetchone()
-            rules = json.loads(rules_row["rules_json"])
-            if identity not in rules.get("authorized_identity_ids", []):
+            if identity not in approved_identities:
                 raise ValueError("Identity is not pre-authorized by this engagement: " + identity)
             secret_headers = self.identities.secret_headers(identity)
-            identity_fields = {"authorized_identity_ids": [identity]}
+            authorized_identities.add(identity)
+        if bool(auth_identity_id) != bool(auth_session_id):
+            raise ValueError("Authenticated browser discovery requires both auth_identity_id and auth_session_id")
+        if auth_identity_id:
+            if auth_identity_id not in approved_identities:
+                raise ValueError("Authentication identity is not pre-authorized by this engagement")
+            authorized_identities.add(auth_identity_id)
+            identity_fields.update({
+                "auth_identity_id": auth_identity_id,
+                "auth_session_id": auth_session_id,
+            })
+        if authorized_identities:
+            identity_fields["authorized_identity_ids"] = sorted(authorized_identities)
         created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
             "task_key": "pipeline-browser-discovery-" + uuid.uuid4().hex[:10],
             "agent": "recon-agent", "objective": "Brokered browser surface discovery for " + origin,
