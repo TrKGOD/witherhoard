@@ -622,11 +622,15 @@ class ReconnaissancePipeline:
                     "surface_state": "historical_only", "method_observed": False,
                     "parameter_names": item.get("parameter_names", [])}),
                     trust="inferred",
-                    provenance=[{"source": item.get("source"), "task_id": task_id}],
+                    provenance=[{"source": source, "task_id": task_id}
+                                for source in (item.get("sources") or [item.get("source")]) if source],
                     confidence=0.35)
-                tool_id = self._tool_node(item.get("source") or "historical-archive")
-                self.graph.upsert_edge(route_id, "DISCOVERED_BY", tool_id, trust="inferred",
-                                       provenance=[{"source": "recon", "task_id": task_id}])
+                for source in (item.get("sources") or [item.get("source")]):
+                    if not source:
+                        continue
+                    tool_id = self._tool_node(source)
+                    self.graph.upsert_edge(route_id, "DISCOVERED_BY", tool_id, trust="inferred",
+                                           provenance=[{"source": "recon", "task_id": task_id}])
                 self._publish(kind="surface_note", key="historical:" + url, asset=root,
                               payload={"url": url, "surface_state": "historical_only",
                                        "parameter_names": item.get("parameter_names", []),
@@ -692,6 +696,7 @@ class ReconnaissancePipeline:
                               payload={"url": item["url"], "method": method,
                                        "parameter_names": item.get("parameter_names", []),
                                        "discovery_source": item.get("source"),
+                                       "discovery_sources": item.get("sources") or [item.get("source")],
                                        "surface_state": "currently_observed",
                                        "planner_projection": projected},
                               trust="observed", task_id=task_id)
@@ -741,12 +746,15 @@ class ReconnaissancePipeline:
             key = url.lower()
             existing = merged.get(key)
             if existing is None:
-                merged[key] = {**item, "url": url,
+                sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
+                merged[key] = {**item, "url": url, "sources": sorted(set(sources)),
                                "parameter_names": sorted(set(item.get("parameter_names") or []))}
             else:
                 existing["parameter_names"] = sorted(
                     set(existing.get("parameter_names") or []) |
                     set(item.get("parameter_names") or []))
+                sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
+                existing["sources"] = sorted(set(existing.get("sources") or []) | set(sources))
                 if existing.get("state") == "historical_only" and item.get("state") == "currently_observed":
                     existing["state"] = "currently_observed"
                     existing["source"] = item.get("source")
