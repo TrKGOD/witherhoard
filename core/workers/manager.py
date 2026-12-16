@@ -173,7 +173,7 @@ class WorkerManager:
                 raise ToolError("This tool does not accept stdin")
             if stdin_data is not None:
                 payload = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else bytes(stdin_data)
-                if len(payload) > 2_000_000 or b"\\x00" in payload:
+                if len(payload) > 2_000_000 or b"\x00" in payload:
                     raise ToolError("Tool stdin is invalid or exceeds the 2 MB limit")
                 stdin_data = payload
         except ToolError as exc:
