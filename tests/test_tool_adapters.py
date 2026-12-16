@@ -100,7 +100,11 @@ class CatalogHonestyTests(unittest.TestCase):
         self.assertTrue(self.registry.get("hakrawler").spec.accepts_stdin)
         self.assertTrue(self.registry.get("uro").spec.accepts_stdin)
         self.assertFalse(self.registry.get("httpx").spec.accepts_stdin)
-        self.assertTrue(all(tool.version_args for tool in self.registry.list()))
+        unsupported = {"assetfinder", "waybackurls", "hakrawler", "uro"}
+        self.assertTrue(all(tool.version_args for tool in self.registry.list()
+                            if tool.tool_id not in unsupported))
+        self.assertTrue(all(not self.registry.get(tool_id).version_args
+                            for tool_id in unsupported))
 
     def test_crawlers_have_explicit_bounds_and_scope(self):
         katana = self.registry.get("katana")
