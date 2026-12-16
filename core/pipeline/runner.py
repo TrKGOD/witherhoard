@@ -115,7 +115,7 @@ class AssessmentPipeline:
                 runner, self, config=config if isinstance(config, ReconConfig)
                 else ReconConfig(**(config or {})), audit=self.audit)
             report = recon.run(parsed.hostname, task_id=task_id, run_planner=False)
-            evidence_ref_set = set()
+            evidence_ref_set = set(report.get("evidence_refs") or [])
             for tool_result in report.get("tools", []):
                 evidence_ref_set.update(tool_result.get("evidence_refs") or [])
                 for run in tool_result.get("runs", []):
