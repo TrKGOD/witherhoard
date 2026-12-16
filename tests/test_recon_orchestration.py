@@ -115,6 +115,47 @@ class FakeAssessment:
 
 
 class ReconOrchestrationTests(unittest.TestCase):
+    def test_browser_forms_are_recorded_without_submission_and_sensitive_fields_are_filtered(self):
+        tools = FakeTools()
+        assessment = FakeAssessment()
+        bus = FakeBus()
+        pipeline = ReconnaissancePipeline(
+            tools, assessment, config=ReconConfig(passive_only=True), discovery_bus=bus)
+        graph = assessment.graph
+        graph.upsert_node("host", "api.example.com")
+        graph.upsert_node("service", "https://api.example.com")
+        form = {
+            "url": "https://api.example.com/login?token=secret",
+            "method": "POST",
+            "fields": [
+                {"name": "username", "type": "text", "required": True},
+                {"name": "password", "type": "password", "required": True},
+            ],
+            "hidden_field_names": ["csrf_token"],
+            "state_changing": True,
+            "destructive": False,
+            "auto_submit_allowed": False,
+            "evidence_refs": ["ev-form-1"],
+        }
+        result = pipeline._record_browser_form(
+            form, origin="https://api.example.com", task_id="task-form")
+
+        self.assertEqual(result["surface_state"], "form_observed")
+        self.assertEqual(result["parameter_names"], ["username"])
+        self.assertTrue(result["state_changing"])
+        self.assertFalse(result["auto_submit_allowed"])
+        self.assertEqual(tools.calls, [])
+        endpoint = next(node for node in graph.nodes_by_id.values()
+                        if node["node_type"] == "endpoint")
+        self.assertEqual(endpoint["attributes"]["surface_state"], "form_observed")
+        parameters = [node for node in graph.nodes_by_id.values()
+                      if node["node_type"] == "parameter"]
+        self.assertEqual(len(parameters), 1)
+        self.assertEqual(parameters[0]["attributes"]["location"], "form")
+        self.assertNotIn("password", str(graph.nodes_by_id))
+        self.assertNotIn("csrf_token", str(graph.nodes_by_id))
+        self.assertTrue(any(event.get("kind") == "parameter" for event in bus.events))
+
     def test_active_pipeline_projects_live_routes_and_keeps_scope_exclusions(self):
         class ActiveFakeTools(FakeTools):
             def run(self, capability, *, target, task_id, max_profile=None, stdin_data=None,
