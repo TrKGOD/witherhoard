@@ -220,6 +220,9 @@ class BrowserIntelligenceRunner:
             pages_visited += 1
 
             if page.error:
+                # A navigation may fail after the broker already served some resources.
+                # Keep those bounded, scope-checked observations and their evidence references.
+                self._ingest_network(page)
                 self._failures += 1
                 self.coverage.record_failure(template, str(page.error))
                 continue
