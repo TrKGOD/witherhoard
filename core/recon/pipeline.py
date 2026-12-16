@@ -389,6 +389,7 @@ class ReconnaissancePipeline:
                           "amass": {"timeout": 5}})
         report["tools"].append(sub_result)
         candidates = {root: set()}
+        candidate_evidence = {root: set()}
         for obs in sub_obs:
             if obs.get("observation_type") != "subdomain":
                 continue
@@ -401,9 +402,11 @@ class ReconnaissancePipeline:
                     reason = "outside_root_domain"
                     report["excluded_assets"].append({"host": host, "reason": reason})
                     self._record_external_asset(host, source=obs.get("tool_id") or "unknown",
-                                                reason=reason, task_id=task_id)
+                                                reason=reason, task_id=task_id,
+                                                evidence_refs=obs.get("evidence_refs") or [])
                 continue
             candidates.setdefault(host, set()).add(obs.get("tool_id") or "unknown")
+            candidate_evidence.setdefault(host, set()).update(obs.get("evidence_refs") or [])
         in_scope_assets = []
         host_ids = {}
         ordered_hosts = [root] + sorted(host for host in candidates if host != root)
@@ -412,11 +415,13 @@ class ReconnaissancePipeline:
             sources = candidates[host] or {"operator_scope"}
             if scope_reason:
                 self._record_asset(host, root, state="scope_excluded", sources=sources,
-                                   task_id=task_id, reason=scope_reason)
+                                   task_id=task_id, reason=scope_reason,
+                                   evidence_refs=sorted(candidate_evidence.get(host, set())))
                 report["excluded_assets"].append({"host": host, "reason": scope_reason})
                 continue
             host_ids[host] = self._record_asset(
-                host, root, state="discovered_unverified", sources=sources, task_id=task_id)
+                host, root, state="discovered_unverified", sources=sources, task_id=task_id,
+                evidence_refs=sorted(candidate_evidence.get(host, set())))
             in_scope_assets.append(host)
             report["assets"].append({"host": host, "state": "discovered_unverified",
                                      "sources": sorted(sources)})
@@ -462,17 +467,20 @@ class ReconnaissancePipeline:
                     reason = "historical_url_outside_root_domain"
                     report["excluded_urls"].append({"url": safe, "reason": reason})
                     self._record_excluded_url(safe, source=obs.get("tool_id") or "archive",
-                                              reason=reason, task_id=task_id)
+                                              reason=reason, task_id=task_id,
+                                              evidence_refs=obs.get("evidence_refs") or [])
                     continue
                 scope_reason = self._scope_reason(safe)
                 if scope_reason:
                     report["excluded_urls"].append({"url": safe, "reason": scope_reason})
                     self._record_excluded_url(safe, source=obs.get("tool_id") or "archive",
-                                              reason=scope_reason, task_id=task_id)
+                                              reason=scope_reason, task_id=task_id,
+                                              evidence_refs=obs.get("evidence_refs") or [])
                     continue
                 names = data.get("query_param_names") or []
                 historical.append({"url": safe, "parameter_names": names,
-                                   "source": obs.get("tool_id"), "state": "historical_only"})
+                                   "source": obs.get("tool_id"), "state": "historical_only",
+                                   "evidence_refs": obs.get("evidence_refs") or []})
         historical = self._dedupe_urls(historical)[:self.config.max_urls]
         report["historical_urls"] = historical
 
@@ -572,14 +580,15 @@ class ReconnaissancePipeline:
                                 reason = "browser_observation_out_of_scope"
                                 report["excluded_urls"].append({"url": candidate, "reason": reason})
                                 self._record_excluded_url(candidate, source="browser", reason=reason,
-                                                          task_id=task_id)
+                                                          task_id=task_id, evidence_refs=browser_evidence)
                                 continue
                             method = str(network_item.get("method") or "GET").upper()
                             names = [name for name in network_item.get("query_param_names", [])
                                      if isinstance(name, str) and not _SENSITIVE_NAMES.search(name)]
                             browser_live_items.append({"url": candidate, "parameter_names": sorted(set(names)),
                                                        "source": "browser", "state": "currently_observed",
-                                                       "method": method})
+                                                       "method": method,
+                                                       "evidence_refs": browser_evidence})
                             self._publish(kind="endpoint", key=f"{method} {candidate}",
                                           asset=candidate_host,
                                           payload={"url": candidate, "method": method,
@@ -606,16 +615,19 @@ class ReconnaissancePipeline:
                 reason = "crawler_url_outside_root_domain"
                 report["excluded_urls"].append({"url": safe, "reason": reason})
                 self._record_excluded_url(safe, source=obs.get("tool_id") or "crawler",
-                                          reason=reason, task_id=task_id)
+                                          reason=reason, task_id=task_id,
+                                          evidence_refs=obs.get("evidence_refs") or [])
                 continue
             scope_reason = self._scope_reason(safe)
             if scope_reason:
                 report["excluded_urls"].append({"url": safe, "reason": scope_reason})
                 self._record_excluded_url(safe, source=obs.get("tool_id") or "crawler",
-                                          reason=scope_reason, task_id=task_id)
+                                          reason=scope_reason, task_id=task_id,
+                                          evidence_refs=obs.get("evidence_refs") or [])
                 continue
             all_urls.append({"url": safe, "parameter_names": data.get("query_param_names") or [],
-                             "source": obs.get("tool_id"), "state": "currently_observed"})
+                             "source": obs.get("tool_id"), "state": "currently_observed",
+                             "evidence_refs": obs.get("evidence_refs") or []})
         all_urls = self._dedupe_urls(all_urls)[:self.config.max_urls]
         uro_input = "".join(item["url"] + "\n" for item in all_urls)
         normalized = []
