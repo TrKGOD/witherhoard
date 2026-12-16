@@ -347,7 +347,25 @@ class ReconnaissancePipeline:
             provenance=[{"source": "browser-form", "task_id": task_id,
                          "evidence_refs": list(evidence_refs)}],
             confidence=0.85)
+        host = parsed.hostname or ""
+        host_id = self.graph.node_id("host", host)
+        if self.graph.get_node_by_id(host_id) is None:
+            self.graph.upsert_node(
+                "host", host, attributes=self._seen_attributes("host", host, {
+                    "surface_state": "discovered_unverified"}), trust="inferred",
+                provenance=[{"source": "browser-form", "task_id": task_id,
+                             "evidence_refs": list(evidence_refs)}], confidence=0.5)
         service_id = self.graph.node_id("service", origin)
+        if self.graph.get_node_by_id(service_id) is None:
+            self.graph.upsert_node(
+                "service", origin, attributes=self._seen_attributes("service", origin, {
+                    "service_type": "http", "hostname": host, "scheme": parsed.scheme,
+                    "port": parsed.port, "surface_state": "discovered_unverified"}),
+                trust="inferred", provenance=[{"source": "browser-form", "task_id": task_id,
+                                               "evidence_refs": list(evidence_refs)}], confidence=0.5)
+            self.graph.upsert_edge(host_id, "HOSTS", service_id, trust="inferred",
+                                   provenance=[{"source": "browser-form", "task_id": task_id}],
+                                   evidence_refs=evidence_refs)
         self.graph.upsert_edge(service_id, "EXPOSES", endpoint_id, trust="observed",
                                provenance=[{"source": "browser-form", "task_id": task_id}],
                                evidence_refs=evidence_refs)
