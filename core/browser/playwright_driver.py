@@ -178,7 +178,14 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
             try:
                 navigation_response = page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
             except Exception as exc:
-                return PageObservation(url=url, error="navigation_error: " + type(exc).__name__)
+                # Preserve broker evidence captured before a later navigation/resource failure.
+                refs = tuple(sorted({
+                    str(ref) for item in captured for ref in item.get("evidence_refs", []) if ref
+                }))
+                return PageObservation(
+                    url=url, error="navigation_error: " + type(exc).__name__,
+                    network=tuple(captured), evidence_refs=refs,
+                )
             final_url = page.url
             for selector in self.challenge_selectors:
                 try:
@@ -190,9 +197,13 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
             hrefs = page.eval_on_selector_all(
                 "a[href]", "els => els.slice(0, 500).map(e => e.getAttribute('href'))") or []
             links = tuple(href for href in hrefs if href)
+            refs = tuple(sorted({
+                str(ref) for item in captured for ref in item.get("evidence_refs", []) if ref
+            }))
             return PageObservation(url=final_url,
                                    status=(navigation_response.status if navigation_response else None),
-                                   html=html, links=links, network=tuple(captured))
+                                   html=html, links=links, network=tuple(captured),
+                                   evidence_refs=refs)
         finally:
             context.close()
 
