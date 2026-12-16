@@ -76,7 +76,7 @@ def _safe_artifact_url(value: str) -> str:
     try:
         parsed = urlsplit(value)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            return value
+            return ""
         host = parsed.hostname.lower()
         if ":" in host and not host.startswith("["):
             host = "[" + host + "]"
