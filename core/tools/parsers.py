@@ -8,6 +8,7 @@ alert is never a confirmed finding (confirmation is the validation engine's job)
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit, urlunsplit
 
 
 def _jsonl(raw: str):
