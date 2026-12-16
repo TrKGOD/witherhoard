@@ -23,6 +23,7 @@ _CONCURRENCY = ToolParam("concurrency", type="int", min_value=1, max_value=4)
 _RATE_LIMIT = ToolParam("rate_limit", type="int", min_value=1, max_value=5)
 _TIMEOUT = ToolParam("timeout", type="int", min_value=1, max_value=60)
 _THREADS = ToolParam("threads", type="int", min_value=1, max_value=4)
+_SCOPE = ToolParam("scope", pattern=r"[\\^A-Za-z0-9.?:/()\\-]{1,300}")
 
 
 def _spec(tool_id, command, params=(), *, risk="medium", timeout=120,
@@ -76,8 +77,8 @@ CATALOG = [
     _tool("katana", name="Katana", category="enumeration", profile=SAFE,
           capabilities=("crawling", "route_discovery", "url_discovery"), parser="katana",
           command=("katana", "-silent", "-u", "{url}", "-d", "{depth}", "-c", "{concurrency}",
-                   "-rl", "{rate_limit}", "-jc"),
-          params=(_URL, _DEPTH, _CONCURRENCY, _RATE_LIMIT), risk="low", timeout=90,
+                   "-rl", "{rate_limit}", "-cs", "{scope}", "-jc"),
+          params=(_URL, _DEPTH, _CONCURRENCY, _RATE_LIMIT, _SCOPE), risk="low", timeout=90,
           description="Bounded route discovery; only explicitly scoped target URLs are supplied."),
     _tool("waymore", name="Waymore", category="enumeration", profile=PASSIVE,
           capabilities=("historical_url_discovery", "url_discovery"), parser="waymore",
@@ -95,7 +96,7 @@ CATALOG = [
           description="Historical URL collection from the Wayback Machine; domain is supplied on stdin."),
     _tool("hakrawler", name="Hakrawler", category="enumeration", profile=SAFE,
           capabilities=("crawling", "route_discovery", "url_discovery"), parser="hakrawler",
-          command=("hakrawler", "-d", "{depth}", "-json", "-t", "{threads}", "-timeout", "{timeout}"),
+          command=("hakrawler", "-d", "{depth}", "-json", "-t", "{threads}", "-timeout", "{timeout}", "-dr"),
           params=(_DEPTH, _THREADS, _TIMEOUT), risk="low", timeout=90, accepts_stdin=True,
           description="Bounded same-host crawling; input URL is supplied on stdin and subdomain expansion is disabled."),
     _tool("uro", name="URO", category="enumeration", profile=SAFE,
