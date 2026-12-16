@@ -13,15 +13,16 @@ class BenchmarkEvaluatorTests(unittest.TestCase):
         self.cases = self.root / "cases"
         self.cases.mkdir()
         self.predictions = self.root / "predictions.json"
-        self.write_case("positive", True, ["request", "owner"])
-        self.write_case("negative", False, ["authorization"])
+        self.write_case("positive", True, ["request", "owner"], "commerce-spa")
+        self.write_case("negative", False, ["authorization"], "tenant-api")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_case(self, case_id, expected, required):
+    def write_case(self, case_id, expected, required, application_profile=None):
         (self.cases / f"{case_id}.json").write_text(json.dumps({
-            "case_id": case_id, "kind": "synthetic", "expected_finding": expected,
+            "case_id": case_id, "kind": "synthetic", "application_profile": application_profile,
+            "expected_finding": expected,
             "required_evidence": required,
             "fixtures": {item: "synthetic fixture value" for item in required} if expected else {}
         }), encoding="utf-8")
@@ -38,6 +39,8 @@ class BenchmarkEvaluatorTests(unittest.TestCase):
         self.assertEqual((result["tp"], result["fp"], result["tn"], result["fn"]), (1, 1, 0, 0))
         self.assertEqual(result["evidence_completeness"], 0.5)
         self.assertEqual(result["precision"], 0.5)
+        self.assertEqual(result["per_application_profile"]["commerce-spa"]["tp"], 1)
+        self.assertEqual(result["per_application_profile"]["tenant-api"]["fp"], 1)
 
     def test_missing_prediction_fails_closed(self):
         self.write_predictions([])
