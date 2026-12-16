@@ -39,3 +39,7 @@ auto_selected, operator_approved)` returns `(allowed, reason)`:
 
 These profile checks are in addition to — not a replacement for — the engagement scope and
 broker enforcement, which still apply to every request.
+
+## Network-tool execution gate
+
+The profile decision is necessary but not sufficient for network-capable third-party adapters. CapabilityRunner additionally requires an active, authorized engagement, `tool-assisted-discovery`, exact target scope/EgressPolicy validation, an isolated worker, `tool_egress_controls_attested=true`, and `tool_request_budget_attested=true`. PASSIVE describes the tool's target interaction (public-source collection rather than target probing); it does not waive engagement, egress or request-budget controls for the external process. URO is local-only and does not require egress attestation.
