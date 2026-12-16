@@ -63,8 +63,8 @@ class ParserTests(unittest.TestCase):
 
     def test_httpx_response_headers_are_allowlisted_and_redacted(self):
         raw = ('{"url":"https://app.example.com","status_code":200,'
-               '"header":"Content-Type: application/json\\\\r\\\\nSet-Cookie: sid=private\\\\r\\\\n'
-               'Location: https://app.example.com/next?token=secret\\\\r\\\\n"}')
+               '"header":"Content-Type: application/json\r\nSet-Cookie: sid=private\r\n'
+               'Location: https://app.example.com/next?token=secret\r\n"}')
         headers = parse_httpx(raw)[0]["response_headers"]
         self.assertEqual(headers["content-type"], "application/json")
         self.assertEqual(headers["location"], "https://app.example.com/next")
