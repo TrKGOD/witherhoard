@@ -115,6 +115,79 @@ class FakeAssessment:
 
 
 class ReconOrchestrationTests(unittest.TestCase):
+    def test_active_pipeline_projects_live_routes_and_keeps_scope_exclusions(self):
+        class ActiveFakeTools(FakeTools):
+            def run(self, capability, *, target, task_id, max_profile=None, stdin_data=None,
+                    tool_options=None, tool_ids=None):
+                if capability not in {"dns_resolution", "http_probing", "route_discovery",
+                                       "url_normalization", "subdomain_discovery"}:
+                    return super().run(capability, target=target, task_id=task_id,
+                                       max_profile=max_profile, stdin_data=stdin_data,
+                                       tool_options=tool_options, tool_ids=tool_ids)
+                self.calls.append((capability, target))
+                self.next_id += 1
+                obs_id = "active-" + str(self.next_id)
+                if capability == "dns_resolution":
+                    observation = {"observation_type": "dns_record", "tool_id": "dnsx",
+                                   "data": {"host": target, "a_records": ["203.0.113.10"]},
+                                   "observation_id": obs_id}
+                    ran = ["dnsx"]
+                elif capability == "http_probing":
+                    observation = {"observation_type": "http_service", "tool_id": "httpx",
+                                   "data": {"url": target, "status": 200, "title": "App",
+                                            "technologies": ["nginx"], "content_type": "text/html",
+                                            "response_headers": {"server": "nginx"}},
+                                   "observation_id": obs_id}
+                    ran = ["httpx"]
+                elif capability == "route_discovery":
+                    host = target.split("://", 1)[-1]
+                    path = "/login?next=%2Fdashboard" if host.startswith("example.com") else "/api/v1/users?id=42"
+                    observation = {"observation_type": "route", "tool_id": "katana",
+                                   "data": {"url": target.rstrip("/") + path,
+                                            "query_param_names": ["next"] if "login" in path else ["id"]},
+                                   "observation_id": obs_id}
+                    ran = ["katana"]
+                elif capability == "url_normalization":
+                    observation = {"observation_type": "route", "tool_id": "uro",
+                                   "data": {"url": "https://example.com/login",
+                                            "query_param_names": ["next"]},
+                                   "observation_id": obs_id}
+                    ran = ["uro"]
+                else:
+                    observation = {"observation_type": "subdomain", "tool_id": "subfinder",
+                                   "data": {"host": "api.example.com"},
+                                   "observation_id": obs_id}
+                    ran = ["subfinder"]
+                self.observations.items.append(observation)
+                return {"capability": capability, "target": target, "ran": ran,
+                        "refused": None,
+                        "runs": [{"tool_id": ran[0], "observation_ids": [obs_id], "detail": {}}]}
+
+        tools = ActiveFakeTools()
+        assessment = FakeAssessment()
+        bus = FakeBus()
+        config = ReconConfig(
+            passive_only=False,
+            enabled_tools=("subfinder", "dnsx", "httpx", "katana", "uro"),
+            historical_url_collection=False,
+            javascript_crawling=False,
+        )
+        report = ReconnaissancePipeline(
+            tools, assessment, config=config, discovery_bus=bus).run(
+                "example.com", task_id="task-active")
+
+        self.assertEqual(report["status"], "completed")
+        self.assertGreaterEqual(len(report["services"]), 2)
+        self.assertGreaterEqual(len(report["live_urls"]), 1)
+        self.assertTrue(any("api/v1/users" in item["url"] for item in report["live_urls"]))
+        self.assertTrue(any(item["category"] == "api_surface"
+                            for item in report["endpoint_leads"]))
+        self.assertTrue(assessment.observed)
+        self.assertTrue(any(edge[1] == "EXPOSES" for edge in assessment.graph.edges))
+        self.assertTrue(any(event.get("kind") == "endpoint" for event in bus.events))
+        self.assertFalse(any("outside.example.net" in target for _, target in tools.calls))
+        self.assertFalse(report["security_invariants"]["out_of_scope_assets_contacted"])
+
     def test_passive_pipeline_keeps_archive_urls_historical_and_records_exclusions(self):
         tools = FakeTools()
         assessment = FakeAssessment()
