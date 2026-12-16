@@ -180,7 +180,7 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
             except Exception as exc:
                 # Preserve broker evidence captured before a later navigation/resource failure.
                 refs = tuple(sorted({
-                    str(ref) for item in captured for ref in item.get("evidence_refs", []) if ref
+                    str(ref) for item in captured for ref in (item.get("evidence_refs") or ()) if ref
                 }))
                 return PageObservation(
                     url=url, error="navigation_error: " + type(exc).__name__,
@@ -198,7 +198,7 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
                 "a[href]", "els => els.slice(0, 500).map(e => e.getAttribute('href'))") or []
             links = tuple(href for href in hrefs if href)
             refs = tuple(sorted({
-                str(ref) for item in captured for ref in item.get("evidence_refs", []) if ref
+                str(ref) for item in captured for ref in (item.get("evidence_refs") or ()) if ref
             }))
             return PageObservation(url=final_url,
                                    status=(navigation_response.status if navigation_response else None),
