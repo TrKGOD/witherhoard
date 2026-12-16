@@ -120,10 +120,10 @@ class AssessmentPipeline:
         try:
             self.workflow.accept_handoff(task_id, {
                 "task_id": task_id, "engagement_id": self.engagement_id, "agent": "recon-agent",
-                "status": "completed" if report.get("status") == "completed" else "blocked",
+                "status": "completed" if report.get("pages_fetched", 0) > 0 else "blocked",
                 "scope_subset": subset, "summary": f"Mapped {projected['endpoints']} endpoint(s).",
                 "observations": [], "hypotheses": [], "evidence_refs": list(report.get("evidence_refs", [])),
-                "limitations": ["Static, same-origin GET/OPTIONS discovery only."]})
+                "limitations": ["Static, same-origin GET/OPTIONS discovery only."] + (["Discovery was partial; inspect blocked_requests and observations."] if report.get("status") == "partial" else [])})
         except Exception as exc:  # noqa: BLE001 - the task must not stay 'running'; the reason is recorded
             self.audit("pipeline.discovery_handoff_rejected", {"task_id": task_id, "reason": str(exc)[:200]})
             self.workflow.store.update_task(task_id, "failed", {"handoff_error": str(exc)[:200]})
