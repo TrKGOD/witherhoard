@@ -52,6 +52,7 @@ from core.tools.observations import ObservationStore, normalize_tool_result
 from core.tools.profiles import PASSIVE, ProfilePolicy
 from core.tools.selection import CapabilityRequest, ToolSelector
 from core.workers.manager import WorkerError, WorkerManager
+from core.workers.tools import ToolSpec
 
 #: The engagement test class that authorizes running a catalogued tool at all. A separate class
 #: from `http-read-only` on purpose: approving brokered read-only HTTP is a different decision
@@ -317,6 +318,61 @@ class CapabilityRunner:
         return {"evidence": {"evidence_id": stored["evidence_id"],
                              "sha256": stored["sha256"],
                              "size_bytes": stored["size_bytes"]}}
+
+    def detect_version(self, tool_id: str, *, task_id: str) -> dict:
+        """Probe a binary's version inside the same worker image used for its execution.
+
+        The probe is a fixed argv suffix from the catalog, has no network, and never invokes a
+        shell. Tools without a reliable version flag report that limitation instead of a guess.
+        """
+        definition = self.registry.get(tool_id)
+        refusal = self._engagement_gate()
+        if refusal is not None:
+            return {"tool_id": tool_id, "status": "blocked", "reason": refusal}
+        if not definition.version_args:
+            return {"tool_id": tool_id, "status": "version_probe_unsupported"}
+        environment = self.environments.for_tool(definition)
+        presence = environment.locate(definition.binary or tool_id)
+        if presence.state != "present":
+            return {"tool_id": tool_id, "status": "requires_operator_configuration",
+                    "presence": presence.state, "detail": presence.detail}
+        manager = worker = None
+        probe_id = "version-" + definition.tool_id
+        try:
+            manager = self._manager(definition)
+            manager.registry.unregister(probe_id)
+            manager.registry.register(ToolSpec(
+                probe_id, probe_id, "catalog-version-probe", "fixed no-network version query",
+                command=(definition.binary or tool_id, *definition.version_args),
+                network="none", timeout_seconds=10, max_output_bytes=4096))
+            worker = manager.provision(self.engagement_id, task_id)
+            result = manager.execute(
+                worker, probe_id, {}, allowed_tools=[probe_id],
+                execution_profile=definition.execution_profile)
+            output = str(result.get("output") or "")[:4096]
+            match = re.search(
+                r"(?i)(?:version\\s*)?v?([0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:[-+][a-z0-9.-]+)?)",
+                output)
+            if match:
+                detected = match.group(1)
+                self.registry.update(tool_id, version=detected)
+                status = "detected"
+            else:
+                detected, status = None, "version_unreported"
+            return {"tool_id": tool_id, "status": status, "version": detected,
+                    "exit_status": result.get("exit_status"), "output": output}
+        except (WorkerError, OSError, RuntimeError) as exc:
+            return {"tool_id": tool_id, "status": "requires_operator_configuration",
+                    "detail": redact(str(exc))[:200]}
+        finally:
+            if manager is not None:
+                manager.registry.unregister(probe_id)
+                if worker is not None:
+                    try:
+                        manager.teardown(worker)
+                    except Exception as exc:
+                        self.audit("tools.version_probe_teardown_failed",
+                                   {"tool_id": tool_id, "error": redact(str(exc))[:160]})
 
     def run(self, capability: str, *, target: str, task_id: str, vulnerability_class=None,
             max_profile=None, wordlist: str | None = None, operator_approved: bool = False,
