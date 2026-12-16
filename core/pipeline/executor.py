@@ -780,7 +780,8 @@ class PipelineExecutor:
         self._close_task(task_id, subset, ok=True, evidence_refs=refs,
                          summary=f"{strategy.title} probe validated as {record.disposition}.")
         self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
-                                                    "disposition": record.disposition, "task_id": task_id})
+                                                    "disposition": record.disposition, "task_id": task_id,
+                                                    "task_ids": task_ids})
         return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": refs,
                 "validation_record_id": record.record_id, "evidence_requests": record.evidence_requests,
                 "execution_id": result.get("execution_id"),
@@ -835,51 +836,97 @@ class PipelineExecutor:
         nonce = uuid.uuid4().hex[:10]
         first = self._manifest(f"pl-{nonce}-a", plan, plan["first_identity"], hid)
         second = self._manifest(f"pl-{nonce}-b", plan, plan["second_identity"], hid)
+        paired_session_mode = bool(self.auth_sessions.get(plan["first_identity"]) or
+                                   self.auth_sessions.get(plan["second_identity"]))
+        task_ids = []
+        second_task_id = None
         try:
             pinned = [self._pin(first), self._pin(second)]
-            created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
-                "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
-                "objective": f"Compare access to {plan['url']} between two approved identities",
-                "completion_criteria": ["Both requests executed through the broker with evidence"],
-                "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
-                "active_testing": True, "request_files": pinned,
-                **self._auth_task_fields(plan.get("identity"))}]})
-            task_id = created[0]["task_id"]
-            self.workflow.start_task(task_id, model="deterministic-pipeline")
-            # Link the hypothesis to its task *before* anything is sent: if this process dies mid-way,
-            # recovery can still find the executions that may already have reached the target.
-            HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
+            if paired_session_mode:
+                task_specs = []
+                for suffix, identity, request_file in (
+                        ("a", plan["first_identity"], pinned[0]),
+                        ("b", plan["second_identity"], pinned[1])):
+                    task_specs.append({
+                        "task_key": f"pipeline-{hid[4:16]}-{nonce}-{suffix}", "agent": self.AGENT,
+                        "objective": f"Compare access to {plan['url']} as an approved test identity",
+                        "completion_criteria": ["One read-only broker request completed with evidence"],
+                        "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
+                        "active_testing": True, "request_files": [request_file],
+                        **self._auth_task_fields(identity)})
+            else:
+                task_specs = [{
+                    "task_key": f"pipeline-{hid[4:16]}-{nonce}", "agent": self.AGENT,
+                    "objective": f"Compare access to {plan['url']} between two approved identities",
+                    "completion_criteria": ["Both requests executed through the broker with evidence"],
+                    "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
+                    "active_testing": True, "request_files": pinned,
+                }]
+            created = self.workflow.create_plan(self.engagement_id, {"tasks": task_specs})
+            task_ids = [item["task_id"] for item in created]
+            if len(task_ids) != len(task_specs):
+                raise WorkflowError("Workflow did not create every comparison task")
+            task_id = task_ids[0]
+            second_task_id = task_ids[1] if paired_session_mode else None
+            for current_task_id in task_ids:
+                self.workflow.start_task(current_task_id, model="deterministic-pipeline")
+            # Link every task before sending either request so crash recovery can find both sides.
+            execution_link = ("tasks:" + ",".join(task_ids)) if paired_session_mode else ("task:" + task_id)
+            HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, execution_link)
         except (WorkflowError, ActiveExecutionError, OSError) as exc:
-            return self._inconclusive("plan_refused", [evidence_request(
+            for current_task_id in task_ids:
+                self._close_task(current_task_id, subset, ok=False, evidence_refs=[],
+                                 summary="Comparison plan was refused before execution.")
+            result = self._inconclusive("plan_refused", [evidence_request(
                 "plan_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))])
+            if task_ids:
+                result["task_ids"] = task_ids
+            return result
 
         try:
             if strategy.category == "idor_bola":
                 outcome = execute_object_access_comparison(
                     self.http, self.engagement_id, task_id, pinned[0]["path"], pinned[1]["path"],
                     owner_identity=plan["first_identity"], other_identity=plan["second_identity"],
-                    object_reference=plan["object_reference"])
+                    object_reference=plan["object_reference"], second_task_id=second_task_id)
                 first_result, second_result = outcome.get("owner_response"), outcome.get("other_response")
             else:
                 outcome = execute_readonly_pair(
                     self.http, self.engagement_id, task_id, pinned[0]["path"], pinned[1]["path"],
                     identity_mode="two_identities", first_label=plan["first_identity"],
-                    second_label=plan["second_identity"])
+                    second_label=plan["second_identity"], second_task_id=second_task_id)
                 first_result, second_result = outcome.get("first_response"), outcome.get("second_response")
         except ActiveExecutionError as exc:
-            self._close_task(task_id, subset, ok=False, evidence_refs=[], summary="Execution was refused: " + redact(str(exc))[:160])
-            return self._inconclusive("execution_refused", [evidence_request(
-                "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))], task_id=task_id)
+            for current_task_id in task_ids:
+                self._close_task(current_task_id, subset, ok=False, evidence_refs=[],
+                                 summary="Execution was refused: " + redact(str(exc))[:160])
+            result = self._inconclusive("execution_refused", [evidence_request(
+                "execution_refused", redact(str(exc))[:200], failure_class=classify_exception(exc))],
+                task_id=task_id)
+            if task_ids:
+                result["task_ids"] = task_ids
+            return result
 
         all_refs = [ref for result in (first_result, second_result) if result for ref in result.get("evidence_refs", [])]
         if outcome.get("status") != "comparison_completed" or not first_result or not second_result:
-            self._close_task(task_id, subset, ok=False, evidence_refs=all_refs,
-                             summary="Only part of the comparison completed.")
-            return self._inconclusive("partial_execution", [evidence_request(
+            if paired_session_mode:
+                self._close_task(task_ids[0], subset, ok=bool(first_result),
+                                 evidence_refs=list((first_result or {}).get("evidence_refs") or []),
+                                 summary="First identity request completed; pair is partial.")
+                self._close_task(task_ids[1], subset, ok=bool(second_result),
+                                 evidence_refs=list((second_result or {}).get("evidence_refs") or []),
+                                 summary="Second identity request did not complete; pair is partial.")
+            else:
+                self._close_task(task_id, subset, ok=False, evidence_refs=all_refs,
+                                 summary="Only part of the comparison completed.")
+            result = self._inconclusive("partial_execution", [evidence_request(
                 "reconcile_partial_execution", "one request of the pair did not complete; the execution ledger "
                 "shows its state and an operator must decide whether to re-plan", task_id=task_id)],
                 evidence_refs=all_refs, execution_id=(first_result or {}).get("execution_id"), task_id=task_id,
                 executed=True)
+            if task_ids:
+                result["task_ids"] = task_ids
+            return result
 
         # The broker vaults the request as refs[0] and the response as refs[1]. Both go to the
         # resolver: the response says what came back, and only the request says which identity
@@ -903,24 +950,30 @@ class PipelineExecutor:
         try:
             record = self.engine.validate(request)
         except ValidationError as exc:
-            self._close_task(task_id, subset, ok=False, evidence_refs=all_refs, summary="Validation could not run.")
-            return self._inconclusive("validation_error", [evidence_request(
+            for current_task_id in task_ids:
+                self._close_task(current_task_id, subset, ok=False, evidence_refs=all_refs,
+                                 summary="Validation could not run.")
+            result = self._inconclusive("validation_error", [evidence_request(
                 "reproduce_evidence", redact(str(exc))[:200])], evidence_refs=all_refs,
                 execution_id=second_result.get("execution_id"), task_id=task_id, executed=True)
+            result["task_ids"] = task_ids
+            return result
 
         finding_id = finding_status = None
         if record.disposition == SUPPORTED:
             finding_id, finding_status = self._confirm(hypothesis, strategy, plan, record, request, all_refs)
         self._project(plan, first_result, second_result)
-        self._close_task(task_id, subset, ok=True, evidence_refs=all_refs,
-                         summary=f"Comparison validated as {record.disposition}.")
+        for current_task_id in task_ids:
+            self._close_task(current_task_id, subset, ok=True, evidence_refs=all_refs,
+                             summary=f"Comparison validated as {record.disposition}.")
         self.audit("pipeline.hypothesis_executed", {"hypothesis_id": hid, "tool_id": tool["tool_id"],
                                                     "disposition": record.disposition, "task_id": task_id})
         return {"disposition": record.disposition, "reason": record.explanation, "evidence_refs": all_refs,
                 "validation_record_id": record.record_id, "evidence_requests": record.evidence_requests,
                 "execution_id": second_result.get("execution_id"),
                 "execution_ids": [first_result.get("execution_id"), second_result.get("execution_id")],
-                "task_id": task_id, "tool_id": tool["tool_id"], "finding_id": finding_id,
+                "task_id": task_id, "task_ids": task_ids,
+                "tool_id": tool["tool_id"], "finding_id": finding_id,
                 "finding_status": finding_status}
 
     def _execute_sqli(self, hypothesis, strategy, tool, plan) -> dict:
