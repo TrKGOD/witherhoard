@@ -47,13 +47,14 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
                   location: str = "query", trust: str = "observed"):
         if not isinstance(name, str) or not name or _is_sensitive_name(name):
             return
+        method = str(method or "GET").upper()
         location = str(location or "query").lower()
         if location == "formdata":
             location = "form"
         if location not in {"query", "path", "header", "cookie", "body", "form"}:
             location = "other"
         suffix = "?" if location == "query" else f"#{location}:"
-        key = f"{method.upper()} {origin}{template}{suffix}{name}"
+        key = f"{method} {origin}{template}{suffix}{name}"
         param = graph.upsert_node("parameter", key, label=name, trust=trust,
                                   provenance=[{"source": "discovery"}], confidence=0.5)
         graph.upsert_edge(node_id, "ACCEPTS", param, trust=trust,
