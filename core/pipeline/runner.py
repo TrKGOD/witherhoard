@@ -130,6 +130,7 @@ class AssessmentPipeline:
         """Explore a SPA with Playwright while routing every HTTP request through the broker."""
         from core.active_executor import ActiveExecutionError, _is_sensitive_name
         from core.browser import BrowserBudget, BrowserIntelligenceRunner, ChallengeRequired, OriginScope
+        from core.browser.scope import _origin as canonical_browser_origin
         from core.browser.playwright_driver import PlaywrightBrowserDriver
         from scripts.active_surface import _request
         parsed = urlsplit(url)
@@ -162,7 +163,7 @@ class AssessmentPipeline:
             "SELECT scope_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
         ).fetchone()
         # Browser navigation is deliberately narrower than the engagement/task scope: one exact origin.
-        browser_scope = OriginScope(json.loads(scope_row["scope_json"]), [origin])
+        browser_scope = OriginScope(json.loads(scope_row["scope_json"]), [canonical_browser_origin(url)])
 
         def broker_fetch(target: str, method: str) -> dict:
             if method not in {"GET", "OPTIONS"}:
@@ -210,7 +211,7 @@ class AssessmentPipeline:
             "observed_endpoints": sorted({origin + item["template"] for item in report.get("routes", [])}),
             "inferred_javascript_endpoints": [],
             "api_operations": [
-                {"url": item["origin"] + item["path_template"], "method": item["method"],
+                {"url": origin + item["path_template"], "method": item["method"],
                  "parameters": [{"name": name, "in": "query"} for name in item.get("query_param_names", [])]}
                 for item in network_endpoints
             ],
@@ -220,7 +221,7 @@ class AssessmentPipeline:
                 for item in network_endpoints if item.get("query_param_names")
             ],
             "observations": [
-                {"type": "form-observed", "url": form["origin"] + form["action_template"],
+                {"type": "form-observed", "url": origin + form["action_template"],
                  "method": form["method"],
                  "parameter_names": [field.get("name") for field in form.get("fields", [])
                                      if field.get("name") and not _is_sensitive_name(str(field.get("name")))]}
