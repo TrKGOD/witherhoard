@@ -152,6 +152,35 @@ class SyntheticEndToEndTests(unittest.TestCase):
             pass
         self.tmp.cleanup()
 
+    def test_adapter_stdin_is_opt_in_and_bounded(self):
+        definition = ToolDefinition(
+            tool_id="synth-stdin", name="synthetic stdin", category="recon", version="x",
+            spec=ToolSpec("synth-stdin", "x", "x", "stdin",
+                          command=(PY, "-c", "import sys; print(sys.stdin.read(), end='')"),
+                          timeout_seconds=15, max_output_bytes=100000, accepts_stdin=True),
+            capabilities=("url_normalization",), execution_profile=SAFE, binary=None,
+            parser="passthrough", status="lab_tested")
+        result = adapter_for(definition).execute(
+            self.wm, self.worker, definition, {}, allowed_tools=["synth-stdin"],
+            policy=ProfilePolicy({"execution_enabled": True, "authorization_verified": True}),
+            stdin_data="example.test\\n")
+        self.assertEqual(result.exit_status, 0)
+        self.assertIn("example.test", result.observations[0]["text"])
+
+    def test_adapter_rejects_stdin_without_explicit_contract(self):
+        definition = ToolDefinition(
+            tool_id="synth-no-stdin", name="synthetic no stdin", category="recon", version="x",
+            spec=ToolSpec("synth-no-stdin", "x", "x", "no stdin",
+                          command=(PY, "-c", "print('no stdin')"),
+                          timeout_seconds=15, max_output_bytes=100000),
+            capabilities=("url_normalization",), execution_profile=SAFE, binary=None,
+            parser="passthrough", status="lab_tested")
+        with self.assertRaises(ToolError):
+            adapter_for(definition).execute(
+                self.wm, self.worker, definition, {}, allowed_tools=["synth-no-stdin"],
+                policy=ProfilePolicy({"execution_enabled": True, "authorization_verified": True}),
+                stdin_data="example.test\\n")
+
     def test_adapter_runs_through_broker_with_real_parser(self):
         # A synthetic stand-in emits real httpx JSONL; the real parse_httpx handles it.
         program = ("import json; print(json.dumps({'url':'https://api.app.local',"
