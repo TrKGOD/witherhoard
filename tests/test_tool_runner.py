@@ -453,8 +453,8 @@ class ContainerizedRunTests(RunnerBase):
         image_at = next(i for i, token in enumerate(argv) if token.startswith("witherhoard/tool@"))
         self.assertEqual(argv[image_at + 1:],
                          ["httpx", "-json", "-silent", "-u", "http://127.0.0.1", "-sc", "-cl",
-                          "-title", "-server", "-td", "-location", "-ip", "-rt", "-tls-grab",
-                          "-timeout", "5", "-retries", "1", "-rl", "2"])
+                          "-title", "-server", "-td", "-location", "-ip", "-rt", "-ct", "-irr",
+                          "-tls-grab", "-threads", "2", "-timeout", "5", "-retries", "1", "-rl", "2"])
 
     # -- what the container path must still refuse -----------------------------------------
     def test_a_plain_bridge_network_is_never_used_as_a_substitute(self):
