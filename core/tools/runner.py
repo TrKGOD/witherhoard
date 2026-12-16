@@ -252,6 +252,26 @@ class CapabilityRunner:
                 return "tool_request_budget_not_attested"
         return None
 
+    def _scope_asset_gate(self, target: str) -> str | None:
+        """Check engagement asset membership without DNS or any network activity."""
+        text = str(target or "").strip()
+        if not text:
+            return "no_target_given"
+        parsed = urlsplit(text if "://" in text else "//" + text)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return "target_has_no_host"
+        assets = sorted(_scope_assets(self.scope))
+        if not assets:
+            return "engagement_declares_no_assets"
+        for asset in assets:
+            if "://" in asset:
+                if "://" in text and _application_match(text, [asset]):
+                    return None
+            elif _host_matches(host, asset) or asset == host:
+                return None
+        return "target_outside_engagement_assets"
+
     def _scope_gate(self, target: str) -> str | None:
         """Why ``target`` is not a legal destination for a tool, or None.
 
@@ -471,12 +491,12 @@ class CapabilityRunner:
             return {"capability": capability, "target": target, "ran": [], "refused": refusal,
                     "runs": [], "note": "No tool was attempted: the engagement does not "
                                         "authorize tool execution."}
-        scope_refusal = self._scope_gate(target)
+        scope_refusal = self._scope_asset_gate(target)
         if scope_refusal is not None:
             self.audit("tools.run_refused", {"reason": scope_refusal, "capability": capability})
             return {"capability": capability, "target": target, "ran": [],
                     "refused": scope_refusal, "runs": [],
-                    "note": "No tool was attempted: the target is not an authorized destination."}
+                    "note": "No tool was attempted: the target is not an authorized engagement asset."}
 
         selection = self.selector.select(CapabilityRequest(
             capability=capability, vulnerability_class=vulnerability_class,
@@ -490,6 +510,28 @@ class CapabilityRunner:
                 for item in disabled)
             selection["selected"] = [
                 item for item in selection["selected"] if item["tool_id"] in enabled]
+        network_selected = [
+            self.registry.get(item["tool_id"]) for item in selection["selected"]
+            if self._touches_network(self.registry.get(item["tool_id"]))
+        ]
+        if network_selected and self.rules.get(REQUEST_BUDGET_ATTESTATION) is not True:
+            rejected = [{"tool_id": definition.tool_id,
+                         "reason": "tool_request_budget_not_attested"}
+                        for definition in network_selected]
+            self.audit("tools.run_refused", {"reason": "tool_request_budget_not_attested",
+                                              "capability": capability})
+            return {"capability": capability, "target": target, "ran": [],
+                    "refused": "tool_request_budget_not_attested", "runs": [],
+                    "rejected": rejected,
+                    "note": "No network tool was attempted: per-engagement request-budget enforcement is not attested."}
+        if network_selected:
+            network_scope_refusal = self._scope_gate(target)
+            if network_scope_refusal is not None:
+                self.audit("tools.run_refused", {"reason": network_scope_refusal,
+                                                  "capability": capability})
+                return {"capability": capability, "target": target, "ran": [],
+                        "refused": network_scope_refusal, "runs": [],
+                        "note": "No network tool was attempted: target or destination failed scope policy."}
         runs = []
         for chosen in selection["selected"]:
             definition = self.registry.get(chosen["tool_id"])
