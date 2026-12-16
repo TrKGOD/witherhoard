@@ -137,6 +137,7 @@ def _sanitize_artifact_text(raw: bytes) -> bytes:
 
 
 TOOL_EXECUTION_CLASS = "tool-assisted-discovery"
+REQUEST_BUDGET_ATTESTATION = "tool_request_budget_attested"
 
 #: The rules key by which an operator attests that worker egress is actually contained on this
 #: host -- the nftables ruleset from `core.netpolicy.render_egress_firewall`, or an equivalent.
@@ -233,7 +234,7 @@ class CapabilityRunner:
     #: which machine has to hold its binary. Kept as a method so the gate reads as one.
     _touches_network = staticmethod(touches_network)
 
-    def _engagement_gate(self) -> str | None:
+    def _engagement_gate(self, definition=None) -> str | None:
         """Why no tool may run for this engagement at all, or None.
 
         Checked once, up front, and reported once. The same condition was previously discovered
@@ -246,6 +247,9 @@ class CapabilityRunner:
             return "engagement_authorization_not_verified"
         if TOOL_EXECUTION_CLASS not in set(self.rules.get("allowed_test_classes", [])):
             return "tool_execution_not_an_allowed_test_class:" + TOOL_EXECUTION_CLASS
+        if definition is not None and self._touches_network(definition):
+            if self.rules.get(REQUEST_BUDGET_ATTESTATION) is not True:
+                return "tool_request_budget_not_attested"
         return None
 
     def _scope_gate(self, target: str) -> str | None:
