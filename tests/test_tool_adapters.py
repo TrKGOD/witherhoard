@@ -163,7 +163,7 @@ class SyntheticEndToEndTests(unittest.TestCase):
         result = adapter_for(definition).execute(
             self.wm, self.worker, definition, {}, allowed_tools=["synth-stdin"],
             policy=ProfilePolicy({"execution_enabled": True, "authorization_verified": True}),
-            stdin_data="example.test\\n")
+            stdin_data="example.test\n")
         self.assertEqual(result.exit_status, 0)
         self.assertIn("example.test", result.observations[0]["text"])
 
@@ -179,7 +179,7 @@ class SyntheticEndToEndTests(unittest.TestCase):
             adapter_for(definition).execute(
                 self.wm, self.worker, definition, {}, allowed_tools=["synth-no-stdin"],
                 policy=ProfilePolicy({"execution_enabled": True, "authorization_verified": True}),
-                stdin_data="example.test\\n")
+                stdin_data="example.test\n")
 
     def test_adapter_runs_through_broker_with_real_parser(self):
         # A synthetic stand-in emits real httpx JSONL; the real parse_httpx handles it.
