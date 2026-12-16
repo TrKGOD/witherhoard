@@ -95,7 +95,7 @@ def execute_object_access_comparison(
 
     owner_manifest = _load_manifest(executor, owner_request_file)
     other_manifest = _load_manifest(executor, other_request_file)
-    _validate_pair(owner_manifest, other_manifest)
+    _validate_pair(owner_manifest, other_manifest, session_ids=session_ids)
 
     # execute_request_file enforces task state, engagement approval, scope,
     # pinned SHA-256 manifests, rate limits, request uniqueness and evidence.
