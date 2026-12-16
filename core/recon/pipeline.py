@@ -600,6 +600,7 @@ class ReconnaissancePipeline:
         http_observations = []
         reachable = []
         browser_live_items = []
+        browser_forms_by_origin = {}
         if not self.config.passive_only:
             for host in in_scope_assets:
                 probe_target = "https://" + host
@@ -676,6 +677,30 @@ class ReconnaissancePipeline:
                                                 "ran": True, "task_id": browser_result.get("task_id")})
                         browser_report = browser_result.get("report") or {}
                         browser_evidence = browser_report.get("evidence_refs") or []
+                        for form in browser_report.get("forms", []):
+                            if not isinstance(form, dict):
+                                continue
+                            form_origin = str(form.get("origin") or "").rstrip("/")
+                            action_template = str(form.get("action_template") or "/")
+                            candidate = form_origin + (action_template if action_template.startswith("/")
+                                                       else "/" + action_template)
+                            safe_form_url = _safe_url(candidate)
+                            if not safe_form_url:
+                                continue
+                            form_host = (urlsplit(safe_form_url).hostname or "").lower()
+                            reason = ("browser_form_outside_root_domain" if not _in_domain(form_host, root)
+                                      else self._scope_reason(safe_form_url))
+                            if reason:
+                                report["excluded_urls"].append({"url": safe_form_url, "reason": reason})
+                                self._record_excluded_url(
+                                    safe_form_url, source="browser-form", reason=reason, task_id=task_id,
+                                    evidence_refs=browser_evidence)
+                                continue
+                            parsed_form = urlsplit(safe_form_url)
+                            canonical_origin = f"{parsed_form.scheme}://{parsed_form.netloc}"
+                            browser_forms_by_origin.setdefault(canonical_origin, []).append({
+                                **form, "url": safe_form_url, "evidence_refs": browser_evidence,
+                            })
                         for network_item in browser_report.get("network_endpoints", []):
                             if not isinstance(network_item, dict):
                                 continue
@@ -795,6 +820,8 @@ class ReconnaissancePipeline:
             parsed = urlsplit(item["url"])
             origin = f"{parsed.scheme}://{parsed.netloc}"
             grouped.setdefault(origin, []).append(item)
+        for form_origin in browser_forms_by_origin:
+            grouped.setdefault(form_origin, [])
         for origin, items in grouped.items():
             urls = [item["url"] for item in items]
             get_urls = [item["url"] for item in items if (item.get("method") or "GET") == "GET"]
@@ -814,9 +841,28 @@ class ReconnaissancePipeline:
                 "inferred_javascript_endpoints": [],
                 "endpoint_parameters": endpoint_parameters,
                 "api_operations": api_operations,
-                "observations": [],
+                "observations": [
+                    {"type": "form-observed", "url": form["url"],
+                     "method": form.get("method") or "GET",
+                     "parameter_names": _safe_parameter_names(
+                         [field.get("name") for field in (form.get("fields") or []) if isinstance(field, dict)]
+                         + list(form.get("hidden_field_names") or [])),
+                     "state_changing": bool(form.get("state_changing")),
+                     "destructive": bool(form.get("destructive")),
+                     "auto_submit_allowed": bool(form.get("auto_submit_allowed"))}
+                    for form in browser_forms_by_origin.get(origin, [])
+                ],
             }, origin=origin)
             report["endpoints"].extend(urls)
+            for form in browser_forms_by_origin.get(origin, []):
+                form_record = self._record_browser_form(form, origin=origin, task_id=task_id)
+                if form_record:
+                    report["form_endpoints"].append(form_record)
+                    lead = classify_endpoint(form_record["url"], form_record["parameter_names"])
+                    report["endpoint_leads"].append({
+                        **lead, "sources": ["browser-form"],
+                        "surface_state": form_record["surface_state"],
+                    })
             for item in items:
                 parsed_item = urlsplit(item["url"])
                 method = item.get("method") or "GET"
@@ -874,6 +920,8 @@ class ReconnaissancePipeline:
                          for ref in (observation.get("evidence_refs") or []) if ref}
         evidence_refs.update(ref for item in normalized
                              for ref in (item.get("evidence_refs") or []) if ref)
+        evidence_refs.update(ref for forms in browser_forms_by_origin.values() for form in forms
+                             for ref in (form.get("evidence_refs") or []) if ref)
         report["evidence_refs"] = sorted(evidence_refs)
         report["endpoints"] = sorted(set(report["endpoints"]))
         report["endpoint_leads"] = self._dedupe_leads(report["endpoint_leads"])
@@ -887,7 +935,7 @@ class ReconnaissancePipeline:
         else:
             report["status"] = "no_tools_selected"
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        report["planner_input_ready"] = bool(report["endpoints"])
+        report["planner_input_ready"] = bool(report["endpoints"] or report["form_endpoints"])
         report["security_invariants"] = {
             "out_of_scope_assets_contacted": False,
             "historical_urls_marked_live": False,
