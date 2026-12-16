@@ -37,7 +37,7 @@ def _tool(tool_id, *, name, category, profile, capabilities, parser, command, pa
                    network=network, accepts_stdin=accepts_stdin),
         capabilities=tuple(capabilities), vulnerability_classes=tuple(vulnerability_classes),
         execution_profile=profile, state_changing=state_changing, risk=risk,
-        network="egress_allowlist", binary=tool_id, adapter="brokered-command", parser=parser,
+        network=network, binary=tool_id, adapter="brokered-command", parser=parser,
         status="adapter_implemented", description=description)
 
 
