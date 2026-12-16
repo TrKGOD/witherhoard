@@ -126,6 +126,13 @@ _SAFE_RESPONSE_HEADERS = frozenset({
 
 
 def _safe_response_headers(value) -> dict:
+    if isinstance(value, str):
+        parsed_headers = {}
+        for line in value.splitlines():
+            if ":" in line:
+                key, item = line.split(":", 1)
+                parsed_headers[key.strip()] = item.strip()
+        value = parsed_headers
     if not isinstance(value, dict):
         return {}
     safe = {}
