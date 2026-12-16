@@ -316,7 +316,7 @@ class CapabilityRunner:
     def run(self, capability: str, *, target: str, task_id: str, vulnerability_class=None,
             max_profile=None, wordlist: str | None = None, operator_approved: bool = False,
             covered_capabilities=(), stdin_data: bytes | str | dict | None = None,
-            tool_options: dict | None = None) -> dict:
+            tool_options: dict | None = None, tool_ids=None) -> dict:
         """Run every authorized, available tool for ``capability`` against ``target``.
 
         Returns the decision for each tool, whether it ran or not and why, so a refusal is
@@ -339,6 +339,14 @@ class CapabilityRunner:
             capability=capability, vulnerability_class=vulnerability_class,
             max_profile=max_profile, auto_selected=not operator_approved,
             operator_approved=operator_approved, covered_capabilities=tuple(covered_capabilities)))
+        if tool_ids is not None:
+            enabled = set(tool_ids)
+            disabled = [item for item in selection["selected"] if item["tool_id"] not in enabled]
+            selection["rejected"].extend(
+                {"tool_id": item["tool_id"], "reason": "disabled_by_recon_configuration"}
+                for item in disabled)
+            selection["selected"] = [
+                item for item in selection["selected"] if item["tool_id"] in enabled]
         runs = []
         for chosen in selection["selected"]:
             definition = self.registry.get(chosen["tool_id"])
