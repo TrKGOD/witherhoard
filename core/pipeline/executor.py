@@ -23,6 +23,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
