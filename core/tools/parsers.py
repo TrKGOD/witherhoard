@@ -137,7 +137,14 @@ def _safe_response_headers(value) -> dict:
         if name == "location" and "://" in rendered:
             try:
                 parsed = urlsplit(rendered)
-                rendered = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+                host = parsed.hostname or ""
+                if not host:
+                    continue
+                if ":" in host and not host.startswith("["):
+                    host = "[" + host + "]"
+                port = parsed.port
+                netloc = host + ((":" + str(port)) if port else "")
+                rendered = urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
             except ValueError:
                 continue
         safe[name] = rendered
