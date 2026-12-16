@@ -112,11 +112,11 @@ CATALOG = [
           capabilities=("vulnerability_scanning",),
           vulnerability_classes=("misconfiguration", "cve", "exposure"), parser="nuclei",
           command=("nuclei", "-jsonl", "-silent", "-u", "{url}"), params=(_URL,), risk="medium",
-          description="Template-based vulnerability detection; produces candidates, not confirmations."),
+          description="Template-based vulnerability detection; produces candidates, not confirmations.", version_args=("-version",)),
     _tool("dalfox", name="Dalfox", category="web", profile=ACTIVE_CONTROLLED,
           capabilities=("xss_testing",), vulnerability_classes=("xss",), parser="dalfox",
           command=("dalfox", "url", "{url}", "--format", "json"), params=(_URL,), risk="medium",
-          description="XSS investigation; produces candidates, not confirmations."),
+          description="XSS investigation; produces candidates, not confirmations.", version_args=("version",)),
 ]
 
 
