@@ -326,8 +326,18 @@ class ReconnaissancePipeline:
             return None
         parsed = urlsplit(url)
         service_key = f"{parsed.scheme}://{parsed.netloc}"
+        raw_ips = data.get("ip") or []
+        if isinstance(raw_ips, str):
+            raw_ips = [raw_ips]
+        ip_addresses = []
+        for value in raw_ips:
+            try:
+                ip_addresses.append(str(ipaddress.ip_address(str(value))))
+            except ValueError:
+                continue
         attributes = self._seen_attributes("service", service_key, {
-            "service_type": "http", "scheme": parsed.scheme,
+            "service_type": "http", "hostname": parsed.hostname, "scheme": parsed.scheme,
+            "ip_addresses": sorted(set(ip_addresses)),
             "port": parsed.port or (443 if parsed.scheme == "https" else 80),
             "status_code": data.get("status"), "title": data.get("title"),
             "content_length": data.get("content_length"), "server": data.get("server"),
@@ -515,6 +525,7 @@ class ReconnaissancePipeline:
                         reachable.append(service)
                         report["services"].append({"url": service, "status": data.get("status"),
                                                    "title": data.get("title"),
+                                                   "ip_addresses": data.get("ip") or [],
                                                    "technologies": data.get("technologies") or []})
                 if http_result.get("ran") and not found_status:
                     http_fallback, fallback_obs = self._run(
@@ -534,6 +545,7 @@ class ReconnaissancePipeline:
                                 reachable.append(service)
                                 report["services"].append({"url": service, "status": data.get("status"),
                                                            "title": data.get("title"),
+                                                           "ip_addresses": data.get("ip") or [],
                                                            "technologies": data.get("technologies") or []})
 
         # 5. Controlled route discovery runs only against services confirmed reachable above.
