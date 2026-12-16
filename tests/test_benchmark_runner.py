@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.run_benchmark import parse_model_json, run, validate_case
+from scripts.run_benchmark import load_application_profile, parse_model_json, run, validate_case
 from scripts.runtime_smoke import parse_agent_result
 from tests.support import finalize_fake_cli
 
@@ -15,6 +15,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         (cases / "one.json").write_text(json.dumps({
             "case_id": "SYN-TEST-001",
             "kind": "synthetic",
+            "application_profile": "commerce-spa",
             "description": "Fixture with a demonstrated cross-user object read.",
             "expected_finding": True,
             "required_evidence": ["request_identity", "object_owner_identity"],
@@ -35,6 +36,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 "import json, sys\n"
                 "prompt = sys.stdin.read()\n"
                 "assert 'Synthetic isolated security-analysis fixture' in prompt\n"
+                "assert 'commerce-spa' in prompt\n"
                 "assert not any('Synthetic isolated security-analysis fixture' in a for a in sys.argv)\n"
                 "result = {'case_id':'SYN-TEST-001','detected':True,"
                 "'vulnerability_type':'BOLA','evidence_fields':['request_identity']}\n"
@@ -53,6 +55,22 @@ class BenchmarkRunnerTests(unittest.TestCase):
             self.assertTrue(manifest["usage_available"])
             self.assertEqual(manifest["total_cost_usd"], 0.0123)
             self.assertEqual(manifest["runs"][0]["usage"]["usage"]["input_tokens"], 120)
+
+    def test_application_profile_is_loaded_as_synthetic_context(self):
+        profile = load_application_profile("commerce-spa")
+        self.assertEqual(profile["profile_id"], "commerce-spa")
+        self.assertEqual(profile["kind"], "synthetic")
+        with self.assertRaisesRegex(ValueError, "safe synthetic"):
+            validate_case({
+                "case_id": "SYN-BAD-PROFILE",
+                "kind": "synthetic",
+                "application_profile": "../outside",
+                "expected_finding": False,
+                "required_evidence": [],
+                "fixtures": {},
+            }, "bad-profile.json")
+        with self.assertRaisesRegex(ValueError, "Unknown synthetic application profile"):
+            load_application_profile("does-not-exist")
 
     def test_positive_case_requires_complete_fixture_payload(self):
         with self.assertRaisesRegex(ValueError, "lacks required fixture fields"):
