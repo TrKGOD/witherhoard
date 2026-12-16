@@ -549,7 +549,10 @@ class ReconnaissancePipeline:
         for obs in sub_obs:
             if obs.get("observation_type") != "subdomain":
                 continue
-            host = str((obs.get("data") or {}).get("host") or "").lower().rstrip(".")
+            try:
+                host = _normalize_hostname((obs.get("data") or {}).get("host") or "")
+            except ReconError:
+                continue
             if not host:
                 continue
             if not _in_domain(host, root):
