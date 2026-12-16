@@ -112,3 +112,41 @@ Useful flags include `--recon-tools`, `--recon-max-hosts`, `--recon-max-urls`, `
 ## Validation state
 
 Automated tests were added for parsers, catalog contracts, stdin transport, artifact redaction, scope/normalization helpers and graph edge types. CI and a controlled local HTTP lab must still pass before this feature is considered lab-verified or merge-ready. No real engagement scan is implied by these tests.
+
+## Worker image contents and versions
+
+The worker image must contain the selected binaries and their runtime dependencies:
+
+- [Subfinder](https://github.com/projectdiscovery/subfinder)
+- [Assetfinder](https://github.com/tomnomnom/assetfinder)
+- [OWASP Amass](https://github.com/owasp-amass/amass)
+- [Waymore](https://github.com/xnl-h4ck3r/waymore)
+- [gau](https://github.com/lc/gau)
+- [Waybackurls](https://github.com/tomnomnom/waybackurls)
+- [httpx](https://github.com/projectdiscovery/httpx)
+- [Hakrawler](https://github.com/hakluke/hakrawler)
+- [Katana](https://github.com/projectdiscovery/katana)
+- [URO](https://github.com/s0md3v/uro)
+- [dnsx](https://github.com/projectdiscovery/dnsx)
+
+Install from each upstream project's release/install instructions, pin the tool versions in the image build, and publish the resulting image by digest. A minimum-version compatibility matrix has not yet been validated; the runtime version probes are diagnostic, not a substitute for pinning and lab validation.
+
+A typical report contains fields similar to:
+
+```json
+{
+  "status": "completed",
+  "root_domain": "app.example.com",
+  "assets": [{"host": "api.app.example.com", "state": "dns_resolved", "ip_addresses": ["203.0.113.10"]}],
+  "historical_urls": [{"url": "https://api.app.example.com/legacy", "state": "historical_only"}],
+  "live_urls": [{"url": "https://api.app.example.com/v1/users", "state": "currently_observed"}],
+  "excluded_urls": [],
+  "security_invariants": {
+    "out_of_scope_assets_contacted": false,
+    "historical_urls_marked_live": false,
+    "query_values_persisted": false
+  }
+}
+```
+
+The example is illustrative, not a recorded scan result. Real reports include per-tool availability/version status, evidence references, source provenance, planner leads and limitations.
