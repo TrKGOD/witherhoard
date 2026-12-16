@@ -66,7 +66,8 @@ class ToolAdapter:
             worker_manager.registry.register(definition.spec)
 
         result = worker_manager.execute(worker, definition.spec.tool_id, params,
-                                        allowed_tools=allowed_tools, stdin_data=stdin_data)
+                                        allowed_tools=allowed_tools, stdin_data=stdin_data,
+                                        execution_profile=definition.execution_profile)
         observations = self.parse(definition, result.get("output", ""))
         return ToolResult(
             tool_id=definition.tool_id, profile=definition.execution_profile,
