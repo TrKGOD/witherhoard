@@ -159,7 +159,8 @@ class WorkerManager:
         return Worker(worker_id, engagement_id, task_id, workdir, self.backend.name, image)
 
     def execute(self, worker: Worker, tool_id: str, params: dict, *, allowed_tools,
-                stdin_data: bytes | str | None = None) -> dict:
+                stdin_data: bytes | str | None = None,
+                execution_profile: str | None = None) -> dict:
         row = self._row(worker.worker_id)
         if row is None:
             raise WorkerError("Unknown worker")
@@ -180,9 +181,11 @@ class WorkerManager:
             raise WorkerError(str(exc)) from exc
         lock = self._locks.setdefault(worker.worker_id, threading.Lock())
         with lock:                                   # one tool at a time per worker
-            return self._execute_locked(worker, spec, argv, tool_id, allowed_tools, stdin_data=stdin_data)
+            return self._execute_locked(worker, spec, argv, tool_id, allowed_tools,
+                                        stdin_data=stdin_data, execution_profile=execution_profile)
 
-    def _execute_locked(self, worker, spec, argv, tool_id, allowed_tools, *, stdin_data=None) -> dict:
+    def _execute_locked(self, worker, spec, argv, tool_id, allowed_tools, *, stdin_data=None,
+                        execution_profile=None) -> dict:
         row = self._row(worker.worker_id)
         prior = json.loads(row["tool_executions_json"])
         if len(prior) >= self.max_tool_invocations:
@@ -192,7 +195,7 @@ class WorkerManager:
 
         execution_id = self.ledger.create(
             engagement_id=worker.engagement_id, kind="tool", tool_id=tool_id,
-            execution_profile="safe" if spec.network == "none" else "active_controlled",
+            execution_profile=execution_profile or ("safe" if spec.network == "none" else "active_controlled"),
             task_id=worker.task_id, request={"argv": argv, "worker_id": worker.worker_id,
                                              "network": spec.network,
                                              "stdin_bytes": len(stdin_data) if stdin_data is not None else 0},
