@@ -19,6 +19,7 @@ resolved from environment references and handed to the broker out-of-band).
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 
@@ -53,6 +54,46 @@ _PII_PATTERNS = (
 )
 
 
+_ABSOLUTE_URL = re.compile(r"https?://[^\\s\\\"'<>]+")
+
+
+def _redact_url_query_values(value: str) -> str:
+    raw = str(value)
+    trimmed = raw.rstrip(".,);]}")
+    suffix = raw[len(trimmed):]
+    try:
+        parsed = urlsplit(trimmed)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return trimmed + suffix
+        host = parsed.hostname.lower()
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
+        port = parsed.port
+        netloc = host + ((":" + str(port)) if port else "")
+        try:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=100)
+        except ValueError:
+            pairs = []
+        names = sorted({quote(name, safe="[]") for name, _ in pairs
+                        if name and not is_sensitive_name(name)})
+        query = "&".join(name + "=" for name in names)
+        safe = urlunsplit((parsed.scheme.lower(), netloc, parsed.path, query, ""))
+        return safe + suffix
+    except (TypeError, ValueError):
+        return trimmed + suffix
+
+
+def _redact_url_queries(text: str) -> tuple[str, int]:
+    count = 0
+    def replace(match):
+        nonlocal count
+        safe = _redact_url_query_values(match.group(0))
+        if safe != match.group(0):
+            count += 1
+        return safe
+    return _ABSOLUTE_URL.sub(replace, text), count
+
+
 def redact_with_counts(text, *, pii: bool = False) -> tuple[str, dict]:
     """Redact ``text`` and return ``(clean_text, {pattern_name: replacements})``."""
     result = text if isinstance(text, str) else str(text)
@@ -64,6 +105,9 @@ def redact_with_counts(text, *, pii: bool = False) -> tuple[str, dict]:
             result, count = pattern.subn(REDACTED, result)
         if count:
             counts[name] = count
+    result, url_count = _redact_url_queries(result)
+    if url_count:
+        counts["url_query_values"] = url_count
     return result, counts
 
 
