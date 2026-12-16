@@ -110,9 +110,9 @@ class CatalogHonestyTests(unittest.TestCase):
     def test_arguments_are_injection_safe(self):
         subfinder = self.registry.get("subfinder")
         self.assertEqual(subfinder.spec.build_argv({"domain": "example.com", "timeout": 5,
-                                                     "rate_limit": 2}),
+                                                     "rate_limit": 2, "concurrency": 2}),
                          ["subfinder", "-silent", "-d", "example.com", "-timeout", "5",
-                          "-max-time", "5", "-rl", "2"])
+                          "-max-time", "5", "-rl", "2", "-t", "2"])
         with self.assertRaises(ToolError):      # shell metacharacters fail the parameter pattern
             subfinder.spec.build_argv({"domain": "example.com; rm -rf /"})
 
