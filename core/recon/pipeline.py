@@ -238,7 +238,7 @@ class ReconnaissancePipeline:
         self.graph.upsert_edge(host_id, "DISCOVERED_BY", tool_id, trust="inferred",
                                provenance=[{"source": "recon", "task_id": task_id}])
         self._publish(kind="asset", key=host, asset=host,
-                      payload={"surface_state": "scope_excluded",
+                      payload={"asset_type": "host", "surface_state": "scope_excluded",
                                "scope_exclusion_reason": reason, "source": source},
                       trust="inferred", evidence_refs=evidence_refs, task_id=task_id)
 
@@ -387,7 +387,7 @@ class ReconnaissancePipeline:
                 provenance=[{"source": "httpx", "task_id": task_id}], confidence=0.7)
             self.graph.upsert_edge(service_id, "USES", technology_id, trust="observed",
                                    provenance=[{"source": "httpx", "task_id": task_id}])
-            self._publish(kind="technology", key=f"{service_key}:{tech.strip()}",
+            self._publish(kind="technology", key=tech.strip(),
                           asset=parsed.hostname, payload={"technology": tech.strip(),
                           "service": service_key}, trust="observed",
                           evidence_refs=observation.get("evidence_refs") or [], task_id=task_id)
