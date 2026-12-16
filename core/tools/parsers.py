@@ -94,7 +94,7 @@ def parse_hakrawler(raw: str) -> list[dict]:
     if rows:
         out = []
         for row in rows:
-            url = row.get("url") or row.get("link")
+            url = row.get("url") or row.get("URL") or row.get("link")
             if isinstance(url, str) and url.startswith(("http://", "https://")):
                 out.append({"type": "route", "url": url, "source": "hakrawler",
                             "method": row.get("method") if isinstance(row.get("method"), str) else None})
