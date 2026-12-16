@@ -65,6 +65,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
         ingestor = _FakeIngestor()
         report = {
             "api_operations": [{"url": "https://app.example/api/items", "method": "POST",
+                                "status": "documented_operation_not_executed",
                                 "parameters": [{"name": "id", "in": "query"},
                                                {"name": "id", "in": "body"}]}],
             "observations": [{"type": "form-observed", "url": "https://app.example/search",
@@ -75,6 +76,9 @@ class DiscoveryProjectionTests(unittest.TestCase):
         self.assertIn("POST https://app.example/api/items?id", keys)
         self.assertIn("POST https://app.example/api/items#body:id", keys)
         self.assertIn("POST https://app.example/search#form:id", keys)
+        body_node = next(kwargs for kind, key, kwargs in ingestor.graph.nodes
+                         if kind == "parameter" and key.endswith("#body:id"))
+        self.assertEqual(body_node["trust"], "inferred")
 
     def test_sensitive_parameter_names_are_not_projected(self):
         from core.pipeline.discovery import project_discovery

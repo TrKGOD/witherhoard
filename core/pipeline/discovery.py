@@ -37,7 +37,7 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
             created["endpoints"] += 1
         return nodes[key]
 
-    def parameter(node_id: str, method: str, template: str, name: str, location: str = "query"):
+    def parameter(node_id: str, method: str, template: str, name: str, location: str = "query", trust: str = "observed"):
         if not isinstance(name, str) or not name or _is_sensitive_name(name):
             return
         location = str(location or "query").lower()
@@ -47,9 +47,9 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
             location = "other"
         suffix = "?" if location == "query" else f"#{location}:"
         key = f"{method.upper()} {origin}{template}{suffix}{name}"
-        param = graph.upsert_node("parameter", key, label=name, trust="observed",
+        param = graph.upsert_node("parameter", key, label=name, trust=trust,
                                   provenance=[{"source": "discovery"}], confidence=0.5)
-        graph.upsert_edge(node_id, "ACCEPTS", param, trust="observed",
+        graph.upsert_edge(node_id, "ACCEPTS", param, trust=trust,
                           provenance=[{"source": "discovery"}], confidence=0.5)
         created["parameters"] += 1
 
@@ -65,7 +65,7 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
         for item in operation.get("parameters", []):
             if item.get("name"):
                 parameter(node, operation.get("method", "GET"), template, str(item["name"]),
-                          location=item.get("in", "query"))
+                          location=item.get("in", "query"), trust=operation_trust)
     # Query keys discovered in links and JavaScript call sites; values never enter the graph.
     for item in report.get("endpoint_parameters", []):
         method = str(item.get("method", "GET")).upper()
@@ -76,7 +76,7 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
         template, _ = normalize_route(urlsplit(url).path or "/")
         for name in item.get("parameter_names", []):
             if isinstance(name, str) and name:
-                parameter(node, method, template, name, location="query")
+                parameter(node, method, template, name, location="query", trust=item.get("trust", "observed"))
     for observation in report.get("observations", []):
         if observation.get("type") != "form-observed":
             continue
