@@ -64,6 +64,19 @@ python scripts/auth.py --db .local/state.sqlite3 revoke --engagement-id ENG-ID -
 
 The engagement must be active, explicitly approved, and allow `authentication-http` for network-backed form/OAuth exchanges. Its operator-authored `rules_of_engagement.authorized_identity_ids` list is the source of truth for which identities tasks may select; a task cannot authorize itself by populating its own identity list. The config's `base_url` must be an exact in-scope origin. Keep local config files, vault keys and environment values out of Git.
 
+For an approved identity, the opaque session can be used by the normal assessment entrypoint:
+
+```bash
+python scripts/run_assessment.py --engagement-id ENG-ID --seed-url https://app.example.test/ \
+  --auth-identity-id tester --auth-session-id sess_...
+```
+
+Both flags are required together. The identity must already appear in the engagement's
+`authorized_identity_ids`. The session ID is only a reference; the broker decrypts material
+inside the HTTP execution boundary. The session is available to authenticated discovery and
+single-identity adaptive probes. Paired two-identity comparisons deliberately require separate
+tasks and will not reuse one session for both actors.
+
 For browser auth, install the optional Playwright dependency and Chromium runtime with `python -m pip install -r requirements.txt -r requirements-browser.txt && python -m playwright install chromium` (`requirements-dev.txt` includes both). The framework and its tests run without Playwright; the browser tests then report an explicit skip.
 
 ## Analysis of captured authentication evidence
