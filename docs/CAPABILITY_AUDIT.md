@@ -600,3 +600,19 @@ branch is unaffected. Regression test:
 Full suite after the fix: 846 tests, 0 failures, 0 errors, 16 skipped (unchanged), 0 warnings
 (`ResourceWarning` as error). All five validators and `compileall` pass. A secret-pattern scan and
 a 3.12+-syntax scan found nothing new.
+
+## Integrated reconnaissance pipeline (2026-12-16)
+
+| Capability | State | Evidence / limitation |
+|---|---|---|
+| Passive subdomain discovery | adapter_implemented | Subfinder, Assetfinder and passive-only Amass registered with parsers and worker contracts; binaries not bundled. |
+| Historical URL intelligence | adapter_implemented | Waymore, gau and Waybackurls preserve historical-only state; no historical URL is treated as live. |
+| HTTP probing and route crawling | adapter_implemented | httpx, Hakrawler and Katana have bounded args and scope checks; external traffic requires isolated worker, egress and request-budget attestations. |
+| URL normalization | adapter_implemented | URO is local-only and consumes bounded stdin; explicit in-process fallback is reported if unavailable. |
+| Graph and Shared Intelligence Bus | implemented, not lab_verified | Host/service/endpoint/parameter/tool relationships and provenance are projected; historical and scope-excluded states remain distinct. |
+| Adaptive planner handoff | implemented, not lab_verified | Only currently observed endpoints are projected as planner-ready endpoints; hypotheses remain leads, not findings. |
+| Version detection | implemented, not lab_verified | Fixed no-network version probes execute inside the worker image; tools without a reliable version flag report unreported/unsupported. |
+| End-to-end lab validation | not_run | No provisioned third-party tool image or controlled HTTP lab was executed in this implementation session. |
+| Per-request budget for external CLI tools | operator-attested | Third-party requests are not individually charged to the HTTP broker BudgetLedger; the dedicated egress network must enforce the per-engagement quota. Execution fails closed without the attestation. |
+
+Implementation entrypoint: `scripts/run_assessment.py --recon-domain`. Detailed design and known limitations: [RECONNAISSANCE_PIPELINE.md](RECONNAISSANCE_PIPELINE.md). Do not promote these capabilities to `lab_verified` or `production_ready` until CI and a controlled local target run pass.
