@@ -108,10 +108,14 @@ class AssessmentPipeline:
             "active_testing": True, **identity_fields}]})
         task_id = created[0]["task_id"]
         self.workflow.start_task(task_id, model="deterministic-pipeline")
-        report = run_discovery(self.workflow.store.db_path, self.engagement_id, task_id, url,
-                               max_pages=max_pages, max_depth=max_depth,
-                               secret_headers=secret_headers, identity_label=identity,
-                               project_root=self.executor.project_root)
+        try:
+            report = run_discovery(self.workflow.store.db_path, self.engagement_id, task_id, url,
+                                   max_pages=max_pages, max_depth=max_depth,
+                                   secret_headers=secret_headers, identity_label=identity,
+                                   project_root=self.executor.project_root)
+        except Exception as exc:
+            self.workflow.store.update_task(task_id, "failed", {"discovery_error": type(exc).__name__})
+            raise
         projected = project_discovery(self.ingestor, report, origin=origin)
         try:
             self.workflow.accept_handoff(task_id, {

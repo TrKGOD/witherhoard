@@ -136,7 +136,7 @@ def main() -> int:
         parser.error("--browser-max-requests must be 1..5000")
     try:
         result = run_assessment(args)
-    except (ValueError, KeyError, OSError, json.JSONDecodeError, RuntimeError) as exc:
+    except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
 
