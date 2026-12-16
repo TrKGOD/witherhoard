@@ -110,8 +110,27 @@ def compare_identity_discovery_reports(identity_a: str, report_a: dict,
                 endpoints.add((str(operation.get("method", "GET")).upper(),
                                _origin_of(url), normalize_route(parsed.path or "/")[0]))
         parameters = set()
-        for item in report.get("endpoint_parameters", []):
-            url = str(item.get("url", ""))
+        for operation in report.get("api_operations", []):
+            url = str(operation.get("url", ""))
+            parsed = urlsplit(url)
+            if not parsed.scheme or not parsed.netloc:
+                continue
+            method = str(operation.get("method", "GET")).upper()
+            template = normalize_route(parsed.path or "/")[0]
+            operation_parameters = operation.get("parameters", [])
+            if not isinstance(operation_parameters, list):
+                continue
+            for item in operation_parameters:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if not isinstance(name, str) or not name or _is_sensitive_name(name):
+                    continue
+                location = str(item.get("in") or "query").lower()
+                if location == "formdata":
+                    location = "form"
+                parameters.add((method, _origin_of(url), template, location, name))
+        for item in report.get("endpoint_parameters", []):            url = str(item.get("url", ""))
             parsed = urlsplit(url)
             if not parsed.scheme or not parsed.netloc:
                 continue
@@ -119,7 +138,7 @@ def compare_identity_discovery_reports(identity_a: str, report_a: dict,
             template = normalize_route(parsed.path or "/")[0]
             for name in item.get("parameter_names", []):
                 if isinstance(name, str) and name and not _is_sensitive_name(name):
-                    parameters.add((method, _origin_of(url), template, name))
+                    parameters.add((method, _origin_of(url), template, "query", name))
         return endpoints, parameters
 
     endpoints_a, parameters_a = surface(report_a)

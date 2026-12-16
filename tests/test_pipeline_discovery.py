@@ -8,21 +8,26 @@ class IdentityDiscoveryComparisonTests(unittest.TestCase):
         alice = {
             "observed_endpoints": ["https://app.example/api/users/123"],
             "inferred_javascript_endpoints": [],
-            "api_operations": [{"url": "https://app.example/api/orders", "method": "POST"}],
+            "api_operations": [{"url": "https://app.example/api/orders", "method": "POST",
+                                "parameters": [{"name": "orderId", "in": "body"}]}],
             "endpoint_parameters": [{"url": "https://app.example/api/users/123",
                                      "method": "GET", "parameter_names": ["page", "ownerId"]}],
         }
         bob = {
             "observed_endpoints": ["https://app.example/api/users/987"],
             "inferred_javascript_endpoints": ["https://app.example/api/profile"],
-            "api_operations": [{"url": "https://app.example/api/orders", "method": "POST"}],
+            "api_operations": [{"url": "https://app.example/api/orders", "method": "POST",
+                                "parameters": []}],
             "endpoint_parameters": [{"url": "https://app.example/api/users/987",
                                      "method": "GET", "parameter_names": ["page"]}],
         }
         diff = compare_identity_discovery_reports("alice", alice, "bob", bob)
         self.assertEqual(diff["endpoints_only_a"], [])
         self.assertEqual(diff["endpoints_only_b"], [["GET", "https://app.example", "/api/profile"]])
-        self.assertEqual(diff["parameters_only_a"], [["GET", "https://app.example", "/api/users/{id}", "ownerId"]])
+        self.assertEqual(diff["parameters_only_a"], [
+            ["GET", "https://app.example", "/api/users/{id}", "query", "ownerId"],
+            ["POST", "https://app.example", "/api/orders", "body", "orderId"],
+        ])
         self.assertEqual(diff["endpoints_shared"], [
             ["GET", "https://app.example", "/api/users/{id}"],
             ["POST", "https://app.example", "/api/orders"],
