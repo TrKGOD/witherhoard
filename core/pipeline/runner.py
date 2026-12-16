@@ -301,12 +301,20 @@ class AssessmentPipeline:
         if not reference:
             return None
         try:
-            if reference.startswith("task:"):
-                statuses = [e["status"] for e in self.ledger.list(self.engagement_id, task_id=reference[5:])]
+            if reference.startswith(("task:", "tasks:")):
+                task_ids = (reference[6:].split(",") if reference.startswith("tasks:")
+                            else [reference[5:]])
+                statuses = [entry["status"]
+                            for task_id in task_ids
+                            for entry in self.ledger.list(self.engagement_id, task_id=task_id)]
                 for unresolved in ("RECONCILIATION_REQUIRED", "INTERRUPTED", "RUNNING", "AUTHORIZED",
                                    "QUEUED", "CREATED"):
                     if unresolved in statuses:
                         return unresolved
+                if "FAILED" in statuses:
+                    return "FAILED"
+                if "BLOCKED" in statuses:
+                    return "BLOCKED"
                 return statuses[-1] if statuses else None
             return self.ledger.get(reference, self.engagement_id)["status"]
         except Exception:  # noqa: BLE001 - an unknown reference simply has no known status
