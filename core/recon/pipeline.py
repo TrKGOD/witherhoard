@@ -177,9 +177,17 @@ class ReconnaissancePipeline:
         by_id = {item["observation_id"]: item for item in self.tools.observations.list()}
         observations = []
         for item in result.get("runs", []):
+            detail = item.get("detail") or {}
+            evidence = detail.get("evidence") or {}
+            refs = set(item.get("evidence_refs") or [])
+            if isinstance(evidence, dict) and evidence.get("evidence_id"):
+                refs.add(evidence["evidence_id"])
             for observation_id in item.get("observation_ids", []):
-                observation = by_id.get(observation_id)
-                if observation:
+                stored = by_id.get(observation_id)
+                if stored:
+                    observation = dict(stored)
+                    observation["evidence_refs"] = sorted(
+                        set(observation.get("evidence_refs") or []) | refs)
                     observations.append(observation)
                     self._observations[observation_id] = observation
         self.audit("recon.capability_completed", {
