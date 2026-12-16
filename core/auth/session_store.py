@@ -112,12 +112,15 @@ class SessionStore:
         if not isinstance(config, dict):
             raise SessionStoreError("Identity config must be a JSON object")
         env_name = re.compile(r"[A-Z][A-Z0-9_]{1,127}")
-        sensitive_fragments = ("password", "passwd", "secret", "token", "cookie",
+        sensitive_suffixes = ("password", "passwd", "secret", "token", "cookie",
                                "authorization", "apikey", "privatekey", "nonce", "bearer")
+        safe_token_metadata = {"tokenpath", "tokenendpoint", "tokenurl", "tokenuri", "tokentype"}
 
         def is_sensitive(key):
             normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-            return any(fragment in normalized for fragment in sensitive_fragments)
+            if normalized in safe_token_metadata:
+                return False
+            return normalized in sensitive_suffixes or normalized.endswith(sensitive_suffixes)
 
         def is_env_reference(value):
             return isinstance(value, str) and bool(env_name.fullmatch(value))
