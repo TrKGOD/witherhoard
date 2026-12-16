@@ -154,3 +154,7 @@ The example is illustrative, not a recorded scan result. Real reports include pe
 ### Browser form intelligence
 
 Brokered Playwright discovery also projects observed forms into the graph and planner. Form action endpoints use the `form_observed` surface state unless independently observed over the network; methods come from the form markup, and field names are retained with `location=form`, input type and required metadata. Sensitive field names are omitted. State-changing/destructive flags and `auto_submit_allowed` are retained, but the reconnaissance pipeline never submits forms. Form evidence references are attached to endpoint/parameter nodes and the workflow handoff.
+
+### Planner handoff and authorization gates
+
+Endpoint classifications are stored on canonical graph endpoint nodes as investigation leads, not findings. The adaptive planner can derive an authentication/session hypothesis from login, logout, SSO and session routes. That hypothesis uses the `web-authentication-session` test class and is blocked unless an authorized test identity is present; state-changing methods remain subject to the engagement's operator-approval policy. Administrative-route classifications remain authorization investigation leads; BOLA/BFLA execution still depends on the existing identity/object graph and policy gates. Query parameters and HTML form fields use distinct graph parameter locations. JSON-body parameter extraction is not currently inferred from browser traffic because the brokered browser transport does not capture request bodies.
