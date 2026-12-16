@@ -190,7 +190,11 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
             for selector in self.challenge_selectors:
                 try:
                     if page.locator(selector).count():
-                        return PageObservation(url=final_url, challenge=True)
+                        refs = tuple(sorted({
+                            str(ref) for item in captured for ref in (item.get("evidence_refs") or ()) if ref
+                        }))
+                        return PageObservation(url=final_url, challenge=True,
+                                               network=tuple(captured), evidence_refs=refs)
                 except Exception:
                     continue
             html = page.content()
