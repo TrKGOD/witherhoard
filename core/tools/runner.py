@@ -75,16 +75,30 @@ _SAFE_HEADERS = frozenset({
 def _safe_artifact_url(value: str) -> str:
     try:
         parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             return value
+        host = parsed.hostname.lower()
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
+        port = parsed.port
+        netloc = host + ((":" + str(port)) if port else "")
         names = []
-        for name, _ in parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=100):
+        try:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=100)
+        except ValueError:
+            pairs = []
+        for name, _ in pairs:
             if name and not _is_sensitive_name(name):
                 names.append(quote(name, safe="[]"))
         query = "&".join(name + "=" for name in sorted(set(names)))
-        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+        return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, query, ""))
     except (TypeError, ValueError):
-        return value
+        # On malformed URLs, discard the query rather than risk retaining secret values.
+        try:
+            parsed = urlsplit(value)
+            return urlunsplit((parsed.scheme, parsed.netloc.split("@")[-1], parsed.path, "", ""))
+        except Exception:
+            return value
 
 
 def _sanitize_artifact_value(value, key=""):
