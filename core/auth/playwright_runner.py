@@ -122,7 +122,7 @@ class PlaywrightAuthRunner:
                 def guard(route):
                     request = route.request
                     parsed = urlsplit(request.url)
-                    method = str(request.method).upper()
+                    method = str(getattr(request, "method", "GET")).upper()
                     if _origin(parsed) != origin:
                         route.abort()
                     elif method in {"GET", "HEAD", "OPTIONS"}:
@@ -141,7 +141,11 @@ class PlaywrightAuthRunner:
                     )
                 )
                 page = context.new_page()
-                page.on("popup", lambda popup: popup.close())
+                # Popup pages are surfaced by BrowserContext, not Page. Keep the guard
+                # compatible with the small injected test doubles as well.
+                context_on = getattr(context, "on", None)
+                if callable(context_on):
+                    context_on("page", lambda popup: popup.close())
                 page.goto(login_url, wait_until="domcontentloaded", timeout=timeout)
                 page.locator(username_selector).fill(username, timeout=timeout)
                 page.locator(password_selector).fill(password, timeout=timeout)
