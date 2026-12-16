@@ -1,5 +1,7 @@
 """Regression tests for opaque auth-session propagation into the adaptive executor."""
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from core.pipeline.executor import PipelineExecutor, _validated_auth_sessions
 
@@ -49,6 +51,54 @@ class AuthSessionPropagationTests(unittest.TestCase):
                 "tester": "sess_0123456789abcdef0123456789abcdef",
                 "admin": "sess_0123456789abcdef0123456789abcdef",
             }, {"tester", "admin"})
+
+    def test_session_pair_creates_two_tasks_with_separate_auth_metadata(self):
+        executor = PipelineExecutor.__new__(PipelineExecutor)
+        executor.auth_sessions = {
+            "owner": "sess_0123456789abcdef0123456789abcdef",
+            "actor": "sess_abcdef0123456789abcdef0123456789",
+        }
+        executor.engagement_id = "eng"
+        executor.AGENT = "pipeline"
+        executor.workflow = Mock()
+        executor.workflow.create_plan.return_value = [
+            {"task_id": "task-owner"}, {"task_id": "task-actor"}]
+        executor.store = SimpleNamespace(connection=object())
+        executor._scope_subset = Mock(return_value=["https://app.example.test"])
+        executor._manifest = Mock(side_effect=lambda name, plan, identity, hid: {"identity_label": identity})
+        executor._pin = Mock(side_effect=lambda manifest: {"path": manifest["identity_label"] + ".json"})
+        executor._close_task = Mock()
+        executor._project = Mock()
+        executor.audit = Mock()
+        executor.engine = Mock()
+        executor.engine.validate.return_value = SimpleNamespace(
+            disposition="NOT_SUPPORTED", explanation="no difference", record_id="vr-1",
+            evidence_requests=[])
+        pair_result = {
+            "status": "comparison_completed",
+            "first_response": {"evidence_refs": ["owner-req", "owner-resp"], "execution_id": "exec-owner"},
+            "second_response": {"evidence_refs": ["actor-req", "actor-resp"], "execution_id": "exec-actor"},
+        }
+        with patch("core.pipeline.executor.execute_readonly_pair", return_value=pair_result) as pair_exec, \\
+             patch("core.pipeline.executor.HypothesisStore.set_last_execution"):
+            result = executor._execute_pair(
+                {"hypothesis_id": "hyp-123456789"}, SimpleNamespace(
+                    category="bfla", vulnerability_class="web-authorization-bac"),
+                {"tool_id": "httpx"},
+                {"url": "https://app.example.test/admin", "first_identity": "owner",
+                 "second_identity": "actor", "baseline_role": "admin",
+                 "comparison_role": "user", "function_reference": "GET /admin"})
+
+        tasks = executor.workflow.create_plan.call_args.args[1]["tasks"]
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0]["auth_identity_id"], "owner")
+        self.assertEqual(tasks[0]["auth_session_id"], executor.auth_sessions["owner"])
+        self.assertEqual(tasks[1]["auth_identity_id"], "actor")
+        self.assertEqual(tasks[1]["auth_session_id"], executor.auth_sessions["actor"])
+        self.assertEqual(pair_exec.call_args.kwargs["second_task_id"], "task-actor")
+        self.assertEqual(pair_exec.call_args.kwargs["session_ids"],
+                         (executor.auth_sessions["owner"], executor.auth_sessions["actor"]))
+        self.assertEqual(result["task_ids"], ["task-owner", "task-actor"])
 
     def test_missing_identity_session_remains_an_evidence_request(self):
         result = self.executor._needs_credentials("anonymous")
