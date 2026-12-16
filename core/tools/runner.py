@@ -252,19 +252,29 @@ class CapabilityRunner:
             self._managers[needs_isolation] = cached
         return cached
 
-    def _params_for(self, definition, target: str, *, wordlist: str | None) -> dict:
+    def _params_for(self, definition, target: str, *, wordlist: str | None, overrides=None) -> dict:
         """The tool's own declared parameters, filled from the target. Nothing extra is passed.
 
         `ToolSpec.build_argv` validates each value against the parameter's pattern, so a value
         this method gets wrong is refused there rather than reaching a command line.
         """
         params = {}
+        overrides = dict(overrides or {})
+        allowed_names = {param.name for param in definition.spec.params}
+        if set(overrides) - allowed_names:
+            raise ToolRunError("Unsupported tool options: " + ", ".join(sorted(set(overrides) - allowed_names)))
+        defaults = {"depth": 2, "concurrency": 2, "rate_limit": 2,
+                    "timeout": 5, "threads": 2}
         for param in definition.spec.params:
             if param.name == "url":
                 params["url"] = target if "://" in target else "https://" + target
             elif param.name == "domain":
                 parsed = urlsplit(target if "://" in target else "//" + target)
                 params["domain"] = (parsed.hostname or target).lower()
+            elif param.name in overrides:
+                params[param.name] = overrides[param.name]
+            elif param.name in defaults:
+                params[param.name] = defaults[param.name]
             elif param.name == "wordlist":
                 if not wordlist:
                     raise ToolRunError(
@@ -305,7 +315,8 @@ class CapabilityRunner:
 
     def run(self, capability: str, *, target: str, task_id: str, vulnerability_class=None,
             max_profile=None, wordlist: str | None = None, operator_approved: bool = False,
-            covered_capabilities=(), stdin_data: bytes | str | None = None) -> dict:
+            covered_capabilities=(), stdin_data: bytes | str | dict | None = None,
+            tool_options: dict | None = None) -> dict:
         """Run every authorized, available tool for ``capability`` against ``target``.
 
         Returns the decision for each tool, whether it ran or not and why, so a refusal is
@@ -338,7 +349,8 @@ class CapabilityRunner:
                 runs.append(run)
                 continue
             try:
-                params = self._params_for(definition, target, wordlist=wordlist)
+                params = self._params_for(definition, target, wordlist=wordlist,
+                                          overrides=(tool_options or {}).get(definition.tool_id, {}))
             except ToolRunError as exc:
                 run.reason = "parameters_unavailable"
                 run.detail = {"error": redact(str(exc))[:200]}
@@ -348,11 +360,13 @@ class CapabilityRunner:
             try:
                 manager = self._manager(definition)
                 worker = manager.provision(self.engagement_id, task_id)
+                tool_stdin = (stdin_data.get(definition.tool_id) if isinstance(stdin_data, dict)
+                              else stdin_data)
                 result = adapter_for(definition).execute(
                     manager, worker, definition, params,
                     allowed_tools=[definition.spec.tool_id], policy=self.policy,
                     auto_selected=not operator_approved, operator_approved=operator_approved,
-                    stdin_data=stdin_data)
+                    stdin_data=tool_stdin)
                 captured = self._vault_artifact(worker, definition, result, task_id=task_id)
             except (WorkerError, RuntimeError, OSError) as exc:
                 run.reason = "execution_refused"
