@@ -165,7 +165,8 @@ class ReconnaissancePipeline:
         result = self.tools.run(
             capability, target=target, task_id=task_id,
             max_profile="safe" if self.config.passive_only else None,
-            stdin_data=stdin_data, tool_options=tool_options)
+            stdin_data=stdin_data, tool_options=tool_options,
+            tool_ids=self.config.enabled_tools)
         by_id = {item["observation_id"]: item for item in self.tools.observations.list()}
         observations = []
         for item in result.get("runs", []):
@@ -300,7 +301,7 @@ class ReconnaissancePipeline:
         report = {
             "status": "running", "root_domain": root, "task_id": task_id,
             "started_at": started, "tools": [], "assets": [], "excluded_assets": [],
-            "historical_urls": [], "live_urls": [], "services": [], "endpoints": [],
+            "historical_urls": [], "live_urls": [], "excluded_urls": [], "services": [], "endpoints": [],
             "endpoint_leads": [], "limitations": [],
         }
 
@@ -338,6 +339,9 @@ class ReconnaissancePipeline:
         # 2. DNS resolution is a separate, bounded step; every host is rechecked against scope.
         dns_by_host = {}
         for host in in_scope_assets:
+            if self.config.passive_only:
+                dns_by_host[host] = []
+                continue
             dns_result, dns_obs = self._run("dns_resolution", target=host, task_id=task_id)
             report["tools"].append(dns_result)
             ips = self._record_dns(host_ids[host], host, dns_obs, task_id=task_id)
@@ -368,11 +372,11 @@ class ReconnaissancePipeline:
                     continue
                 host = (urlsplit(safe).hostname or "").lower()
                 if not _in_domain(host, root):
-                    report["excluded_assets"].append({"host": host, "reason": "historical_url_outside_root_domain"})
+                    report["excluded_urls"].append({"url": safe, "reason": "historical_url_outside_root_domain"})
                     continue
                 scope_reason = self._scope_reason(safe)
                 if scope_reason:
-                    report["limitations"].append("An out-of-scope historical URL was excluded before contact.")
+                    report["excluded_urls"].append({"url": safe, "reason": scope_reason})
                     continue
                 names = data.get("query_param_names") or []
                 historical.append({"url": safe, "parameter_names": names,
@@ -455,6 +459,7 @@ class ReconnaissancePipeline:
                 continue
             scope_reason = self._scope_reason(safe)
             if scope_reason:
+                report["excluded_urls"].append({"url": safe, "reason": scope_reason})
                 continue
             all_urls.append({"url": safe, "parameter_names": data.get("query_param_names") or [],
                              "source": obs.get("tool_id"), "state": "currently_observed"})
