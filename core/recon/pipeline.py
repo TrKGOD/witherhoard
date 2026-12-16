@@ -634,7 +634,8 @@ class ReconnaissancePipeline:
                 self._publish(kind="surface_note", key="historical:" + url, asset=root,
                               payload={"url": url, "surface_state": "historical_only",
                                        "parameter_names": item.get("parameter_names", []),
-                                       "source": item.get("source")},
+                                       "source": item.get("source"),
+                                       "sources": item.get("sources") or [item.get("source")]},
                               trust="inferred", task_id=task_id)
 
         # 8. Project only currently observed crawler routes into the standard endpoint graph.
@@ -689,7 +690,8 @@ class ReconnaissancePipeline:
                                        provenance=[{"source": "recon", "task_id": task_id}])
                 leads = classify_endpoint(item["url"], item.get("parameter_names", []))
                 report["endpoint_leads"].extend(
-                    [{"url": item["url"], **lead} for lead in leads])
+                    [{"url": item["url"], "sources": item.get("sources") or [item.get("source")],
+                      **lead} for lead in leads])
                 parsed = urlsplit(item["url"])
                 endpoint_key = f"{method} {origin}{parsed.path or '/'}"
                 self._publish(kind="endpoint", key=endpoint_key, asset=parsed.hostname,
@@ -710,7 +712,8 @@ class ReconnaissancePipeline:
                     self._publish(kind="parameter", key=parameter_key,
                                   asset=parsed.hostname,
                                   payload={"name": name, "location": "query",
-                                           "endpoint": endpoint_key},
+                                           "endpoint": endpoint_key,
+                                           "sources": item.get("sources") or [item.get("source")]},
                                   trust="observed", task_id=task_id)
 
         report["live_urls"] = live
