@@ -382,7 +382,8 @@ class ReconnaissancePipeline:
             if not isinstance(tech, str) or not tech.strip():
                 continue
             technology_id = self.graph.upsert_node(
-                "technology", tech.strip(), trust="observed",
+                "technology", tech.strip(),
+                attributes=self._seen_attributes("technology", tech.strip(), {}), trust="observed",
                 provenance=[{"source": "httpx", "task_id": task_id}], confidence=0.7)
             self.graph.upsert_edge(service_id, "USES", technology_id, trust="observed",
                                    provenance=[{"source": "httpx", "task_id": task_id}])
