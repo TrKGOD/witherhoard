@@ -307,7 +307,7 @@ class PipelineExecutor:
         baseline_role = self.facts.highest_privilege_role(restricted) or restricted[0]
         baseline = next((i["key"] for i in self.graph.nodes("identity") + self.graph.nodes("user")
                          if baseline_role in roles_of(i["key"])
-                         and self.identities.secret_headers(i["key"])), None)
+                         and self._has_credentials(i["key"])), None)
         if baseline is None:
             return {"reason": "no_baseline_identity", "needs": [evidence_request(
                 "provision_identity_credentials", "no identity holding the restricted role has credentials",
