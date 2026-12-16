@@ -361,6 +361,9 @@ class ReconnaissancePipeline:
                 "destructive": bool(form.get("destructive")),
                 "auto_submit_allowed": bool(form.get("auto_submit_allowed")),
                 "source_route": form.get("source_route"),
+                "recon_leads": classify_endpoint(url, _safe_parameter_names(
+                    [field.get("name") for field in (form.get("fields") or []) if isinstance(field, dict)]
+                    + list(form.get("hidden_field_names") or []))),
             }),
             trust="observed",
             provenance=[{"source": "browser-form", "task_id": task_id,
@@ -906,11 +909,12 @@ class ReconnaissancePipeline:
                 form_record = self._record_browser_form(form, origin=origin, task_id=task_id)
                 if form_record:
                     report["form_endpoints"].append(form_record)
-                    lead = classify_endpoint(form_record["url"], form_record["parameter_names"])
-                    report["endpoint_leads"].append({
-                        **lead, "sources": ["browser-form"],
-                        "surface_state": form_record["surface_state"],
-                    })
+                    form_leads = classify_endpoint(form_record["url"], form_record["parameter_names"])
+                    report["endpoint_leads"].extend([
+                        {"url": form_record["url"], "sources": ["browser-form"],
+                         "surface_state": form_record["surface_state"], **lead}
+                        for lead in form_leads
+                    ])
             for item in items:
                 parsed_item = urlsplit(item["url"])
                 method = item.get("method") or "GET"
@@ -934,6 +938,16 @@ class ReconnaissancePipeline:
                     self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
                                            provenance=[{"source": "recon", "task_id": task_id}])
                 leads = classify_endpoint(item["url"], item.get("parameter_names", []))
+                if leads:
+                    self.graph.upsert_node(
+                        "endpoint", endpoint_key,
+                        attributes=self._seen_attributes("endpoint", endpoint_key, {
+                            "recon_leads": leads,
+                            "recon_classification_status": "investigation_lead_not_a_finding"}),
+                        trust="observed",
+                        provenance=[{"source": "recon-classifier", "task_id": task_id,
+                                     "evidence_refs": item.get("evidence_refs") or []}],
+                        confidence=0.8)
                 report["endpoint_leads"].extend(
                     [{"url": item["url"], "sources": item.get("sources") or [item.get("source")],
                       **lead} for lead in leads])
@@ -943,6 +957,7 @@ class ReconnaissancePipeline:
                                        "parameter_names": item.get("parameter_names", []),
                                        "discovery_source": item.get("source"),
                                        "discovery_sources": item.get("sources") or [item.get("source")],
+                                       "recon_leads": leads,
                                        "surface_state": "currently_observed",
                                        "planner_projection": projected},
                               trust="observed", evidence_refs=item.get("evidence_refs") or [],
