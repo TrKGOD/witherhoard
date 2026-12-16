@@ -141,7 +141,7 @@ def _request(executor, engagement_id, task_id, target, purpose, headers=None, me
         raise ActiveExecutionError("Discovery requires an active_testing task")
     if identity_label is not None:
         if (not isinstance(identity_label, str) or not identity_label or len(identity_label) > 512
-                or "\r" in identity_label or "\n" in identity_label
+                or any(ord(char) < 32 or ord(char) == 127 for char in identity_label)
                 or identity_label not in set(task_data.get("authorized_identity_ids", []))):
             raise ActiveExecutionError("Identity label must be a single-line, pre-authorized task identity")
     request_id = "surf-" + uuid.uuid4().hex[:20]
