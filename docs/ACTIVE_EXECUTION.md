@@ -228,3 +228,11 @@ python -m unittest tests.test_active_executor -v
 ~~~
 
 Never run these tests against a production target. The CI suite does not contact external targets.
+
+## Integrated external reconnaissance path
+
+The operator-driven `scripts/run_assessment.py --recon-domain` entrypoint composes the existing Tool Registry, CapabilityRunner, WorkerManager, AttackGraph, DiscoveryBus and AssessmentPipeline. It adds passive subdomain sources (Subfinder, Assetfinder, Amass), historical URL sources (Waymore, gau, Waybackurls), bounded httpx probing, same-host Hakrawler/Katana crawling, URO normalization and brokered Playwright discovery. This is distinct from the existing specialist-facing `active_surface.py` path; third-party binaries are never exposed as arbitrary shell commands to agents.
+
+Third-party network tools run inside a digest-pinned worker image on an operator-provisioned egress allowlist network. In addition to `execution_enabled`, `authorization_verified` and `tool-assisted-discovery`, the engagement must attest `tool_egress_controls_attested=true` and `tool_request_budget_attested=true`. The latter must only be set when the egress control enforces a per-engagement request quota. The framework pre-validates every target against engagement scope and EgressPolicy, but it does not charge each third-party CLI request to the HTTP broker BudgetLedger. Brokered Playwright requests remain charged to the broker budget. Without the external budget attestation, network-tool execution is refused.
+
+The new pipeline is implemented but not yet lab-verified against a provisioned third-party tool image and a controlled HTTP target. See `RECONNAISSANCE_PIPELINE.md` for exact tool and validation status.
