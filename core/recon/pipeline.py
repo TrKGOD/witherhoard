@@ -209,6 +209,21 @@ class ReconnaissancePipeline:
                                       provenance=[{"source": "tool-registry", "tool_id": tool_id}],
                                       confidence=1.0)
 
+    def _record_external_asset(self, host: str, *, source: str, reason: str, task_id: str):
+        host_id = self.graph.upsert_node(
+            "host", host, label=host,
+            attributes=self._seen_attributes("host", host, {
+                "surface_state": "scope_excluded", "scope_exclusion_reason": reason}),
+            trust="inferred", provenance=[{"source": source, "task_id": task_id}],
+            confidence=0.2)
+        tool_id = self._tool_node(source or "unknown")
+        self.graph.upsert_edge(host_id, "DISCOVERED_BY", tool_id, trust="inferred",
+                               provenance=[{"source": "recon", "task_id": task_id}])
+        self._publish(kind="asset", key=host, asset=host,
+                      payload={"surface_state": "scope_excluded",
+                               "scope_exclusion_reason": reason, "source": source},
+                      trust="inferred", task_id=task_id)
+
     def _record_excluded_url(self, url: str, *, source: str, reason: str, task_id: str):
         route_id = self.graph.upsert_node(
             "route", url, label=url,
@@ -355,7 +370,15 @@ class ReconnaissancePipeline:
             if obs.get("observation_type") != "subdomain":
                 continue
             host = str((obs.get("data") or {}).get("host") or "").lower().rstrip(".")
-            if not host or not _in_domain(host, root):
+            if not host:
+                continue
+            if not _in_domain(host, root):
+                labels = host.split(".")
+                if len(labels) >= 2 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels):
+                    reason = "outside_root_domain"
+                    report["excluded_assets"].append({"host": host, "reason": reason})
+                    self._record_external_asset(host, source=obs.get("tool_id") or "unknown",
+                                                reason=reason, task_id=task_id)
                 continue
             candidates.setdefault(host, set()).add(obs.get("tool_id") or "unknown")
         in_scope_assets = []
@@ -518,8 +541,10 @@ class ReconnaissancePipeline:
                                 continue
                             candidate_host = (urlsplit(candidate).hostname or "").lower()
                             if not _in_domain(candidate_host, root) or self._scope_reason(candidate):
-                                report["excluded_urls"].append({"url": candidate,
-                                                                 "reason": "browser_observation_out_of_scope"})
+                                reason = "browser_observation_out_of_scope"
+                                report["excluded_urls"].append({"url": candidate, "reason": reason})
+                                self._record_excluded_url(candidate, source="browser", reason=reason,
+                                                          task_id=task_id)
                                 continue
                             method = str(network_item.get("method") or "GET").upper()
                             names = [name for name in network_item.get("query_param_names", [])
