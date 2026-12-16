@@ -60,10 +60,14 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
                           provenance=[{"source": "discovery"}], confidence=0.5)
         created["parameters"] += 1
 
-    for url in report.get("observed_endpoints", []) if isinstance(report.get("observed_endpoints", []), list) else []:
-        endpoint("GET", url, "observed")
-    for url in report.get("inferred_javascript_endpoints", []) if isinstance(report.get("inferred_javascript_endpoints", []), list) else []:
-        endpoint("GET", url, "inferred")
+    observed_endpoints = report.get("observed_endpoints", [])
+    if isinstance(observed_endpoints, list):
+        for url in observed_endpoints:
+            endpoint("GET", url, "observed")
+    inferred_endpoints = report.get("inferred_javascript_endpoints", [])
+    if isinstance(inferred_endpoints, list):
+        for url in inferred_endpoints:
+            endpoint("GET", url, "inferred")
 
     operations = report.get("api_operations", [])
     if isinstance(operations, list):
