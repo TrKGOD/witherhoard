@@ -319,6 +319,25 @@ class ReconnaissancePipeline:
                                    provenance=[{"source": "dnsx", "task_id": task_id}])
         return sorted(ips)
 
+    def _service_summary(self, service_key: str) -> dict:
+        node = self.graph.get_node_by_id(self.graph.node_id("service", service_key)) or {}
+        attributes = node.get("attributes", {})
+        return {
+            "url": service_key,
+            "hostname": attributes.get("hostname"),
+            "status": attributes.get("status_code"),
+            "title": attributes.get("title"),
+            "ip_addresses": attributes.get("ip_addresses") or [],
+            "content_length": attributes.get("content_length"),
+            "content_type": attributes.get("content_type"),
+            "server": attributes.get("server"),
+            "technologies": attributes.get("technologies") or [],
+            "redirect_destination": attributes.get("redirect_destination"),
+            "response_headers": attributes.get("response_headers") or {},
+            "tls": attributes.get("tls"),
+            "response_time": attributes.get("response_time"),
+        }
+
     def _record_http_service(self, host_id: str, observation, *, task_id):
         data = observation.get("data") or {}
         url = _safe_url(data.get("url") or observation.get("endpoint_reference") or "")
@@ -523,10 +542,7 @@ class ReconnaissancePipeline:
                     if service:
                         found_status = True
                         reachable.append(service)
-                        report["services"].append({"url": service, "status": data.get("status"),
-                                                   "title": data.get("title"),
-                                                   "ip_addresses": data.get("ip") or [],
-                                                   "technologies": data.get("technologies") or []})
+                        report["services"].append(self._service_summary(service))
                 if http_result.get("ran") and not found_status:
                     http_fallback, fallback_obs = self._run(
                         "http_probing", target="http://" + host, task_id=task_id,
@@ -543,10 +559,7 @@ class ReconnaissancePipeline:
                                        if isinstance(status, int) and 100 <= status <= 599 else None)
                             if service:
                                 reachable.append(service)
-                                report["services"].append({"url": service, "status": data.get("status"),
-                                                           "title": data.get("title"),
-                                                           "ip_addresses": data.get("ip") or [],
-                                                           "technologies": data.get("technologies") or []})
+                                report["services"].append(self._service_summary(service))
 
         # 5. Controlled route discovery runs only against services confirmed reachable above.
         live_observations = []
