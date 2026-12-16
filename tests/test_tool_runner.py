@@ -37,7 +37,7 @@ LOOPBACK_SCOPE = {"allowed_domains": [], "allowed_http_ports": [80, 443],
 
 APPROVED = {"execution_enabled": True, "authorization_verified": True,
             "allowed_test_classes": ["http-read-only", TOOL_EXECUTION_CLASS],
-            EGRESS_ATTESTATION: True}
+            EGRESS_ATTESTATION: True, REQUEST_BUDGET_ATTESTATION: True}
 
 
 def _rules(**overrides):
