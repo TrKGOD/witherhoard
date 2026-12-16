@@ -185,7 +185,7 @@ class ToolRun:
 
 def _extract_tool_version(output: str) -> str | None:
     match = re.search(
-        r"(?i)\\b(?:version\\s*[:=]?\\s*v?|v)([0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:[-+][a-z0-9.-]+)?)\\b",
+        r"(?i)\b(?:version\s*[:=]?\s*v?|v)([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][a-z0-9.-]+)?)\b",
         str(output or "")[:4096])
     return match.group(1) if match else None
 
