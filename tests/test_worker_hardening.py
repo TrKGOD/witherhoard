@@ -123,9 +123,9 @@ class SubprocessBackendTests(unittest.TestCase):
     def test_bounded_stdin_is_delivered_without_a_shell(self):
         result = self.backend.run(
             [PY, "-c", "import sys; print(sys.stdin.read(), end='')"], cwd=self.cwd,
-            limits=ResourceLimits(wall_clock_seconds=10), stdin_data="app.example.test\\n")
+            limits=ResourceLimits(wall_clock_seconds=10), stdin_data="app.example.test\n")
         self.assertEqual(result.exit_status, 0)
-        self.assertEqual(result.output, b"app.example.test\\n")
+        self.assertEqual(result.output, b"app.example.test\n")
 
     def test_the_result_is_honest_that_this_is_not_a_sandbox(self):
         result = self.backend.run([PY, "-c", "print(1)"], cwd=self.cwd, limits=ResourceLimits(wall_clock_seconds=15))
