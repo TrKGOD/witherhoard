@@ -138,7 +138,8 @@ def run_assessment(args) -> dict:
                 max_requests=args.recon_max_requests,
                 historical_url_collection=not args.recon_no_history,
                 javascript_crawling=not args.recon_no_js,
-                enabled_tools=tuple(args.recon_tools.split(",")) if args.recon_tools else ReconConfig().enabled_tools,
+                enabled_tools=tuple(item.strip() for item in args.recon_tools.split(",") if item.strip())
+                if args.recon_tools else ReconConfig().enabled_tools,
             )
             recon_report = pipeline.reconnaissance(
                 args.recon_domain, config=recon_config, capability_runner=capability_runner)
