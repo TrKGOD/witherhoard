@@ -64,6 +64,10 @@ def run_assessment(args) -> dict:
             budget=budget,
             project_root=project_root,
             retest=not args.skip_retests,
+            auth_sessions=(
+                {args.auth_identity_id: args.auth_session_id}
+                if getattr(args, "auth_identity_id", None) else {}
+            ),
         )
         selected_identities = args.identity or [None]
         if len(selected_identities) != len(set(selected_identities)):
