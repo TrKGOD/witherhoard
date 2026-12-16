@@ -72,6 +72,22 @@ class BrokeredAuthorizationExecutionTests(unittest.TestCase):
             "owner-req", "owner-resp", "other-req", "other-resp"
         })
 
+    def test_second_identity_uses_its_own_auth_task_id(self):
+        self.executor.execute_request_file.side_effect = [
+            {"request_id": "idor-owner-001", "status_code": 200,
+             "evidence_refs": ["owner-req", "owner-resp"]},
+            {"request_id": "idor-other-001", "status_code": 200,
+             "evidence_refs": ["other-req", "other-resp"]},
+        ]
+        result = execute_object_access_comparison(
+            self.executor, "eng-1", "task-owner", self.owner_path, self.other_path,
+            owner_identity="synthetic-owner", other_identity="synthetic-non-owner",
+            object_reference="synthetic-object-1", second_task_id="task-other")
+        calls = self.executor.execute_request_file.call_args_list
+        self.assertEqual(calls[0].args[:2], ("eng-1", "task-owner"))
+        self.assertEqual(calls[1].args[:2], ("eng-1", "task-other"))
+        self.assertEqual(result["status"], "comparison_completed")
+
     def test_rejects_non_read_only_method_before_network(self):
         self.owner["method"] = "POST"
         self._write("owner.json", self.owner)
