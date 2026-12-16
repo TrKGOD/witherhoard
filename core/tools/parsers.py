@@ -115,6 +115,34 @@ def parse_dnsx(raw: str) -> list[dict]:
     return out
 
 
+_SAFE_RESPONSE_HEADERS = frozenset({
+    "server", "content-type", "cache-control", "strict-transport-security",
+    "x-content-type-options", "x-frame-options", "content-security-policy",
+    "access-control-allow-origin", "access-control-allow-methods",
+    "access-control-allow-headers", "referrer-policy", "permissions-policy",
+    "location",
+})
+
+
+def _safe_response_headers(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    safe = {}
+    for key, item in value.items():
+        name = str(key).lower()
+        if name not in _SAFE_RESPONSE_HEADERS or not isinstance(item, (str, int, float)):
+            continue
+        rendered = str(item)[:500]
+        if name == "location" and "://" in rendered:
+            try:
+                parsed = urlsplit(rendered)
+                rendered = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+            except ValueError:
+                continue
+        safe[name] = rendered
+    return safe
+
+
 def parse_httpx(raw: str) -> list[dict]:
     out = []
     for row in _jsonl(raw):
@@ -124,7 +152,7 @@ def parse_httpx(raw: str) -> list[dict]:
                         "title": row.get("title"), "ip": row.get("host_ip") or row.get("a"),
                         "content_length": row.get("content_length"),
                         "content_type": row.get("content_type"),
-                        "response_headers": row.get("header") or row.get("response_header"),
+                        "response_headers": _safe_response_headers(row.get("header") or row.get("response_header")),
                         "server": row.get("webserver") or row.get("server"),
                         "technologies": row.get("tech") or row.get("technologies") or [],
                         "redirect": row.get("location"), "tls": row.get("tls"),
