@@ -477,15 +477,12 @@ class CapabilityRunner:
                 worker, probe_id, {}, allowed_tools=[probe_id],
                 execution_profile=definition.execution_profile)
             output = str(result.get("output") or "")[:4096]
-            match = re.search(
-                r"(?i)(?:version\s*)?v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][a-z0-9.-]+)?),"
-                output)
-            if match:
-                detected = match.group(1)
+            detected = _extract_tool_version(output)
+            if detected:
                 self.registry.update(tool_id, version=detected)
                 status = "detected"
             else:
-                detected, status = None, "version_unreported"
+                status = "version_unreported"
             return {"tool_id": tool_id, "status": status, "version": detected,
                     "exit_status": result.get("exit_status"), "output": output}
         except (WorkerError, OSError, RuntimeError) as exc:
