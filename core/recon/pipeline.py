@@ -214,17 +214,24 @@ class ReconnaissancePipeline:
         now = utc_now()
         return {**attributes, "first_seen": previous.get("first_seen", now), "last_seen": now}
 
+    @staticmethod
+    def _evidence_refs(observations) -> list[str]:
+        return sorted({ref for observation in observations
+                       for ref in (observation.get("evidence_refs") or []) if ref})
+
     def _tool_node(self, tool_id: str) -> str:
         return self.graph.upsert_node("tool", tool_id, label=tool_id, trust="observed",
                                       provenance=[{"source": "tool-registry", "tool_id": tool_id}],
                                       confidence=1.0)
 
-    def _record_external_asset(self, host: str, *, source: str, reason: str, task_id: str):
+    def _record_external_asset(self, host: str, *, source: str, reason: str, task_id: str,
+                               evidence_refs=()):
         host_id = self.graph.upsert_node(
             "host", host, label=host,
             attributes=self._seen_attributes("host", host, {
                 "surface_state": "scope_excluded", "scope_exclusion_reason": reason}),
-            trust="inferred", provenance=[{"source": source, "task_id": task_id}],
+            trust="inferred", provenance=[{"source": source, "task_id": task_id,
+                                             "evidence_refs": list(evidence_refs)}],
             confidence=0.2)
         tool_id = self._tool_node(source or "unknown")
         self.graph.upsert_edge(host_id, "DISCOVERED_BY", tool_id, trust="inferred",
@@ -232,15 +239,17 @@ class ReconnaissancePipeline:
         self._publish(kind="asset", key=host, asset=host,
                       payload={"surface_state": "scope_excluded",
                                "scope_exclusion_reason": reason, "source": source},
-                      trust="inferred", task_id=task_id)
+                      trust="inferred", evidence_refs=evidence_refs, task_id=task_id)
 
-    def _record_excluded_url(self, url: str, *, source: str, reason: str, task_id: str):
+    def _record_excluded_url(self, url: str, *, source: str, reason: str, task_id: str,
+                             evidence_refs=()):
         route_id = self.graph.upsert_node(
             "route", url, label=url,
             attributes=self._seen_attributes("route", url, {
                 "surface_state": "scope_excluded", "scope_exclusion_reason": reason,
                 "method_observed": False}),
-            trust="inferred", provenance=[{"source": source, "task_id": task_id}],
+            trust="inferred", provenance=[{"source": source, "task_id": task_id,
+                                             "evidence_refs": list(evidence_refs)}],
             confidence=0.25)
         tool_id = self._tool_node(source or "unknown")
         self.graph.upsert_edge(route_id, "DISCOVERED_BY", tool_id, trust="inferred",
@@ -249,7 +258,7 @@ class ReconnaissancePipeline:
                       asset=urlsplit(url).hostname or "unknown",
                       payload={"url": url, "surface_state": "scope_excluded",
                                "scope_exclusion_reason": reason, "source": source},
-                      trust="inferred", task_id=task_id)
+                      trust="inferred", evidence_refs=evidence_refs, task_id=task_id)
 
     def _record_asset(self, host: str, root: str, *, state: str, sources, task_id,
                       evidence_refs=(), reason=None):
@@ -259,7 +268,8 @@ class ReconnaissancePipeline:
                 "surface_state": state, "parent_domain": root,
                 **({"scope_exclusion_reason": reason} if reason else {})}),
             trust="observed" if state != "scope_excluded" else "inferred",
-            provenance=[{"source": "recon", "tool_id": source, "task_id": task_id}
+            provenance=[{"source": "recon", "tool_id": source, "task_id": task_id,
+                          "evidence_refs": list(evidence_refs)}
                         for source in sorted(set(sources))],
             confidence=0.7 if state != "scope_excluded" else 0.3)
         if host != root:
@@ -303,7 +313,8 @@ class ReconnaissancePipeline:
                     "service_type": "dns_address", "ip_address": ip,
                     "surface_state": "dns_resolved"}),
                 trust="observed",
-                provenance=[{"source": "dnsx", "task_id": task_id}], confidence=0.75)
+                provenance=[{"source": "dnsx", "task_id": task_id,
+                              "evidence_refs": self._evidence_refs(observations)}], confidence=0.75)
             self.graph.upsert_edge(host_id, "RESOLVES_TO", service_id, trust="observed",
                                    provenance=[{"source": "dnsx", "task_id": task_id}])
         return sorted(ips)
@@ -329,7 +340,8 @@ class ReconnaissancePipeline:
         service_id = self.graph.upsert_node(
             "service", service_key, label=service_key, attributes=attributes,
             trust="observed", provenance=[{"source": observation.get("tool_id"),
-                                           "observation_id": observation.get("observation_id")}],
+                                           "observation_id": observation.get("observation_id"),
+                                           "evidence_refs": observation.get("evidence_refs") or []}],
             confidence=0.8)
         self.graph.upsert_edge(host_id, "HOSTS", service_id, trust="observed",
                                provenance=[{"source": "httpx", "task_id": task_id}])
@@ -346,7 +358,8 @@ class ReconnaissancePipeline:
                                    provenance=[{"source": "httpx", "task_id": task_id}])
             self._publish(kind="technology", key=f"{service_key}:{tech.strip()}",
                           asset=parsed.hostname, payload={"technology": tech.strip(),
-                          "service": service_key}, trust="observed", task_id=task_id)
+                          "service": service_key}, trust="observed",
+                          evidence_refs=observation.get("evidence_refs") or [], task_id=task_id)
         return service_key
 
     def run(self, domain: str, *, task_id: str, run_planner: bool = False) -> dict:
