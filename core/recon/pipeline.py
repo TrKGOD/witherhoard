@@ -978,8 +978,9 @@ class ReconnaissancePipeline:
             "historical_urls": len(report["historical_urls"]),
             "live_urls": len(report["live_urls"]),
             "excluded_assets": len(report["excluded_assets"])})
-        if run_planner and report["planner_input_ready"]:
-            report["planner"] = self.assessment.run()
+        if run_planner:
+            report["planner"] = (self.assessment.run() if report["planner_input_ready"]
+                                 else {"status": "skipped_no_actionable_surface"})
         return report
 
     @staticmethod
