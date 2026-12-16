@@ -42,6 +42,8 @@ class ReconConfig:
     request_timeout_seconds: int = 5
     rate_limit_per_second: int = 2
     max_hosts: int = 100
+    max_probe_hosts: int = 10
+    probe_discovered_subdomains: bool = False
     max_urls: int = 5000
     max_crawl_depth: int = 2
     max_pages: int = 30
@@ -537,7 +539,7 @@ class ReconnaissancePipeline:
         report = {
             "status": "running", "root_domain": root, "task_id": task_id,
             "started_at": started, "tools": [], "tool_versions": tool_versions,
-            "assets": [], "excluded_assets": [],
+            "assets": [], "excluded_assets": [], "unprobed_assets": [],
             "historical_urls": [], "live_urls": [], "excluded_urls": [], "services": [], "endpoints": [],
             "form_endpoints": [], "endpoint_leads": [], "limitations": [],
         }
@@ -654,8 +656,18 @@ class ReconnaissancePipeline:
         reachable = []
         browser_live_items = []
         browser_forms_by_origin = {}
+        probe_candidates = [host for host in in_scope_assets if host == root]
+        if self.config.probe_discovered_subdomains:
+            probe_candidates.extend(host for host in in_scope_assets if host != root)
+        probe_hosts = probe_candidates[:self.config.max_probe_hosts]
+        for host in in_scope_assets:
+            if host not in probe_hosts:
+                reason = ("subdomain_http_probing_not_enabled" if host != root
+                          and not self.config.probe_discovered_subdomains
+                          else "max_probe_hosts_reached")
+                report["unprobed_assets"].append({"host": host, "reason": reason})
         if not self.config.passive_only:
-            for host in in_scope_assets:
+            for host in probe_hosts:
                 probe_target = "https://" + host
                 scope_reason = self._scope_reason(probe_target)
                 if scope_reason:
