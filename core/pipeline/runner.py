@@ -142,8 +142,9 @@ class AssessmentPipeline:
             self.workflow.store.update_task(
                 task_id, "failed", {"reconnaissance_error": type(exc).__name__})
             raise
-        if run_planner and report.get("planner_input_ready"):
-            report["planner"] = self.run()
+        if run_planner:
+            report["planner"] = (self.run() if report.get("planner_input_ready")
+                                 else {"status": "skipped_no_actionable_surface"})
         report["task_id"] = task_id
         return report
 
