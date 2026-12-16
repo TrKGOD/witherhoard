@@ -157,6 +157,13 @@ class IsolationGateTests(RunnerBase):
             network="egress_allowlist", parser="httpx", status="lab_tested"))
         return registry
 
+    def test_a_network_tool_is_refused_without_a_request_budget_attestation(self):
+        runner = self.runner(rules=_rules(**{REQUEST_BUDGET_ATTESTATION: False}),
+                             registry=self._network_registry())
+        result = runner.run("http_probing", target="127.0.0.1", task_id="t1")
+        self.assertEqual(result["ran"], [])
+        self.assertEqual(result["rejected"][0]["reason"], "tool_request_budget_not_attested")
+
     def test_a_network_tool_is_refused_without_an_egress_attestation(self):
         """Every tool in the default catalog declares `egress_allowlist`, so this is all of them.
 
