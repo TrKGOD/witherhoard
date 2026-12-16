@@ -136,6 +136,7 @@ class BrowserIntelligenceRunner:
 
     # -- network -----------------------------------------------------------
     def _ingest_network(self, page: PageObservation):
+        self.evidence_refs.update(str(ref) for ref in page.evidence_refs if ref)
         for raw in page.network or ():
             if not isinstance(raw, dict) or not raw.get("url"):
                 continue
