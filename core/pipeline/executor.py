@@ -65,6 +65,23 @@ _SQLI_TRUE_VALUE = "1' OR '1'='1"
 _SQLI_FALSE_VALUE = "1' OR '1'='2"
 
 
+def _validated_auth_sessions(mapping, authorized_identity_ids):
+    """Accept only opaque session references for identities approved by the engagement."""
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, dict):
+        raise ValueError("auth_sessions must be an identity -> opaque session ID mapping")
+    allowed = set(authorized_identity_ids or [])
+    checked = {}
+    for identity, session_id in mapping.items():
+        if not isinstance(identity, str) or identity not in allowed:
+            raise ValueError("Authentication session identity is not pre-authorized by the engagement")
+        if not isinstance(session_id, str) or not re.fullmatch(r"sess_[0-9a-f]{32}", session_id):
+            raise ValueError("Authentication session must be an opaque session ID, not credential material")
+        checked[identity] = session_id
+    return checked
+
+
 class PipelineExecutor:
     AGENT = "active-testing-agent"
     PROPOSER = "adaptive-planner"
@@ -94,6 +111,9 @@ class PipelineExecutor:
             raise ValueError("Unknown engagement: " + str(engagement_id))
         self.scope = json.loads(row["scope_json"])
         self.rules = json.loads(row["rules_json"])
+        self.auth_sessions = _validated_auth_sessions(
+            self.auth_sessions, self.rules.get("authorized_identity_ids", [])
+        )
         self.selector = ToolSelector(self.registry, ProfilePolicy(self.rules))
         self.facts = GraphFacts(graph)
         self.ingestor = GraphIngestor(graph)
