@@ -35,6 +35,7 @@ proposer cannot be the sole validator (CLAUDE.md rules 7 and 9).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -275,6 +276,10 @@ class CapabilityRunner:
                 params[param.name] = overrides[param.name]
             elif param.name in defaults:
                 params[param.name] = defaults[param.name]
+            elif param.name == "scope":
+                parsed = urlsplit(target if "://" in target else "https://" + target)
+                host = parsed.hostname or ""
+                params["scope"] = rf"^https?://{re.escape(host)}(?::[0-9]+)?/"
             elif param.name == "wordlist":
                 if not wordlist:
                     raise ToolRunError(
