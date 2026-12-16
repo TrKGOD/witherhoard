@@ -71,11 +71,13 @@ class PipelineExecutor:
     VALIDATOR = "exploit-validation-engine"
 
     def __init__(self, workflow, engagement_id: str, graph, identities: IdentityDirectory, *,
-                 registry=None, project_root=None, audit=None, execution_driver=None):
+                 registry=None, project_root=None, audit=None, execution_driver=None,
+                 auth_sessions: dict | None = None):
         self.workflow = workflow
         self.engagement_id = engagement_id
         self.graph = graph
         self.identities = identities
+        self.auth_sessions = dict(auth_sessions or {})
         self.store = workflow.store
         self.project_root = Path(project_root) if project_root is not None else workflow.project_root
         self.audit = audit or (lambda event, details: None)
@@ -145,8 +147,29 @@ class PipelineExecutor:
             return None
         return node
 
+    def _has_credentials(self, identity):
+        return (self.identities.secret_headers(identity) is not None
+                or identity in self.auth_sessions)
+
+    def _auth_task_fields(self, identity):
+        session_id = self.auth_sessions.get(identity)
+        if not session_id:
+            return {}
+        return {
+            "auth_identity_id": identity,
+            "auth_session_id": session_id,
+            "authorized_identity_ids": [identity],
+        }
+
     def _needs_credentials(self, *identities):
-        missing = [i for i in identities if self.identities.secret_headers(i) is None]
+        # One task carries one session identity. Never reuse a session for the other side
+        # of a paired authorization comparison.
+        if len(identities) > 1 and any(i in self.auth_sessions for i in identities):
+            return {"reason": "paired_session_auth_requires_two_independent_tasks", "needs": [
+                evidence_request("separate_authenticated_identity_tasks",
+                                 "paired comparisons need a distinct broker task per session",
+                                 identities=list(identities))]}
+        missing = [i for i in identities if not self._has_credentials(i)]
         if missing:
             return {"reason": "identity_credentials_not_provisioned", "needs": [evidence_request(
                 "provision_identity_credentials", "no credential reference is registered for the identity",
@@ -319,9 +342,10 @@ class PipelineExecutor:
         # graph projection attributes observed access to it.
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
+        has_identity = bool(named and self._has_credentials(named))
         return {"url": url, "method": "GET", "endpoint": node, "marker": probe["marker"],
                 "payload": probe["payload"], "probe_detail": probe["detail"], "parameter": parameter,
-                "secret_headers": headers or {}, "identity": named if headers else None,
+                "secret_headers": headers or {}, "identity": named if has_identity else None,
                 "requested_identity": named}
 
     def _select_parameter(self, hypothesis, node, names, *, kind, request_kind):
@@ -405,11 +429,12 @@ class PipelineExecutor:
 
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
+        has_identity = bool(named and self._has_credentials(named))
         return {"urls": {"baseline": url_for(_SQLI_BASELINE_VALUE), "true_case": url_for(_SQLI_TRUE_VALUE),
                          "false_case": url_for(_SQLI_FALSE_VALUE)},
                 "payloads": {"true_case": _SQLI_TRUE_VALUE, "false_case": _SQLI_FALSE_VALUE},
                 "method": "GET", "endpoint": node, "parameter": parameter, "secret_headers": headers or {},
-                "identity": named if headers else None, "requested_identity": named}
+                "identity": named if has_identity else None, "requested_identity": named}
 
     def _plan_ssrf(self, hypothesis) -> dict:
         """One request carrying a unique marker in an operator-configured callback URL.
@@ -469,9 +494,10 @@ class PipelineExecutor:
                           urlencode({parameter: probe_url}), ""))
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
+        has_identity = bool(named and self._has_credentials(named))
         return {"url": url, "method": "GET", "endpoint": node, "marker": marker, "parameter": parameter,
                 "callback_events_path": self.rules.get("ssrf_callback_events_path"),
-                "secret_headers": headers or {}, "identity": named if headers else None,
+                "secret_headers": headers or {}, "identity": named if has_identity else None,
                 "requested_identity": named}
 
     # -- execution ---------------------------------------------------------------------------------
@@ -598,7 +624,8 @@ class PipelineExecutor:
                 "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for {strategy.title}",
                 "completion_criteria": ["The probe was executed through the broker with evidence"],
                 "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
-                "active_testing": True, "request_files": pinned}]})
+                "active_testing": True, "request_files": pinned,
+                **self._auth_task_fields(plan.get("identity"))}]})
             task_id = created[0]["task_id"]
             self.workflow.start_task(task_id, model="deterministic-pipeline")
             HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
@@ -774,7 +801,8 @@ class PipelineExecutor:
                 "objective": f"Compare access to {plan['url']} between two approved identities",
                 "completion_criteria": ["Both requests executed through the broker with evidence"],
                 "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
-                "active_testing": True, "request_files": pinned}]})
+                "active_testing": True, "request_files": pinned,
+                **self._auth_task_fields(plan.get("identity"))}]})
             task_id = created[0]["task_id"]
             self.workflow.start_task(task_id, model="deterministic-pipeline")
             # Link the hypothesis to its task *before* anything is sent: if this process dies mid-way,
@@ -883,7 +911,8 @@ class PipelineExecutor:
                 "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for SQL injection",
                 "completion_criteria": ["The baseline and boolean pair were executed through the broker with evidence"],
                 "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
-                "active_testing": True, "request_files": [pinned[role] for role in roles]}]})
+                "active_testing": True, "request_files": [pinned[role] for role in roles],
+                **self._auth_task_fields(plan.get("identity"))}]})
             task_id = created[0]["task_id"]
             self.workflow.start_task(task_id, model="deterministic-pipeline")
             HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
@@ -984,7 +1013,8 @@ class PipelineExecutor:
                 "objective": f"Probe {plan['parameter']} of {plan['endpoint']['key']} for SSRF",
                 "completion_criteria": ["The probe was executed through the broker with evidence"],
                 "scope_subset": subset, "domain": "web", "skill_tags": ["http-read-only"],
-                "active_testing": True, "request_files": pinned}]})
+                "active_testing": True, "request_files": pinned,
+                **self._auth_task_fields(plan.get("identity"))}]})
             task_id = created[0]["task_id"]
             self.workflow.start_task(task_id, model="deterministic-pipeline")
             HypothesisStore(self.store.connection, self.engagement_id).set_last_execution(hid, "task:" + task_id)
