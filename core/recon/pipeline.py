@@ -209,6 +209,23 @@ class ReconnaissancePipeline:
                                       provenance=[{"source": "tool-registry", "tool_id": tool_id}],
                                       confidence=1.0)
 
+    def _record_excluded_url(self, url: str, *, source: str, reason: str, task_id: str):
+        route_id = self.graph.upsert_node(
+            "route", url, label=url,
+            attributes=self._seen_attributes("route", url, {
+                "surface_state": "scope_excluded", "scope_exclusion_reason": reason,
+                "method_observed": False}),
+            trust="inferred", provenance=[{"source": source, "task_id": task_id}],
+            confidence=0.25)
+        tool_id = self._tool_node(source or "unknown")
+        self.graph.upsert_edge(route_id, "DISCOVERED_BY", tool_id, trust="inferred",
+                               provenance=[{"source": "recon", "task_id": task_id}])
+        self._publish(kind="surface_note", key="scope-excluded:" + url,
+                      asset=urlsplit(url).hostname or "unknown",
+                      payload={"url": url, "surface_state": "scope_excluded",
+                               "scope_exclusion_reason": reason, "source": source},
+                      trust="inferred", task_id=task_id)
+
     def _record_asset(self, host: str, root: str, *, state: str, sources, task_id,
                       evidence_refs=(), reason=None):
         host_id = self.graph.upsert_node(
@@ -395,11 +412,16 @@ class ReconnaissancePipeline:
                     continue
                 host = (urlsplit(safe).hostname or "").lower()
                 if not _in_domain(host, root):
-                    report["excluded_urls"].append({"url": safe, "reason": "historical_url_outside_root_domain"})
+                    reason = "historical_url_outside_root_domain"
+                    report["excluded_urls"].append({"url": safe, "reason": reason})
+                    self._record_excluded_url(safe, source=obs.get("tool_id") or "archive",
+                                              reason=reason, task_id=task_id)
                     continue
                 scope_reason = self._scope_reason(safe)
                 if scope_reason:
                     report["excluded_urls"].append({"url": safe, "reason": scope_reason})
+                    self._record_excluded_url(safe, source=obs.get("tool_id") or "archive",
+                                              reason=scope_reason, task_id=task_id)
                     continue
                 names = data.get("query_param_names") or []
                 historical.append({"url": safe, "parameter_names": names,
@@ -528,10 +550,16 @@ class ReconnaissancePipeline:
                 continue
             host = (urlsplit(safe).hostname or "").lower()
             if not _in_domain(host, root):
+                reason = "crawler_url_outside_root_domain"
+                report["excluded_urls"].append({"url": safe, "reason": reason})
+                self._record_excluded_url(safe, source=obs.get("tool_id") or "crawler",
+                                          reason=reason, task_id=task_id)
                 continue
             scope_reason = self._scope_reason(safe)
             if scope_reason:
                 report["excluded_urls"].append({"url": safe, "reason": scope_reason})
+                self._record_excluded_url(safe, source=obs.get("tool_id") or "crawler",
+                                          reason=scope_reason, task_id=task_id)
                 continue
             all_urls.append({"url": safe, "parameter_names": data.get("query_param_names") or [],
                              "source": obs.get("tool_id"), "state": "currently_observed"})
