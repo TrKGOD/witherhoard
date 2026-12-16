@@ -29,10 +29,22 @@ class AuthSessionPropagationTests(unittest.TestCase):
         self.assertNotIn("Authorization", fields)
         self.assertNotIn("Cookie", fields)
 
-    def test_paired_identity_comparison_does_not_reuse_one_task_session(self):
+    def test_paired_identity_comparison_accepts_two_distinct_sessions(self):
+        self.executor.auth_sessions["admin"] = "sess_abcdef0123456789abcdef0123456789"
+        self.assertIsNone(self.executor._needs_credentials("tester", "admin"))
+        self.assertTrue(self.executor._identities_distinct("tester", "admin"))
+
+    def test_paired_session_and_header_identity_fails_closed(self):
         result = self.executor._needs_credentials("tester", "admin")
-        self.assertEqual(result["reason"], "paired_session_auth_requires_two_independent_tasks")
+        self.assertEqual(result["reason"], "paired_session_and_header_credentials_cannot_be_compared_safely")
         self.assertTrue(result["needs"])
+
+    def test_same_session_cannot_be_reused_for_two_identities(self):
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            _validated_auth_sessions({
+                "tester": "sess_0123456789abcdef0123456789abcdef",
+                "admin": "sess_0123456789abcdef0123456789abcdef",
+            }, {"tester", "admin"})
 
     def test_missing_identity_session_remains_an_evidence_request(self):
         result = self.executor._needs_credentials("anonymous")
