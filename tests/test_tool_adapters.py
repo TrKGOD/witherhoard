@@ -106,10 +106,10 @@ class CatalogHonestyTests(unittest.TestCase):
         katana = self.registry.get("katana")
         argv = katana.spec.build_argv({
             "url": "https://app.example.com", "depth": 2, "concurrency": 2,
-            "rate_limit": 2, "scope": r"^https?://app\\.example\\.com(?::[0-9]+)?/"
+            "rate_limit": 2, "scope": r"^https?://app\.example\.com(?::[0-9]+)?/"
         })
         self.assertIn("-cs", argv)
-        self.assertIn(r"^https?://app\\.example\\.com(?::[0-9]+)?/", argv)
+        self.assertIn(r"^https?://app\.example\.com(?::[0-9]+)?/", argv)
         self.assertIn("-dr", self.registry.get("hakrawler").spec.command)
 
     def test_availability_is_honest_not_fabricated(self):
