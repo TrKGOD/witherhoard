@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from core.intelligence.bus import DiscoveryBus
 from core.browser.routes import normalize_route
 from core.store import utc_now
+from core.redaction import is_sensitive_name
 
 
 _DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -506,7 +507,7 @@ class ReconnaissancePipeline:
                                               reason=scope_reason, task_id=task_id,
                                               evidence_refs=obs.get("evidence_refs") or [])
                     continue
-                names = data.get("query_param_names") or []
+                names = _safe_parameter_names(data.get("query_param_names"))
                 historical.append({"url": safe, "parameter_names": names,
                                    "source": obs.get("tool_id"), "state": "historical_only",
                                    "evidence_refs": obs.get("evidence_refs") or []})
@@ -650,7 +651,7 @@ class ReconnaissancePipeline:
                                           reason=scope_reason, task_id=task_id,
                                           evidence_refs=obs.get("evidence_refs") or [])
                 continue
-            all_urls.append({"url": safe, "parameter_names": data.get("query_param_names") or [],
+            all_urls.append({"url": safe, "parameter_names": _safe_parameter_names(data.get("query_param_names")),
                              "source": obs.get("tool_id"), "state": "currently_observed",
                              "evidence_refs": obs.get("evidence_refs") or []})
         all_urls = self._dedupe_urls(all_urls)[:self.config.max_urls]
@@ -836,11 +837,11 @@ class ReconnaissancePipeline:
                 sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
                 merged[key] = {**item, "url": url, "sources": sorted(set(sources)),
                                "evidence_refs": sorted(set(item.get("evidence_refs") or [])),
-                               "parameter_names": sorted(set(item.get("parameter_names") or []))}
+                               "parameter_names": _safe_parameter_names(item.get("parameter_names"))}
             else:
                 existing["parameter_names"] = sorted(
                     set(existing.get("parameter_names") or []) |
-                    set(item.get("parameter_names") or []))
+                    set(_safe_parameter_names(item.get("parameter_names"))))
                 sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
                 existing["sources"] = sorted(set(existing.get("sources") or []) | set(sources))
                 existing["evidence_refs"] = sorted(
