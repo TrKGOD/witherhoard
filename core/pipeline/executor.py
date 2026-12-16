@@ -79,6 +79,8 @@ def _validated_auth_sessions(mapping, authorized_identity_ids):
             raise ValueError("Authentication session identity is not pre-authorized by the engagement")
         if not isinstance(session_id, str) or not re.fullmatch(r"sess_[0-9a-f]{32}", session_id):
             raise ValueError("Authentication session must be an opaque session ID, not credential material")
+        if session_id in checked.values():
+            raise ValueError("An authentication session cannot be reused across identities")
         checked[identity] = session_id
     return checked
 
@@ -182,14 +184,32 @@ class PipelineExecutor:
             "authorized_identity_ids": [identity],
         }
 
+    def _identities_distinct(self, first, second):
+        if first == second:
+            return False
+        first_session = self.auth_sessions.get(first)
+        second_session = self.auth_sessions.get(second)
+        if first_session or second_session:
+            # Mixed session/header comparisons cannot prove the underlying credentials differ.
+            return bool(first_session and second_session and first_session != second_session)
+        return self.identities.distinct(first, second)
+
     def _needs_credentials(self, *identities):
         # One task carries one session identity. Never reuse a session for the other side
         # of a paired authorization comparison.
         if len(identities) > 1 and any(i in self.auth_sessions for i in identities):
-            return {"reason": "paired_session_auth_requires_two_independent_tasks", "needs": [
-                evidence_request("separate_authenticated_identity_tasks",
-                                 "paired comparisons need a distinct broker task per session",
-                                 identities=list(identities))]}
+            if not all(i in self.auth_sessions for i in identities):
+                return {"reason": "paired_session_and_header_credentials_cannot_be_compared_safely",
+                        "needs": [evidence_request(
+                            "consistent_pair_credential_types",
+                            "paired comparisons with sessions require two separately provisioned auth sessions",
+                            identities=list(identities))]}
+            if len({self.auth_sessions[i] for i in identities}) != len(identities):
+                return {"reason": "paired_identities_must_use_distinct_sessions",
+                        "needs": [evidence_request(
+                            "distinct_auth_sessions",
+                            "each identity must use a different engagement-bound session",
+                            identities=list(identities))]}
         missing = [i for i in identities if not self._has_credentials(i)]
         if missing:
             return {"reason": "identity_credentials_not_provisioned", "needs": [evidence_request(
@@ -229,7 +249,7 @@ class PipelineExecutor:
         missing = self._needs_credentials(actor, owner)
         if missing:
             return missing
-        if not self.identities.distinct(owner, actor):
+        if not self._identities_distinct(owner, actor):
             return {"reason": "identities_share_credentials", "needs": [evidence_request(
                 "distinct_identity_credentials", "the two identities must use different credential references")]}
         path = attrs["path"]
@@ -295,7 +315,7 @@ class PipelineExecutor:
         missing = self._needs_credentials(actor, baseline)
         if missing:
             return missing
-        if not self.identities.distinct(baseline, actor):
+        if not self._identities_distinct(baseline, actor):
             return {"reason": "identities_share_credentials", "needs": [evidence_request(
                 "distinct_identity_credentials", "the two identities must use different credential references")]}
         return {"url": attrs["origin"].rstrip("/") + attrs["path"], "method": method, "endpoint": node,
