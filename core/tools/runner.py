@@ -38,9 +38,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
-from core.active_executor import _application_match, _host_matches, _ip_in_scope
+from core.active_executor import _application_match, _host_matches, _ip_in_scope, _is_sensitive_name
 from core.evidence import EvidenceError, EvidenceVault
 from core.netpolicy import DestinationDenied, EgressPolicy, resolve_all
 from core.orchestration import _scope_assets
@@ -58,6 +58,84 @@ from core.workers.tools import ToolSpec
 #: from `http-read-only` on purpose: approving brokered read-only HTTP is a different decision
 #: from approving third-party binaries that make their own connections, and an operator who
 #: approved the first has not thereby approved the second.
+
+_SENSITIVE_HEADERS = frozenset({
+    "cookie", "set-cookie", "authorization", "proxy-authorization",
+    "x-api-key", "x-auth-token", "x-csrf-token",
+})
+_SAFE_HEADERS = frozenset({
+    "server", "content-type", "cache-control", "strict-transport-security",
+    "x-content-type-options", "x-frame-options", "content-security-policy",
+    "access-control-allow-origin", "access-control-allow-methods",
+    "access-control-allow-headers", "referrer-policy", "permissions-policy",
+    "location",
+})
+
+
+def _safe_artifact_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return value
+        names = []
+        for name, _ in parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=100):
+            if name and not _is_sensitive_name(name):
+                names.append(quote(name, safe="[]"))
+        query = "&".join(name + "=" for name in sorted(set(names)))
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+    except (TypeError, ValueError):
+        return value
+
+
+def _sanitize_artifact_value(value, key=""):
+    lowered = str(key).lower().replace("_", "-")
+    if lowered in _SENSITIVE_HEADERS or _is_sensitive_name(lowered):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        cleaned = {}
+        for name, item in value.items():
+            normalized = str(name).lower().replace("_", "-")
+            if normalized in _SENSITIVE_HEADERS or _is_sensitive_name(normalized):
+                continue
+            if lowered in {"header", "headers", "response-header", "response-headers"}:
+                if normalized not in _SAFE_HEADERS:
+                    continue
+                if normalized == "location" and isinstance(item, str):
+                    cleaned[name] = _safe_artifact_url(item)
+                else:
+                    cleaned[name] = _sanitize_artifact_value(item, name)
+            elif normalized in {"url", "matched-at", "matched-at-url", "redirect"} and isinstance(item, str):
+                cleaned[name] = _safe_artifact_url(item)
+            else:
+                cleaned[name] = _sanitize_artifact_value(item, name)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_artifact_value(item, key) for item in value]
+    if isinstance(value, str):
+        return re.sub(r"https?://[^\s\"'<>]+",
+                      lambda match: _safe_artifact_url(match.group(0).rstrip(".,);")),
+                      value)
+    return value
+
+
+def _sanitize_artifact_text(raw: bytes) -> bytes:
+    text = raw.decode("utf-8", "replace")
+    lines = []
+    for line in text.splitlines():
+        try:
+            parsed = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            safe = re.sub(
+                r"(?im)^(set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-auth-token):.*$",
+                r"\1: [REDACTED]", line)
+            safe = re.sub(r"https?://[^\s\"'<>]+",
+                          lambda match: _safe_artifact_url(match.group(0).rstrip(".,);")), safe)
+            lines.append(safe)
+        else:
+            lines.append(json.dumps(_sanitize_artifact_value(parsed), sort_keys=True))
+    return ("\n".join(lines)).encode("utf-8")
+
+
 TOOL_EXECUTION_CLASS = "tool-assisted-discovery"
 
 #: The rules key by which an operator attests that worker egress is actually contained on this
@@ -303,7 +381,7 @@ class CapabilityRunner:
             return {"evidence": None, "evidence_error": "the tool produced no artifact"}
         source = Path(worker.workdir) / result.artifact
         try:
-            payload = source.read_bytes()
+            payload = _sanitize_artifact_text(source.read_bytes())
         except OSError as exc:
             return {"evidence": None, "evidence_error": "artifact unreadable: " + str(exc)[:120]}
         if not payload:
@@ -312,7 +390,7 @@ class CapabilityRunner:
         try:
             stored = self.vault.capture(
                 self.engagement_id, "tool_output", result.artifact, payload,
-                captured_by=self.AGENT, redacted=False, task_id=task_id)
+                captured_by=self.AGENT, redacted=True, task_id=task_id)
         except (EvidenceError, OSError) as exc:
             return {"evidence": None, "evidence_error": "capture failed: " + redact(str(exc))[:120]}
         return {"evidence": {"evidence_id": stored["evidence_id"],
