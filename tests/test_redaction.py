@@ -41,6 +41,16 @@ class FreeTextRedactionTests(unittest.TestCase):
         unsigned = ".".join(["eyJhbGciOiJub25lIn0", payload, ""])
         self.assertNotIn(payload, redact(unsigned))
 
+    def test_url_query_values_and_sensitive_parameter_names_are_removed(self):
+        raw = "https://app.example.test/items?id=42&token=private&search=alice#fragment"
+        clean, counts = redact_with_counts(raw)
+        self.assertEqual(clean, "https://app.example.test/items?id=&search=")
+        self.assertNotIn("42", clean)
+        self.assertNotIn("private", clean)
+        self.assertNotIn("token", clean)
+        self.assertNotIn("alice", clean)
+        self.assertEqual(counts.get("url_query_values"), 1)
+
     def test_private_key_block_and_url_credentials(self):
         key = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJB\n-----END RSA PRIVATE KEY-----"
         self.assertNotIn("MIIBOgIBAAJB", redact("x\n" + key + "\ny"))
