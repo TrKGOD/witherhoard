@@ -401,7 +401,10 @@ class ReconnaissancePipeline:
                      "form_observed": True, "state_changing": bool(form.get("state_changing")),
                      "destructive": bool(form.get("destructive")),
                      "auto_submit_allowed": bool(form.get("auto_submit_allowed")),
-                     "source_route": form.get("source_route")},
+                     "source_route": form.get("source_route"),
+                     "recon_leads": classify_endpoint(url, _safe_parameter_names(
+                         [field.get("name") for field in (form.get("fields") or []) if isinstance(field, dict)]
+                         + list(form.get("hidden_field_names") or [])))},
             trust="observed", evidence_refs=evidence_refs, task_id=task_id)
 
         fields = list(form.get("fields") or [])
