@@ -35,7 +35,9 @@
       "end": null
     },
     "target_concurrency": 1,
-    "agent_concurrency": 4
+    "agent_concurrency": 4,
+    "tool_egress_controls_attested": false,
+    "tool_request_budget_attested": false
   },
   "contacts": {
     "technical": null,
