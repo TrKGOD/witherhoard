@@ -95,6 +95,23 @@ class CatalogHonestyTests(unittest.TestCase):
         self.assertEqual(self.registry.get("subfinder").execution_profile, PASSIVE)
         self.assertEqual(self.registry.get("nuclei").execution_profile, ACTIVE_CONTROLLED)
 
+    def test_stdin_contracts_and_version_probes_are_explicit(self):
+        self.assertTrue(self.registry.get("waybackurls").spec.accepts_stdin)
+        self.assertTrue(self.registry.get("hakrawler").spec.accepts_stdin)
+        self.assertTrue(self.registry.get("uro").spec.accepts_stdin)
+        self.assertFalse(self.registry.get("httpx").spec.accepts_stdin)
+        self.assertTrue(all(tool.version_args for tool in self.registry.list()))
+
+    def test_crawlers_have_explicit_bounds_and_scope(self):
+        katana = self.registry.get("katana")
+        argv = katana.spec.build_argv({
+            "url": "https://app.example.com", "depth": 2, "concurrency": 2,
+            "rate_limit": 2, "scope": r"^https?://app\\.example\\.com(?::[0-9]+)?/"
+        })
+        self.assertIn("-cs", argv)
+        self.assertIn(r"^https?://app\\.example\\.com(?::[0-9]+)?/", argv)
+        self.assertIn("-dr", self.registry.get("hakrawler").spec.command)
+
     def test_availability_is_honest_not_fabricated(self):
         # Binaries are not bundled; every tool must report its real status, never 'available'.
         for definition in self.registry.list():
