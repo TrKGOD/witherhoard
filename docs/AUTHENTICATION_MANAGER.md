@@ -50,7 +50,7 @@ Generate a vault key and provision it out-of-band:
 
 ```bash
 python scripts/auth.py genkey
-export HACKBOT_AUTH_VAULT_KEY='...'
+export WITHERHOARD_AUTH_VAULT_KEY='...'
 ```
 
 Register an identity using a local JSON config containing environment-variable references only:
