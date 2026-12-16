@@ -145,7 +145,8 @@ def main():
             elif args.command == "revoke":
                 _authorized_identity(workflow, args.engagement_id, args.identity_id)
                 manager.revoke(args.session_id, args.identity_id)
-                print(json.dumps({"session_id": args.session_id, "revoked": True}))
+                print(json.dumps({"session_id": args.session_id, "status": "locally_revoked",
+                                  "provider_revocation": "not_attempted"}))
             elif args.command == "rotate-keys":
                 # All-or-nothing: one undecryptable row aborts the transaction and nothing is rewritten.
                 print(json.dumps({"sessions_re_encrypted": store.rotate_keys()}))
