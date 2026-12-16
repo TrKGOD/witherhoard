@@ -189,7 +189,9 @@ class ReconnaissancePipeline:
         return result, observations
 
     def _scope_reason(self, target: str) -> str | None:
-        return self.tools._scope_gate(target)
+        # This is a metadata-only membership check. CapabilityRunner performs the full
+        # DNS/EgressPolicy validation only after the request-budget attestation is present.
+        return self.tools._scope_asset_gate(target)
 
     def _publish(self, *, kind, key, asset, payload, trust, evidence_refs=(), task_id):
         return self.bus.publish(
