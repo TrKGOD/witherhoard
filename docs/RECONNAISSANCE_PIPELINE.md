@@ -158,3 +158,7 @@ Brokered Playwright discovery also projects observed forms into the graph and pl
 ### Planner handoff and authorization gates
 
 Endpoint classifications are stored on canonical graph endpoint nodes as investigation leads, not findings. The adaptive planner can derive an authentication/session hypothesis from login, logout, SSO and session routes. That hypothesis uses the `web-authentication-session` test class and is blocked unless an authorized test identity is present; state-changing methods remain subject to the engagement's operator-approval policy. Administrative-route classifications remain authorization investigation leads; BOLA/BFLA execution still depends on the existing identity/object graph and policy gates. Query parameters and HTML form fields use distinct graph parameter locations. JSON-body parameter extraction is not currently inferred from browser traffic because the brokered browser transport does not capture request bodies.
+
+### HTTP probing scope limit
+
+HTTP probing defaults to the explicitly supplied root domain only. Discovered subdomains are DNS-resolved after scope validation, but are not sent to httpx or crawlers unless the operator explicitly opts in with `--recon-probe-subdomains` (or `probe_discovered_subdomains: true` in the recon config). `max_probe_hosts`/`--recon-max-probe-hosts` independently caps the number of hosts sent to HTTP probing. Assets skipped by this policy appear in `unprobed_assets` with a reason. Out-of-scope assets remain excluded before any network request.
