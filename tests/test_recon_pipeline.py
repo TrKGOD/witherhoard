@@ -3,6 +3,7 @@ import unittest
 
 from core.graph.schema import validate_edge
 from core.recon.pipeline import ReconConfig, ReconError, _domain, _in_domain, _parameter_names, _safe_url, classify_endpoint, ReconnaissancePipeline
+from core.tools.runner import _sanitize_artifact_text
 
 
 class ReconNormalizationTests(unittest.TestCase):
@@ -49,6 +50,16 @@ class ReconNormalizationTests(unittest.TestCase):
         self.assertEqual(items[0]["url"], "https://app.example.com/a")
         self.assertEqual(items[0]["state"], "currently_observed")
         self.assertEqual(items[0]["parameter_names"], ["id", "q"])
+
+    def test_raw_artifact_redacts_query_values_and_sensitive_headers(self):
+        raw = (b'{"url":"https://app.example.com/item?id=42&token=secret",'
+               b'"header":{"Content-Type":"application/json","Set-Cookie":"sid=private"}}')
+        safe = _sanitize_artifact_text(raw).decode()
+        self.assertIn("id=", safe)
+        self.assertNotIn("42", safe)
+        self.assertNotIn("secret", safe)
+        self.assertNotIn("sid=private", safe)
+        self.assertIn("application/json", safe)
 
     def test_graph_supports_recon_relationships_without_authorization_edges(self):
         validate_edge("SUBDOMAIN_OF", "host", "host")
