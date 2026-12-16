@@ -305,7 +305,7 @@ class CapabilityRunner:
 
     def run(self, capability: str, *, target: str, task_id: str, vulnerability_class=None,
             max_profile=None, wordlist: str | None = None, operator_approved: bool = False,
-            covered_capabilities=()) -> dict:
+            covered_capabilities=(), stdin_data: bytes | str | None = None) -> dict:
         """Run every authorized, available tool for ``capability`` against ``target``.
 
         Returns the decision for each tool, whether it ran or not and why, so a refusal is
@@ -351,7 +351,8 @@ class CapabilityRunner:
                 result = adapter_for(definition).execute(
                     manager, worker, definition, params,
                     allowed_tools=[definition.spec.tool_id], policy=self.policy,
-                    auto_selected=not operator_approved, operator_approved=operator_approved)
+                    auto_selected=not operator_approved, operator_approved=operator_approved,
+                    stdin_data=stdin_data)
                 captured = self._vault_artifact(worker, definition, result, task_id=task_id)
             except (WorkerError, RuntimeError, OSError) as exc:
                 run.reason = "execution_refused"
