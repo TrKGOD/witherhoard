@@ -148,11 +148,19 @@ class ReconOrchestrationTests(unittest.TestCase):
                                    "observation_id": obs_id}
                     ran = ["katana"]
                 elif capability == "url_normalization":
-                    observation = {"observation_type": "route", "tool_id": "uro",
-                                   "data": {"url": "https://example.com/login",
-                                            "query_param_names": ["next"]},
-                                   "observation_id": obs_id}
+                    urls = (stdin_data or {}).get("uro", "").splitlines()
+                    observations = [
+                        {"observation_type": "route", "tool_id": "uro",
+                         "data": {"url": url}, "observation_id": f"{obs_id}-{index}"}
+                        for index, url in enumerate(urls)
+                    ]
+                    self.observations.items.extend(observations)
                     ran = ["uro"]
+                    return {"capability": capability, "target": target, "ran": ran,
+                            "refused": None,
+                            "runs": [{"tool_id": "uro",
+                                      "observation_ids": [item["observation_id"] for item in observations],
+                                      "detail": {}}]}
                 else:
                     observation = {"observation_type": "subdomain", "tool_id": "subfinder",
                                    "data": {"host": "api.example.com"},
