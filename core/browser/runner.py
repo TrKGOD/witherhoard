@@ -136,7 +136,7 @@ class BrowserIntelligenceRunner:
 
     # -- network -----------------------------------------------------------
     def _ingest_network(self, page: PageObservation):
-        self.evidence_refs.update(str(ref) for ref in page.evidence_refs if ref)
+        self.evidence_refs.update(str(ref) for ref in (page.evidence_refs or ()) if ref)
         for raw in page.network or ():
             if not isinstance(raw, dict) or not raw.get("url"):
                 continue
@@ -145,7 +145,7 @@ class BrowserIntelligenceRunner:
                     self.coverage.record_blocked(_safe_coverage_target(str(raw["url"])), "request_budget_exhausted")
                 return
             self._requests_captured += 1
-            self.evidence_refs.update(str(ref) for ref in raw.get("evidence_refs", []) if ref)
+            self.evidence_refs.update(str(ref) for ref in (raw.get("evidence_refs") or ()) if ref)
             url = str(raw["url"])
             allowed, reason = self.scope.check(url)
             if not allowed or raw.get("blocked"):
