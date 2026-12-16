@@ -762,8 +762,11 @@ class ReconnaissancePipeline:
                                   task_id=task_id)
 
         report["live_urls"] = live
-        report["evidence_refs"] = sorted({ref for observation in self._observations.values()
-                                           for ref in (observation.get("evidence_refs") or []) if ref})
+        evidence_refs = {ref for observation in self._observations.values()
+                         for ref in (observation.get("evidence_refs") or []) if ref}
+        evidence_refs.update(ref for item in normalized
+                             for ref in (item.get("evidence_refs") or []) if ref)
+        report["evidence_refs"] = sorted(evidence_refs)
         report["endpoints"] = sorted(set(report["endpoints"]))
         report["endpoint_leads"] = self._dedupe_leads(report["endpoint_leads"])
         ran_any = any(item.get("ran") is True or bool(item.get("ran")) for item in report["tools"])
