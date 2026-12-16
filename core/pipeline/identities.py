@@ -22,7 +22,9 @@ class IdentityDirectory:
     def __init__(self, mapping: dict):
         self._mapping: dict[str, dict[str, str]] = {}
         for identity, headers in (mapping or {}).items():
-            if not isinstance(identity, str) or not identity.strip() or not isinstance(headers, dict) or not headers:
+            if (not isinstance(identity, str) or not identity.strip() or len(identity) > 512
+                    or "\r" in identity or "\n" in identity
+                    or not isinstance(headers, dict) or not headers):
                 raise IdentityDirectoryError("Each identity needs a non-empty header -> environment-variable mapping")
             checked = {}
             for header, env_name in headers.items():

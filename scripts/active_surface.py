@@ -14,12 +14,13 @@ import uuid
 from collections import deque
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.active_executor import ActiveExecutionError, ActiveHTTPExecutor, _resolve_and_authorize
+from core.active_executor import (ActiveExecutionError, ActiveHTTPExecutor, _is_sensitive_name,
+                                  _resolve_and_authorize)
 from core.orchestration import Workflow
 from core.pathsafe import is_link_like
 
@@ -55,6 +56,8 @@ ROUTE_PATTERNS = [
     re.compile(r"""(?:fetch|axios\.(?:get|post|put|delete|patch)|open)\s*\(\s*['"`]([^'"`]{1,500})""", re.I),
     re.compile(r"""(?:url|endpoint|baseURL|path)\s*[:=]\s*['"`]([^'"`]{1,500})""", re.I),
     re.compile(r"""['"`]((?:/api/|/graphql\b|/v[0-9]+/)[^'"`\s]{0,300})['"`]""", re.I),
+    # Generic quoted absolute-path literals; candidates are validated separately for origin/scope.
+    re.compile(r"""['"`](/[A-Za-z0-9_./?&=%{}\[\]~:@-]{1,500})['"`]"""),
 ]
 SINK_PATTERNS = {
     "dom-xss-sink": re.compile(r"\b(?:innerHTML|outerHTML|document\.write)\b", re.I),
@@ -124,7 +127,7 @@ def _parse_allowed_methods(value):
 
 
 
-def _request(executor, engagement_id, task_id, target, purpose, headers=None, method="GET", secret_headers=None):
+def _request(executor, engagement_id, task_id, target, purpose, headers=None, method="GET", secret_headers=None, identity_label=None):
     if method not in {"GET", "OPTIONS"}:
         raise ActiveExecutionError("Surface discovery supports only GET and OPTIONS")
     task = executor.workflow.store.connection.execute(
@@ -136,6 +139,11 @@ def _request(executor, engagement_id, task_id, target, purpose, headers=None, me
     task_data = json.loads(task["input_json"])
     if task_data.get("active_testing") is not True:
         raise ActiveExecutionError("Discovery requires an active_testing task")
+    if identity_label is not None:
+        if (not isinstance(identity_label, str) or not identity_label or len(identity_label) > 512
+                or "\r" in identity_label or "\n" in identity_label
+                or identity_label not in set(task_data.get("authorized_identity_ids", []))):
+            raise ActiveExecutionError("Identity label must be a single-line, pre-authorized task identity")
     request_id = "surf-" + uuid.uuid4().hex[:20]
     manifest = {
         "request_id": request_id,
@@ -148,6 +156,8 @@ def _request(executor, engagement_id, task_id, target, purpose, headers=None, me
         "max_response_bytes": 65536,
         "follow_redirects": True,
     }
+    if identity_label is not None:
+        manifest["identity_label"] = identity_label
     raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     root = executor.project_root          # the executor's project, not the module-level repo ROOT
     request_dir = root / ".local" / "requests"
@@ -173,9 +183,83 @@ def _request(executor, engagement_id, task_id, target, purpose, headers=None, me
             engagement_id, "active-surface-discovery", "surface.request_manifest_generated",
             {"task_id": task_id, "request_id": request_id, "path": rel,
              "sha256": hashlib.sha256(raw).hexdigest(), "target": urlsplit(target).hostname,
-             "method": "GET"},
+             "method": method},
         )
     return executor.execute_request_file(engagement_id, task_id, rel)
+
+
+_PARAM_NAME = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
+
+
+def _query_parameter_names(value):
+    """Return bounded query-key names only; discovered values are never retained or replayed."""
+    try:
+        pairs = parse_qsl(urlsplit(str(value).strip()).query, keep_blank_values=True, max_num_fields=100)
+    except (TypeError, ValueError):
+        return []
+    names = []
+    for name, _value in pairs:
+        if _PARAM_NAME.fullmatch(name) and not _is_sensitive_name(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def _resolve_openapi_ref(document, value):
+    """Resolve only bounded local OpenAPI JSON pointers; external refs are never fetched."""
+    if not isinstance(value, dict) or not isinstance(value.get("$ref"), str):
+        return value if isinstance(value, dict) else {}
+    ref = value["$ref"]
+    if not ref.startswith("#/") or len(ref) > 512:
+        return {}
+    node = document
+    for part in ref[2:].split("/")[:12]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            return {}
+        node = node[part]
+    return node if isinstance(node, dict) else {}
+
+
+def _openapi_body_parameter_names(document, operation):
+    """Extract safe JSON/form body field names from an OpenAPI operation, never values."""
+    request_body = _resolve_openapi_ref(document, operation.get("requestBody", {}))
+    content = request_body.get("content", {}) if isinstance(request_body, dict) else {}
+    names = set()
+    seen = set()
+
+    def collect(schema, depth=0):
+        if depth > 5 or not isinstance(schema, dict):
+            return
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            if ref in seen:
+                return
+            seen.add(ref)
+            resolved = _resolve_openapi_ref(document, schema)
+            collect(resolved, depth + 1)
+        properties = schema.get("properties", {})
+        if isinstance(properties, dict):
+            for name in properties:
+                if (_PARAM_NAME.fullmatch(str(name)) and not _is_sensitive_name(str(name))):
+                    names.add(str(name))
+        for key in ("allOf", "oneOf", "anyOf"):
+            for child in schema.get(key, []) if isinstance(schema.get(key, []), list) else []:
+                collect(child, depth + 1)
+
+    # OpenAPI 2.0 uses a single in: body parameter with a schema rather than requestBody.
+    parameters = operation.get("parameters", [])
+    if isinstance(parameters, list):
+        for parameter in parameters:
+            if isinstance(parameter, dict) and parameter.get("in") == "body":
+                collect(parameter.get("schema", {}))
+
+    for media_type, media in content.items():
+        media_type = str(media_type).lower()
+        if (media_type == "application/json" or media_type.endswith("+json")
+                or media_type in {"application/x-www-form-urlencoded", "multipart/form-data"}):
+            if isinstance(media, dict):
+                collect(media.get("schema", {}))
+    return sorted(names)
 
 
 def _analyse_js(text):
@@ -183,7 +267,13 @@ def _analyse_js(text):
     for pattern in ROUTE_PATTERNS:
         for match in pattern.findall(text):
             value = match.strip()
-            if value and not value.startswith(("data:", "javascript:", "#")):
+            # Reject obvious minifier fragments and dynamic expressions. URL/scope validation
+            # remains a separate mandatory step in _safe_path_url.
+            path_literal = value.startswith("/") and not value.startswith(("//", "/#"))
+            absolute_http = value.lower().startswith(("http://", "https://"))
+            if ((path_literal or absolute_http)
+                    and not any(token in value for token in (chr(36) + "{", "+", "|", "\\"))
+                    and not any(char.isspace() for char in value)):
                 routes.add(value)
     for name, pattern in SINK_PATTERNS.items():
         count = len(pattern.findall(text))
@@ -193,7 +283,7 @@ def _analyse_js(text):
 
 
 def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_depth=3, secret_headers=None,
-                  user_agent=None, project_root=None):
+                  user_agent=None, project_root=None, identity_label=None):
     if not 1 <= max_pages <= 100 or not 0 <= max_depth <= 4:
         raise ActiveExecutionError("Bounds are max_pages 1..100 and max_depth 0..4")
     target_url = _canonical(target_url)
@@ -233,6 +323,14 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                 queue.append((candidate, 1))
         visited, endpoints, inferred_endpoints, js_assets, findings, tech = set(), set(), set(), set(), [], {}
         api_operations, identity_metadata = [], {}
+        # Endpoint/method -> query parameter names. Values are intentionally discarded.
+        endpoint_params = {}
+
+        def record_params(resolved_url, raw_url, method="GET"):
+            names = _query_parameter_names(raw_url)
+            if resolved_url and names:
+                endpoint_params.setdefault((resolved_url, method.upper()), set()).update(names)
+
         evidence_refs = []
         page_count = 0
         blocked_requests = 0
@@ -242,7 +340,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                 continue
             visited.add(current)
             try:
-                result = _request(executor, engagement_id, task_id, current, "Same-origin page discovery and endpoint mapping", base_headers, secret_headers=auth_headers)
+                result = _request(executor, engagement_id, task_id, current, "Same-origin page discovery and endpoint mapping", base_headers, secret_headers=auth_headers, identity_label=identity_label)
             except ActiveExecutionError as exc:
                 blocked_requests += 1
                 findings.append({"type": "discovery-blocked", "url": current, "reason": str(exc)})
@@ -297,7 +395,13 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                                     "operation_id": operation.get("operationId"),
                                     "parameters": [
                                         {"name": p.get("name"), "in": p.get("in")}
-                                        for p in operation.get("parameters", []) if isinstance(p, dict)
+                                        for p in (operation.get("parameters", []) if isinstance(operation.get("parameters", []), list) else [])
+                                        if isinstance(p, dict) and p.get("name") and p.get("in") != "body"
+                                        and _PARAM_NAME.fullmatch(str(p["name"]))
+                                        and not _is_sensitive_name(str(p["name"]))
+                                    ] + [
+                                        {"name": name, "in": "body"}
+                                        for name in _openapi_body_parameter_names(spec, operation)
                                     ],
                                     "status": "documented_operation_not_executed",
                                 })
@@ -322,6 +426,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                     if resolved:
                         endpoints.add(resolved)
                         inferred_endpoints.add(resolved)
+                        record_params(resolved, route)
                 if indicators:
                     findings.extend([{"url": current, **item} for item in indicators])
                 if "sourceMappingURL=" in body:
@@ -342,6 +447,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                 resolved = _safe_path_url(current, link)
                 if resolved:
                     endpoints.add(resolved)
+                    record_params(resolved, link)
                     if depth < max_depth and _is_crawlable_page(resolved) and len(visited) + len(queue) < max_pages:
                         queue.append((resolved, depth + 1))
             for script in parser.scripts:
@@ -375,7 +481,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
         js_results = []
         for script_url in sorted(js_assets)[:min(10, max_pages - page_count)]:
             try:
-                js_result = _request(executor, engagement_id, task_id, script_url, "Static JavaScript endpoint and sink analysis", headers=base_headers, secret_headers=auth_headers)
+                js_result = _request(executor, engagement_id, task_id, script_url, "Static JavaScript endpoint and sink analysis", headers=base_headers, secret_headers=auth_headers, identity_label=identity_label)
                 evidence_refs.extend(js_result.get("evidence_refs", []))
                 js_body = js_result.get("response_excerpt") or ""
                 routes, indicators = _analyse_js(js_body)
@@ -384,6 +490,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                     if resolved:
                         endpoints.add(resolved)
                         inferred_endpoints.add(resolved)
+                        record_params(resolved, route)
                 js_results.append({"url": script_url, "status_code": js_result.get("status_code"), "route_count": len(routes), "indicators": indicators, "evidence_refs": js_result.get("evidence_refs", [])})
             except ActiveExecutionError as exc:
                 blocked_requests += 1
@@ -402,7 +509,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
             evidence_refs.extend(cors.get("evidence_refs", []))
         try:
             options = _request(executor, engagement_id, task_id, target_url,
-                               "Read-only HTTP OPTIONS capability observation", headers=base_headers, method="OPTIONS", secret_headers=auth_headers)
+                               "Read-only HTTP OPTIONS capability observation", headers=base_headers, method="OPTIONS", secret_headers=auth_headers, identity_label=identity_label)
         except ActiveExecutionError as exc:
             blocked_requests += 1
             options = {"blocked": str(exc)}
@@ -427,10 +534,16 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
             "status": "completed" if page_count and not blocked_requests else "partial",
             "blocked_requests": blocked_requests,
             "target": target_url,
+            "identity": identity_label,
             "pages_fetched": page_count,
             "pages_seen": len(visited),
             "observed_endpoints": sorted(endpoints - inferred_endpoints),
             "inferred_javascript_endpoints": sorted(inferred_endpoints),
+            "endpoint_parameters": [
+                {"url": url, "method": method, "parameter_names": sorted(names),
+                 "trust": "inferred" if url in inferred_endpoints else "observed"}
+                for (url, method), names in sorted(endpoint_params.items())
+            ],
             "endpoints": sorted(endpoints),
             "javascript_assets": sorted(js_assets),
             "javascript_analysis": js_results,

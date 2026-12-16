@@ -42,6 +42,7 @@ class PageObservation:
     actions: tuple = ()        # labels of observable actions on the page (for workflows)
     challenge: bool = False
     error: str | None = None
+    evidence_refs: tuple = ()
 
 
 class BrowserDriver:
@@ -83,9 +84,10 @@ def _pattern_marker(path: str) -> bool:
     return any(marker in path for marker in (":", "{", "}", "*"))
 
 
-def _strip_fragment(url: str) -> str:
+def _safe_coverage_target(url: str) -> str:
+    """Coverage needs the target path, never query values or client-side fragments."""
     parsed = urlsplit(url)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 
 
 class BrowserIntelligenceRunner:
@@ -105,6 +107,7 @@ class BrowserIntelligenceRunner:
         self.workflows: list[Workflow] = []
         self._requests_captured = 0
         self._failures = 0
+        self.evidence_refs: set[str] = set()
 
     # -- queue helpers -----------------------------------------------------
     def _enqueue(self, queue, queued_templates, visited_templates, raw_url, base, kind):
@@ -116,7 +119,10 @@ class BrowserIntelligenceRunner:
         template, _ = normalize_route(absolute)
         allowed, reason = self.scope.check(absolute)
         if not allowed:
-            self.coverage.record_blocked(_strip_fragment(absolute), reason or "out_of_scope")
+            self.coverage.record_blocked(_safe_coverage_target(absolute), reason or "out_of_scope")
+            return
+        if len(queued_templates) >= self.budget.max_pages * 20:
+            self.coverage.record_blocked(_safe_coverage_target(absolute), "route_budget_exhausted")
             return
         # Record the route as discovered regardless of whether it is a navigable concrete URL.
         self.routes.add(absolute, kind=kind, source="browser")
@@ -131,22 +137,26 @@ class BrowserIntelligenceRunner:
     # -- network -----------------------------------------------------------
     def _ingest_network(self, page: PageObservation):
         for raw in page.network or ():
-            if self._requests_captured >= self.budget.max_requests:
-                return
             if not isinstance(raw, dict) or not raw.get("url"):
                 continue
+            if self._requests_captured >= self.budget.max_requests:
+                if raw.get("block_reason") == "request_budget_exhausted":
+                    self.coverage.record_blocked(_safe_coverage_target(str(raw["url"])), "request_budget_exhausted")
+                return
+            self._requests_captured += 1
+            self.evidence_refs.update(str(ref) for ref in raw.get("evidence_refs", []) if ref)
             url = str(raw["url"])
             allowed, reason = self.scope.check(url)
-            if not allowed:
-                # The real driver aborts cross-origin requests; record the blocked attempt.
+            if not allowed or raw.get("blocked"):
+                # The real driver aborts out-of-scope and state-changing requests before send.
+                block_reason = reason or raw.get("block_reason") or "request_blocked"
                 self.network.ingest(raw, action="aborted", identity=self.identity,
-                                    blocked=True, block_reason=reason or "out_of_scope")
-                self.coverage.record_blocked(_strip_fragment(url), reason or "out_of_scope_request")
+                                    blocked=True, block_reason=block_reason)
+                self.coverage.record_blocked(_safe_coverage_target(url), block_reason)
                 continue
             observation = self.network.ingest(raw, action=raw.get("action"), identity=self.identity)
             if observation is None:
                 continue
-            self._requests_captured += 1
             self.coverage.record_request()
             self.coverage.record_endpoint(observation.endpoint_key)
             self.routes.add(url, methods=(observation.method,), kind="api", source="network")
@@ -197,7 +207,7 @@ class BrowserIntelligenceRunner:
 
             allowed, reason = self.scope.check(url)
             if not allowed:
-                self.coverage.record_blocked(_strip_fragment(url), reason or "out_of_scope")
+                self.coverage.record_blocked(_safe_coverage_target(url), reason or "out_of_scope")
                 continue
 
             try:
@@ -217,7 +227,7 @@ class BrowserIntelligenceRunner:
             final_allowed, final_reason = self.scope.check(final_url)
             if not final_allowed:
                 # Navigation left scope (e.g., cross-origin redirect): record and skip ingestion.
-                self.coverage.record_blocked(_strip_fragment(final_url), final_reason or "redirect_out_of_scope")
+                self.coverage.record_blocked(_safe_coverage_target(final_url), final_reason or "redirect_out_of_scope")
                 continue
             final_template, _ = normalize_route(final_url)
             visited_templates.add(final_template)
@@ -229,7 +239,7 @@ class BrowserIntelligenceRunner:
                 challenge_hit = True
                 if self.challenge_pause:
                     raise ChallengeRequired(final_template, self.identity)
-                self.coverage.record_blocked(_strip_fragment(final_url), "challenge_required")
+                self.coverage.record_blocked(_safe_coverage_target(final_url), "challenge_required")
                 continue
 
             self._ingest_network(page)
@@ -245,7 +255,7 @@ class BrowserIntelligenceRunner:
     def _report(self, seeds, pages_visited, challenge_hit) -> dict:
         return {
             "identity": self.identity,
-            "seeds": seeds,
+            "seeds": [_safe_coverage_target(str(seed)) for seed in seeds],
             "pages_visited": pages_visited,
             "routes": self.routes.normalized(),
             "network_observations": self.network.observations(),
@@ -257,6 +267,7 @@ class BrowserIntelligenceRunner:
             "budget": {"max_pages": self.budget.max_pages, "max_requests": self.budget.max_requests,
                        "max_failures": self.budget.max_failures},
             "generated_at": utc_now(),
+            "evidence_refs": sorted(self.evidence_refs),
             "note": _UNTRUSTED_NOTE,
         }
 

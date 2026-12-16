@@ -17,6 +17,8 @@ from scripts.active_surface import (
     _safe_path_url,
     _same_origin,
     _parse_allowed_methods,
+    _query_parameter_names,
+    _openapi_body_parameter_names,
 )
 
 
@@ -48,6 +50,7 @@ class ActiveSurfaceTests(unittest.TestCase):
     def test_static_javascript_analysis_finds_routes_and_sinks_without_execution(self):
         source = """
           fetch('/api/v2/profile');
+          fetch('https://app.example.test/api/v2/absolute');
           const endpoint = '/graphql';
           element.innerHTML = userInput;
           eval(payload);
@@ -55,10 +58,66 @@ class ActiveSurfaceTests(unittest.TestCase):
         """
         routes, indicators = _analyse_js(source)
         self.assertIn("/api/v2/profile", routes)
+        self.assertIn("https://app.example.test/api/v2/absolute", routes)
         self.assertIn("/graphql", routes)
         self.assertIn("dom-xss-sink", {item["type"] for item in indicators})
         self.assertIn("dynamic-code-execution", {item["type"] for item in indicators})
         self.assertIn("postmessage-wildcard", {item["type"] for item in indicators})
+
+    def test_query_parameter_extraction_keeps_names_and_discards_values(self):
+        self.assertEqual(
+            _query_parameter_names("/api/search?tenantId=private&page=2&empty=&tenantId=again"),
+            ["tenantId", "page", "empty"],
+        )
+        self.assertEqual(_query_parameter_names("/api/users"), [])
+        self.assertEqual(_query_parameter_names("javascript:alert(1)"), [])
+
+    def test_openapi_json_body_schema_extracts_only_non_sensitive_names(self):
+        document = {
+            "components": {"schemas": {"Update": {
+                "type": "object",
+                "properties": {
+                    "displayName": {"type": "string"},
+                    "password": {"type": "string"},
+                },
+            }}},
+        }
+        operation = {
+            "requestBody": {
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/Update"},
+                    },
+                },
+            },
+        }
+        self.assertEqual(_openapi_body_parameter_names(document, operation), ["displayName"])
+
+    def test_openapi_v2_body_parameter_schema_is_supported(self):
+        document = {
+            "definitions": {"Update": {
+                "type": "object",
+                "properties": {"displayName": {"type": "string"}, "secret": {"type": "string"}},
+            }},
+        }
+        operation = {
+            "parameters": [{
+                "name": "body", "in": "body",
+                "schema": {"$ref": "#/definitions/Update"},
+            }],
+        }
+        self.assertEqual(_openapi_body_parameter_names(document, operation), ["displayName"])
+
+    def test_openapi_body_parser_ignores_external_refs_and_non_json_content(self):
+        document = {}
+        external = {"requestBody": {"content": {"application/json": {
+            "schema": {"$ref": "https://attacker.invalid/schema.json"},
+        }}}}
+        text_only = {"requestBody": {"content": {"text/plain": {
+            "schema": {"type": "object", "properties": {"ignored": {"type": "string}}},
+        }}}}
+        self.assertEqual(_openapi_body_parameter_names(document, external), [])
+        self.assertEqual(_openapi_body_parameter_names(document, text_only), [])
 
     def test_options_allow_header_is_split_into_method_tokens(self):
         self.assertEqual(_parse_allowed_methods("GET, HEAD, OPTIONS, PATCH"),
@@ -84,7 +143,7 @@ class ActiveSurfaceIntegrationTests(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(inner):
                 if inner.path == "/assets/app.js":
-                    body = b"fetch('/api/v2/users'); element.innerHTML = inputValue;"
+                    body = b"fetch('/api/v2/users?tenantId=secret&page=2'); element.innerHTML = inputValue;"
                     content_type = "application/javascript"
                 elif inner.path == "/account":
                     body = b"<html><body>Public account landing</body></html>"
@@ -179,6 +238,9 @@ class ActiveSurfaceIntegrationTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertIn(f"http://127.0.0.1:{self.port}/account", result["observed_endpoints"])
         self.assertIn(f"http://127.0.0.1:{self.port}/api/v2/users", result["inferred_javascript_endpoints"])
+        params = next(item for item in result["endpoint_parameters"] if item["url"].endswith("/api/v2/users"))
+        self.assertEqual(params["parameter_names"], ["page", "tenantId"])
+        self.assertNotIn("secret", json.dumps(result["endpoint_parameters"]))
         self.assertIn(f"http://127.0.0.1:{self.port}/assets/app.js", result["javascript_assets"])
         self.assertIn("dom-xss-sink", {
             indicator["type"]

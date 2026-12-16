@@ -12,6 +12,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from core.browser.routes import normalize_route
+from core.redaction import is_sensitive_name as _is_sensitive_name
 
 
 def _origin_of(url: str) -> str:
@@ -36,8 +37,16 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
             created["endpoints"] += 1
         return nodes[key]
 
-    def parameter(node_id: str, method: str, template: str, name: str):
-        key = f"{method.upper()} {origin}{template}?{name}"
+    def parameter(node_id: str, method: str, template: str, name: str, location: str = "query"):
+        if not isinstance(name, str) or not name or _is_sensitive_name(name):
+            return
+        location = str(location or "query").lower()
+        if location == "formdata":
+            location = "form"
+        if location not in {"query", "path", "header", "cookie", "body", "form"}:
+            location = "other"
+        suffix = "?" if location == "query" else f"#{location}:"
+        key = f"{method.upper()} {origin}{template}{suffix}{name}"
         param = graph.upsert_node("parameter", key, label=name, trust="observed",
                                   provenance=[{"source": "discovery"}], confidence=0.5)
         graph.upsert_edge(node_id, "ACCEPTS", param, trust="observed",
@@ -55,7 +64,19 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
         template, _ = normalize_route(urlsplit(operation["url"]).path or "/")
         for item in operation.get("parameters", []):
             if item.get("name"):
-                parameter(node, operation.get("method", "GET"), template, str(item["name"]))
+                parameter(node, operation.get("method", "GET"), template, str(item["name"]),
+                          location=item.get("in", "query"))
+    # Query keys discovered in links and JavaScript call sites; values never enter the graph.
+    for item in report.get("endpoint_parameters", []):
+        method = str(item.get("method", "GET")).upper()
+        url = str(item.get("url", ""))
+        node = endpoint(method, url, item.get("trust", "observed"))
+        if node is None:
+            continue
+        template, _ = normalize_route(urlsplit(url).path or "/")
+        for name in item.get("parameter_names", []):
+            if isinstance(name, str) and name:
+                parameter(node, method, template, name, location="query")
     for observation in report.get("observations", []):
         if observation.get("type") != "form-observed":
             continue
@@ -64,5 +85,52 @@ def project_discovery(ingestor, report: dict, *, origin: str) -> dict:
             continue
         template, _ = normalize_route(urlsplit(observation["url"]).path or "/")
         for name in observation.get("parameter_names", []):
-            parameter(node, observation.get("method", "GET"), template, str(name))
+            parameter(node, observation.get("method", "GET"), template, str(name), location="form")
     return created
+
+
+def compare_identity_discovery_reports(identity_a: str, report_a: dict,
+                                       identity_b: str, report_b: dict) -> dict:
+    """Compare broker-observed surfaces for two pre-authorized identities.
+
+    Differences are reachability observations only; they do not establish an authorization
+    flaw. Endpoints are normalized so dynamic path identifiers do not inflate the diff.
+    """
+    def surface(report):
+        endpoints = set()
+        for key in ("observed_endpoints", "inferred_javascript_endpoints"):
+            for url in report.get(key, []):
+                parsed = urlsplit(str(url))
+                if parsed.scheme and parsed.netloc:
+                    endpoints.add(("GET", _origin_of(str(url)), normalize_route(parsed.path or "/")[0]))
+        for operation in report.get("api_operations", []):
+            url = str(operation.get("url", ""))
+            parsed = urlsplit(url)
+            if parsed.scheme and parsed.netloc:
+                endpoints.add((str(operation.get("method", "GET")).upper(),
+                               _origin_of(url), normalize_route(parsed.path or "/")[0]))
+        parameters = set()
+        for item in report.get("endpoint_parameters", []):
+            url = str(item.get("url", ""))
+            parsed = urlsplit(url)
+            if not parsed.scheme or not parsed.netloc:
+                continue
+            method = str(item.get("method", "GET")).upper()
+            template = normalize_route(parsed.path or "/")[0]
+            for name in item.get("parameter_names", []):
+                if isinstance(name, str) and name and not _is_sensitive_name(name):
+                    parameters.add((method, _origin_of(url), template, name))
+        return endpoints, parameters
+
+    endpoints_a, parameters_a = surface(report_a)
+    endpoints_b, parameters_b = surface(report_b)
+    return {
+        "identity_a": identity_a,
+        "identity_b": identity_b,
+        "endpoints_only_a": [list(item) for item in sorted(endpoints_a - endpoints_b)],
+        "endpoints_only_b": [list(item) for item in sorted(endpoints_b - endpoints_a)],
+        "endpoints_shared": [list(item) for item in sorted(endpoints_a & endpoints_b)],
+        "parameters_only_a": [list(item) for item in sorted(parameters_a - parameters_b)],
+        "parameters_only_b": [list(item) for item in sorted(parameters_b - parameters_a)],
+        "note": "Observed reachability differences are investigation leads, not confirmed authorization findings.",
+    }

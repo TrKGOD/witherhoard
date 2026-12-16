@@ -18,8 +18,9 @@ reports the result. The planner decides *what* to test, the executor *does* it, 
 """
 from __future__ import annotations
 
+import json
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from core.execution_ledger import ExecutionLedger
 from core.graph.ingest import GraphIngestor
@@ -36,6 +37,7 @@ class AssessmentPipeline:
                  execution_driver=None, coverage: bool = True, retest: bool = True):
         self.workflow = workflow
         self.engagement_id = engagement_id
+        self.identities = identities
         self.budget = budget
         # Whether `run` checks claimed fixes. On by default: a `resolved` finding that was never
         # retested is the one case where retesting unasked is right, and before `core.regression
@@ -74,23 +76,41 @@ class AssessmentPipeline:
         """Project an existing discovery report into the graph."""
         return project_discovery(self.ingestor, report, origin=origin)
 
-    def discover(self, url: str, *, max_pages: int = 10, max_depth: int = 2) -> dict:
-        """Run the guarded same-origin discovery runner for ``url`` and project what it saw."""
+    def discover(self, url: str, *, max_pages: int = 10, max_depth: int = 2,
+                 identity: str | None = None) -> dict:
+        """Run brokered same-origin discovery, optionally under one pre-authorized identity."""
         from scripts.active_surface import run_discovery      # imported late: the runner pulls in the broker
         parsed = urlsplit(url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         subset = self.executor._scope_subset(url)
         if not subset:
             raise ValueError("The discovery target is not covered by an explicit engagement asset")
+        secret_headers = None
+        identity_fields = {}
+        if identity is not None:
+            if identity not in self.identities.known():
+                raise ValueError("Unknown configured identity: " + identity)
+            rules_row = self.workflow.store.connection.execute(
+                "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
+            ).fetchone()
+            rules = json.loads(rules_row["rules_json"])
+            if identity not in set(rules.get("authorized_identity_ids") or []):
+                raise ValueError("Identity is not pre-authorized by this engagement: " + identity)
+            secret_headers = self.identities.secret_headers(identity)
+            # Header-only identity references are broker-resolved from environment variables;
+            # do not claim a browser-auth session unless a real auth_session_id exists.
+            identity_fields = {"authorized_identity_ids": [identity]}
         created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
             "task_key": "pipeline-discovery-" + uuid.uuid4().hex[:10], "agent": "recon-agent",
             "objective": "Same-origin surface discovery for " + origin,
             "completion_criteria": ["Surface mapped through the broker with evidence"],
-            "scope_subset": subset, "domain": "web", "skill_tags": ["passive-recon"], "active_testing": True}]})
+            "scope_subset": subset, "domain": "web", "skill_tags": ["passive-recon"],
+            "active_testing": True, **identity_fields}]})
         task_id = created[0]["task_id"]
         self.workflow.start_task(task_id, model="deterministic-pipeline")
         report = run_discovery(self.workflow.store.db_path, self.engagement_id, task_id, url,
                                max_pages=max_pages, max_depth=max_depth,
+                               secret_headers=secret_headers, identity_label=identity,
                                project_root=self.executor.project_root)
         projected = project_discovery(self.ingestor, report, origin=origin)
         try:
@@ -103,7 +123,131 @@ class AssessmentPipeline:
         except Exception as exc:  # noqa: BLE001 - the task must not stay 'running'; the reason is recorded
             self.audit("pipeline.discovery_handoff_rejected", {"task_id": task_id, "reason": str(exc)[:200]})
             self.workflow.store.update_task(task_id, "failed", {"handoff_error": str(exc)[:200]})
-        return {"report": report, "projected": projected, "task_id": task_id}
+        return {"report": report, "projected": projected, "task_id": task_id, "identity": identity}
+
+    def discover_browser(self, url: str, *, max_pages: int = 10, max_requests: int = 200,
+                         identity: str | None = None) -> dict:
+        """Explore a SPA with Playwright while routing every HTTP request through the broker."""
+        from core.active_executor import ActiveExecutionError, _is_sensitive_name
+        from core.browser import BrowserBudget, BrowserIntelligenceRunner, ChallengeRequired, OriginScope
+        from core.browser.playwright_driver import PlaywrightBrowserDriver
+        from scripts.active_surface import _request
+        parsed = urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        subset = self.executor._scope_subset(url)
+        if not subset:
+            raise ValueError("The browser target is not covered by an explicit engagement asset")
+        secret_headers = None
+        identity_fields = {}
+        if identity is not None:
+            if identity not in self.identities.known():
+                raise ValueError("Unknown configured identity: " + identity)
+            rules_row = self.workflow.store.connection.execute(
+                "SELECT rules_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
+            ).fetchone()
+            rules = json.loads(rules_row["rules_json"])
+            if identity not in rules.get("authorized_identity_ids", []):
+                raise ValueError("Identity is not pre-authorized by this engagement: " + identity)
+            secret_headers = self.identities.secret_headers(identity)
+            identity_fields = {"authorized_identity_ids": [identity]}
+        created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
+            "task_key": "pipeline-browser-discovery-" + uuid.uuid4().hex[:10],
+            "agent": "recon-agent", "objective": "Brokered browser surface discovery for " + origin,
+            "completion_criteria": ["Browser routes and network endpoints mapped with broker evidence"],
+            "scope_subset": subset, "domain": "web", "skill_tags": ["passive-recon"],
+            "active_testing": True, **identity_fields}]})
+        task_id = created[0]["task_id"]
+        self.workflow.start_task(task_id, model="deterministic-browser-pipeline")
+        scope_row = self.workflow.store.connection.execute(
+            "SELECT scope_json FROM engagements WHERE engagement_id=?", (self.engagement_id,)
+        ).fetchone()
+        # Browser navigation is deliberately narrower than the engagement/task scope: one exact origin.
+        browser_scope = OriginScope(json.loads(scope_row["scope_json"]), [origin])
+
+        def broker_fetch(target: str, method: str) -> dict:
+            if method not in {"GET", "OPTIONS"}:
+                raise ActiveExecutionError("Browser discovery is GET/OPTIONS-only")
+            try:
+                query_pairs = parse_qsl(
+                    urlsplit(target).query, keep_blank_values=True, max_num_fields=100
+                )
+            except ValueError as exc:
+                raise ActiveExecutionError("Browser request exceeds the bounded query-field limit") from exc
+            if any(_is_sensitive_name(name) for name, _ in query_pairs):
+                raise ActiveExecutionError("Browser request with sensitive query keys is blocked; use scoped headers")
+            return _request(
+                self.executor, self.engagement_id, task_id, target,
+                "Brokered Playwright browser discovery", method=method,
+                secret_headers=secret_headers, identity_label=identity,
+            )
+
+        driver = PlaywrightBrowserDriver(
+            browser_scope, timeout_ms=15000, request_handler=broker_fetch,
+            max_requests=max_requests,
+        )
+        try:
+            browser_runner = BrowserIntelligenceRunner(
+                driver, browser_scope,
+                budget=BrowserBudget(max_pages=max_pages, max_requests=max_requests, max_failures=10),
+                identity=identity, audit=self.audit,
+            )
+            try:
+                report = browser_runner.explore([url])
+            except ChallengeRequired:
+                # Preserve the engine's pause semantics while returning a useful blocked handoff.
+                report = browser_runner._report(
+                    [url], len(browser_runner.coverage.visited_routes), True
+                )
+        except Exception as exc:
+            self.workflow.store.update_task(task_id, "failed", {"browser_discovery_error": type(exc).__name__})
+            raise
+        finally:
+            driver.close()
+
+        # Adapt the browser engine's normalized report into the common graph-ingestion contract.
+        network_endpoints = report.get("network_endpoints", [])
+        projected_report = {
+            "observed_endpoints": sorted({origin + item["template"] for item in report.get("routes", [])}),
+            "inferred_javascript_endpoints": [],
+            "api_operations": [
+                {"url": item["origin"] + item["path_template"], "method": item["method"],
+                 "parameters": [{"name": name, "in": "query"} for name in item.get("query_param_names", [])]}
+                for item in network_endpoints
+            ],
+            "endpoint_parameters": [
+                {"url": item["origin"] + item["path_template"], "method": item["method"],
+                 "parameter_names": item.get("query_param_names", []), "trust": "observed"}
+                for item in network_endpoints if item.get("query_param_names")
+            ],
+            "observations": [
+                {"type": "form-observed", "url": form["origin"] + form["action_template"],
+                 "method": form["method"],
+                 "parameter_names": [field.get("name") for field in form.get("fields", [])
+                                     if field.get("name") and not _is_sensitive_name(str(field.get("name")))]}
+                for form in report.get("forms", [])
+            ],
+        }
+        projected = project_discovery(self.ingestor, projected_report, origin=origin)
+        status = "completed" if report.get("pages_visited", 0) and not report.get("challenge_required") else "blocked"
+        try:
+            self.workflow.accept_handoff(task_id, {
+                "task_id": task_id, "engagement_id": self.engagement_id, "agent": "recon-agent",
+                "status": status, "scope_subset": subset,
+                "summary": f"Browser mapped {projected['endpoints']} endpoint(s).",
+                "observations": [], "hypotheses": [],
+                "evidence_refs": list(report.get("evidence_refs", [])),
+                "limitations": [
+                    "Browser HTTP traffic was routed through the scope-enforcing broker.",
+                    "Only GET/OPTIONS requests were permitted; POST/PUT/PATCH/DELETE and WebSockets were blocked.",
+                    "Forms were observed but never submitted; sensitive query-key requests were blocked.",
+                    "Browser reachability differences are observations, not authorization findings.",
+                ],
+            })
+        except Exception as exc:
+            self.audit("pipeline.browser_discovery_handoff_rejected",
+                       {"task_id": task_id, "reason": str(exc)[:200]})
+            self.workflow.store.update_task(task_id, "failed", {"handoff_error": str(exc)[:200]})
+        return {"report": report, "projected": projected, "task_id": task_id, "identity": identity}
 
     # -- investigation -------------------------------------------------------------------------------
     def _execution_status(self, hypothesis_row):

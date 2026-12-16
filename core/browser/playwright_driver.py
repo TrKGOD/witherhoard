@@ -70,11 +70,17 @@ class _PlaywrightLifecycle:
 class PlaywrightBrowserDriver(_PlaywrightLifecycle):
     def __init__(self, origin_scope: OriginScope, *, headless: bool = True,
                  timeout_ms: int = 15000, session_headers: dict | None = None,
-                 challenge_selectors=_DEFAULT_CHALLENGE_SELECTORS, playwright_factory=None) -> None:
+                 request_handler=None, max_requests: int = 400,
+                 challenge_selectors=_DEFAULT_CHALLENGE_SELECTORS,
+                 playwright_factory=None) -> None:
         super().__init__(headless=headless, playwright_factory=playwright_factory)
         self.scope = origin_scope
         self.timeout_ms = min(max(int(timeout_ms), 1000), 60000)
         self.session_headers = dict(session_headers or {})
+        self.request_handler = request_handler
+        self.max_requests = min(max(int(max_requests), 1), 5000)
+        self._requests_seen = 0
+        self._budget_exhausted_recorded = False
         self.challenge_selectors = tuple(challenge_selectors)
 
     def navigate(self, url: str) -> PageObservation:
@@ -90,12 +96,63 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
 
         def guard(route):
             target = route.request.url
-            if self.scope.allows(target):
-                route.continue_()
-            else:
-                captured.append({"url": target, "method": route.request.method,
+            method = str(route.request.method).upper()
+            if self._requests_seen >= self.max_requests:
+                if not self._budget_exhausted_recorded:
+                    captured.append({"url": target, "method": method,
+                                     "resource_type": route.request.resource_type,
+                                     "blocked": True, "block_reason": "request_budget_exhausted"})
+                    self._budget_exhausted_recorded = True
+                route.abort()
+                return
+            self._requests_seen += 1
+            if not self.scope.allows(target):
+                captured.append({"url": target, "method": method,
                                  "resource_type": route.request.resource_type,
-                                 "blocked": True})
+                                 "blocked": True, "block_reason": "out_of_scope"})
+                route.abort()
+                return
+            if method not in {"GET", "OPTIONS"}:
+                captured.append({"url": target, "method": method,
+                                 "resource_type": route.request.resource_type,
+                                 "blocked": True, "block_reason": "read_only_method_blocked"})
+                route.abort()
+                return
+            if self.request_handler is None:
+                route.continue_()
+                return
+            try:
+                # Broker transport receives only URL + method, never page-controlled headers/bodies.
+                result = self.request_handler(target, method)
+                status = int(result.get("status_code") or 0)
+                if not 100 <= status <= 599:
+                    raise ValueError("broker returned no HTTP status")
+                raw_headers = result.get("response_headers") or {}
+                allowed_headers = {
+                    "content-type", "content-security-policy", "x-content-type-options",
+                    "cache-control", "access-control-allow-origin",
+                    "access-control-allow-credentials", "access-control-allow-methods",
+                    "access-control-allow-headers", "referrer-policy", "strict-transport-security",
+                }
+                safe_headers = {
+                    str(key).lower(): str(value) for key, value in raw_headers.items()
+                    if str(key).lower() in allowed_headers
+                }
+                captured.append({
+                    "url": target, "method": method, "status": status,
+                    "resource_type": route.request.resource_type,
+                    "headers": {name: "" for name in safe_headers},
+                    "content_type": safe_headers.get("content-type"),
+                    "initiator": None, "action": "brokered",
+                    "evidence_refs": list(result.get("evidence_refs", [])),
+                })
+                route.fulfill(status=status, headers=safe_headers,
+                              body=str(result.get("response_excerpt") or ""))
+            except Exception as exc:  # broker failure must fail closed
+                captured.append({"url": target, "method": method,
+                                 "resource_type": route.request.resource_type,
+                                 "blocked": True, "block_reason": "broker_request_failed",
+                                 "error_type": type(exc).__name__})
                 route.abort()
 
         def on_response(response):
@@ -111,11 +168,15 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
             })
 
         context.route("**/*", guard)
-        context.on("response", on_response)
+        if self.request_handler is None:
+            context.on("response", on_response)
+        if not hasattr(context, "route_web_socket"):
+            raise RuntimeError("This Playwright version cannot enforce WebSocket blocking")
+        context.route_web_socket("**/*", lambda websocket: websocket.close())
         page = context.new_page()
         try:
             try:
-                page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+                navigation_response = page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
             except Exception as exc:
                 return PageObservation(url=url, error="navigation_error: " + type(exc).__name__)
             final_url = page.url
@@ -127,10 +188,11 @@ class PlaywrightBrowserDriver(_PlaywrightLifecycle):
                     continue
             html = page.content()
             hrefs = page.eval_on_selector_all(
-                "a[href]", "els => els.map(e => e.getAttribute('href'))") or []
+                "a[href]", "els => els.slice(0, 500).map(e => e.getAttribute('href'))") or []
             links = tuple(href for href in hrefs if href)
-            return PageObservation(url=final_url, status=200, html=html,
-                                   links=links, network=tuple(captured))
+            return PageObservation(url=final_url,
+                                   status=(navigation_response.status if navigation_response else None),
+                                   html=html, links=links, network=tuple(captured))
         finally:
             context.close()
 
