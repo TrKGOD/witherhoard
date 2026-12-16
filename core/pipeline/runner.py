@@ -115,12 +115,15 @@ class AssessmentPipeline:
                 runner, self, config=config if isinstance(config, ReconConfig)
                 else ReconConfig(**(config or {})), audit=self.audit)
             report = recon.run(parsed.hostname, task_id=task_id, run_planner=False)
-            evidence_refs = sorted({
-                run.get("detail", {}).get("evidence", {}).get("evidence_id")
-                for tool_result in report.get("tools", [])
-                for run in tool_result.get("runs", [])
-                if run.get("detail", {}).get("evidence", {}).get("evidence_id")
-            })
+            evidence_ref_set = set()
+            for tool_result in report.get("tools", []):
+                evidence_ref_set.update(tool_result.get("evidence_refs") or [])
+                for run in tool_result.get("runs", []):
+                    detail = run.get("detail") or {}
+                    evidence = detail.get("evidence") or {}
+                    if isinstance(evidence, dict) and evidence.get("evidence_id"):
+                        evidence_ref_set.add(evidence["evidence_id"])
+            evidence_refs = sorted(evidence_ref_set)
             report["evidence_refs"] = evidence_refs
             ran_any = any(tool_result.get("ran") for tool_result in report.get("tools", []))
             handoff_status = "completed" if ran_any else "needs_operator"
