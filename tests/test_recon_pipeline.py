@@ -42,14 +42,15 @@ class ReconNormalizationTests(unittest.TestCase):
     def test_url_dedup_merges_provenance_and_prefers_current_observation(self):
         items = ReconnaissancePipeline._dedupe_urls([
             {"url": "https://app.example.com/a?token=1", "parameter_names": ["id"],
-             "source": "gau", "state": "historical_only"},
+             "source": "gau", "state": "historical_only", "evidence_refs": ["ev-old"]},
             {"url": "https://app.example.com/a?token=2", "parameter_names": ["q"],
-             "source": "katana", "state": "currently_observed"},
+             "source": "katana", "state": "currently_observed", "evidence_refs": ["ev-live"]},
         ])
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["url"], "https://app.example.com/a")
         self.assertEqual(items[0]["state"], "currently_observed")
         self.assertEqual(items[0]["parameter_names"], ["id", "q"])
+        self.assertEqual(items[0]["evidence_refs"], ["ev-live", "ev-old"])
 
     def test_raw_artifact_redacts_query_values_and_sensitive_headers(self):
         raw = (b'{"url":"https://app.example.com/item?id=42&token=secret",'
