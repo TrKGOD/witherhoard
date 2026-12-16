@@ -385,7 +385,8 @@ class ReconnaissancePipeline:
             candidates.setdefault(host, set()).add(obs.get("tool_id") or "unknown")
         in_scope_assets = []
         host_ids = {}
-        for host in sorted(candidates)[:self.config.max_hosts]:
+        ordered_hosts = [root] + sorted(host for host in candidates if host != root)
+        for host in ordered_hosts[:self.config.max_hosts]:
             scope_reason = self._scope_reason(host)
             sources = candidates[host] or {"operator_scope"}
             if scope_reason:
@@ -477,8 +478,10 @@ class ReconnaissancePipeline:
                     if obs.get("observation_type") != "http_service":
                         continue
                     data = obs.get("data") or {}
-                    service = self._record_http_service(host_ids[host], obs, task_id=task_id)
-                    if service and data.get("status") is not None:
+                    status = data.get("status")
+                    service = (self._record_http_service(host_ids[host], obs, task_id=task_id)
+                               if isinstance(status, int) and 100 <= status <= 599 else None)
+                    if service:
                         found_status = True
                         reachable.append(service)
                         report["services"].append({"url": service, "status": data.get("status"),
@@ -495,8 +498,10 @@ class ReconnaissancePipeline:
                     for obs in fallback_obs:
                         if obs.get("observation_type") == "http_service":
                             data = obs.get("data") or {}
-                            service = self._record_http_service(host_ids[host], obs, task_id=task_id)
-                            if service and data.get("status") is not None:
+                            status = data.get("status")
+                            service = (self._record_http_service(host_ids[host], obs, task_id=task_id)
+                                       if isinstance(status, int) and 100 <= status <= 599 else None)
+                            if service:
                                 reachable.append(service)
                                 report["services"].append({"url": service, "status": data.get("status"),
                                                            "title": data.get("title"),
@@ -674,29 +679,27 @@ class ReconnaissancePipeline:
                 method = item.get("method") or "GET"
                 template, _ = normalize_route(parsed_item.path or "/")
                 endpoint_key = f"{method} {origin}{template}"
-                endpoint_id = self.graph.node_id("endpoint", endpoint_key)
+                endpoint_id = self.graph.upsert_node(
+                    "endpoint", endpoint_key,
+                    attributes=self._seen_attributes("endpoint", endpoint_key, {
+                        "surface_state": "currently_observed", "method": method}),
+                    trust="observed",
+                    provenance=[{"source": source, "task_id": task_id}
+                                for source in (item.get("sources") or [item.get("source")]) if source],
+                    confidence=0.75)
                 service_id = self.graph.node_id("service", origin)
-                try:
-                    self.graph.upsert_edge(service_id, "EXPOSES", endpoint_id, trust="observed",
-                                           provenance=[{"source": item.get("source"), "task_id": task_id}])
-                except Exception:
-                    pass
-                source_tool = self._tool_node(item.get("source") or "browser")
-                self.graph.upsert_node("endpoint", endpoint_key,
-                                       attributes=self._seen_attributes("endpoint", endpoint_key, {
-                                           "surface_state": "currently_observed",
-                                           "method": method}), trust="observed",
+                self.graph.upsert_edge(service_id, "EXPOSES", endpoint_id, trust="observed",
                                        provenance=[{"source": source, "task_id": task_id}
-                                                   for source in (item.get("sources") or [item.get("source")]) if source],
-                                       confidence=0.75)
-                self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
-                                       provenance=[{"source": "recon", "task_id": task_id}])
+                                                   for source in (item.get("sources") or [item.get("source")]) if source])
+                for source in (item.get("sources") or [item.get("source")]):
+                    source_tool = self._tool_node(source or "browser")
+                    self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
+                                           provenance=[{"source": "recon", "task_id": task_id}])
                 leads = classify_endpoint(item["url"], item.get("parameter_names", []))
                 report["endpoint_leads"].extend(
                     [{"url": item["url"], "sources": item.get("sources") or [item.get("source")],
                       **lead} for lead in leads])
                 parsed = urlsplit(item["url"])
-                endpoint_key = f"{method} {origin}{parsed.path or '/'}"
                 self._publish(kind="endpoint", key=endpoint_key, asset=parsed.hostname,
                               payload={"url": item["url"], "method": method,
                                        "parameter_names": item.get("parameter_names", []),
@@ -723,15 +726,24 @@ class ReconnaissancePipeline:
         report["live_urls"] = live
         report["endpoints"] = sorted(set(report["endpoints"]))
         report["endpoint_leads"] = self._dedupe_leads(report["endpoint_leads"])
-        report["status"] = "completed" if report["tools"] else "no_tools_selected"
+        ran_any = any(item.get("ran") is True or bool(item.get("ran")) for item in report["tools"])
+        if ran_any:
+            report["status"] = "completed"
+        elif any(item.get("refused") for item in report["tools"]):
+            report["status"] = "blocked"
+        elif any(item.get("rejected") for item in report["tools"]):
+            report["status"] = "requires_operator_configuration"
+        else:
+            report["status"] = "no_tools_selected"
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
-        report["planner_input_ready"] = bool(report["endpoints"] or report["assets"])
+        report["planner_input_ready"] = bool(report["endpoints"])
         report["security_invariants"] = {
             "out_of_scope_assets_contacted": False,
             "historical_urls_marked_live": False,
             "query_values_persisted": False,
             "http_probes_require_engagement_policy": True,
             "network_tools_require_isolated_worker_and_egress_attestation": True,
+            "network_tools_require_request_budget_attestation": True,
             "scanner_candidates_are_not_findings": True,
         }
         self.audit("recon.completed", {
