@@ -49,3 +49,9 @@ result = adapter.execute(worker_manager, worker, tool_definition, params,
 `tests/test_tool_registry.py::AdapterExecutionTests` runs a synthetic tool end-to-end through
 the real broker and parses its output, refuses a RESTRICTED tool before execution, and shows
 the adapter cannot bypass the broker's allowlist.
+
+## Bounded stdin and evidence redaction
+
+`ToolSpec.accepts_stdin` is an explicit opt-in. `WorkerManager` rejects stdin for tools without that flag, caps input at 2 MB, rejects NUL bytes, and passes data through a pipe (Docker workers use `-i`) without shell interpolation. Waybackurls receives the root domain, Hakrawler receives one already-scoped start URL, and URO receives a bounded normalized URL list.
+
+Before tool output is vaulted, URL query values and sensitive query names are removed; sensitive response headers are dropped and only a small safe header allowlist is retained. Structured observations apply the same query-value policy. Evidence is marked redacted. This does not replace manual evidence review.
