@@ -73,7 +73,7 @@ class ParserTests(unittest.TestCase):
             self.assertEqual(item["source"], source)
 
     def test_crawler_and_uro_parsers(self):
-        crawled = parse_hakrawler('{"url":"https://app.example.com/login"}')
+        crawled = parse_hakrawler('{"URL":"https://app.example.com/login"}')
         self.assertEqual(crawled[0]["type"], "route")
         self.assertEqual(parse_uro("https://app.example.com/login\n")[0]["type"], "route")
 
