@@ -20,7 +20,7 @@ def _load_manifest(executor, relative_path: str) -> dict[str, Any]:
     return load_request_manifest(executor.project_root, relative_path, label="Authorization")
 
 
-def _validate_pair(owner: dict[str, Any], other: dict[str, Any]) -> None:
+def _validate_pair(owner: dict[str, Any], other: dict[str, Any], session_ids=None) -> None:
     for manifest in (owner, other):
         method = str(manifest.get("method", "")).upper()
         if method not in _READ_ONLY_METHODS:
@@ -57,6 +57,14 @@ def _validate_pair(owner: dict[str, Any], other: dict[str, Any]) -> None:
         raise ActiveExecutionError("Both identities must provide the same secret header names")
     if any(not isinstance(value, str) or not value for value in (*owner_secrets.values(), *other_secrets.values())):
         raise ActiveExecutionError("Secret headers must contain environment-variable references")
+    if session_ids is not None:
+        if (not isinstance(session_ids, (list, tuple)) or len(session_ids) != 2
+                or not all(isinstance(value, str) and value for value in session_ids)
+                or session_ids[0] == session_ids[1]):
+            raise ActiveExecutionError("Session-backed comparisons require two distinct session IDs")
+        if owner_secrets or other_secrets:
+            raise ActiveExecutionError("Session-backed comparisons cannot mix session and header credentials")
+        return
     if owner_secrets == other_secrets or set(owner_secrets.values()) & set(other_secrets.values()):
         raise ActiveExecutionError("Owner and comparison identities must use distinct secret references")
 
@@ -72,6 +80,7 @@ def execute_object_access_comparison(
     other_identity: str,
     object_reference: str,
     second_task_id: str | None = None,
+    session_ids=None,
 ) -> dict[str, Any]:
     """Execute an equivalent read-only request pair through ActiveHTTPExecutor.
 
