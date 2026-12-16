@@ -119,7 +119,7 @@ class CatalogHonestyTests(unittest.TestCase):
     def test_katana_javascript_parsing_is_opt_in(self):
         spec = self.registry.get("katana")
         params = {"url": "https://app.example.com", "depth": 2, "concurrency": 2,
-                  "rate_limit": 2, "scope": r"^https?://app\\.example\\.com(?::[0-9]+)?/"}
+                  "rate_limit": 2, "scope": r"^https?://app\.example\.com(?::[0-9]+)?/"}
         self.assertNotIn("-jc", spec.build_argv(params))
         self.assertIn("-jc", spec.build_argv({**params, "javascript_flag": "-jc"}))
 
