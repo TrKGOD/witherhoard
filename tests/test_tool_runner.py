@@ -190,12 +190,13 @@ class IsolationGateTests(RunnerBase):
         self.assertEqual(run["reason"], "execution_refused")
         self.assertIn("container", run["detail"]["error"].lower())
 
-    def test_the_default_catalog_is_entirely_network_bound(self):
-        """So the gate above governs all seven, which is why it is the one that matters."""
+    def test_only_url_normalization_is_local_only(self):
+        """Network tools require container egress controls; URO is a local stdin filter."""
         from core.tools.catalog import build_default_catalog
         registry = build_default_catalog()
         locals_only = [tool.tool_id for tool in registry.list() if tool.network == "none"]
-        self.assertEqual(locals_only, [], "a local-only catalogued tool would need its own test")
+        self.assertEqual(locals_only, ["uro"])
+        self.assertEqual(registry.get("uro").spec.network, "none")
 
     def test_a_local_only_tool_needs_no_attestation(self):
         """`network="none"` computes locally; there is no egress to contain."""
@@ -451,7 +452,9 @@ class ContainerizedRunTests(RunnerBase):
         argv = self.docker_run()
         image_at = next(i for i, token in enumerate(argv) if token.startswith("witherhoard/tool@"))
         self.assertEqual(argv[image_at + 1:],
-                         ["httpx", "-json", "-silent", "-u", "http://127.0.0.1"])
+                         ["httpx", "-json", "-silent", "-u", "http://127.0.0.1", "-sc", "-cl",
+                          "-title", "-server", "-td", "-location", "-ip", "-rt", "-tls-grab",
+                          "-timeout", "5", "-retries", "1", "-rl", "2"])
 
     # -- what the container path must still refuse -----------------------------------------
     def test_a_plain_bridge_network_is_never_used_as_a_substitute(self):
