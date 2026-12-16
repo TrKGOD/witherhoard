@@ -167,7 +167,7 @@ def parse_httpx(raw: str) -> list[dict]:
                         "title": row.get("title"), "ip": row.get("host_ip") or row.get("a"),
                         "content_length": row.get("content_length"),
                         "content_type": row.get("content_type"),
-                        "response_headers": _safe_response_headers(row.get("header") or row.get("response_header")),
+                        "response_headers": _safe_response_headers(row.get("header") or row.get("response_header") or row.get("response_headers")),
                         "server": row.get("webserver") or row.get("server"),
                         "technologies": row.get("tech") or row.get("technologies") or [],
                         "redirect": row.get("location"), "tls": row.get("tls"),
