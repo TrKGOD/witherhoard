@@ -116,6 +116,13 @@ class CatalogHonestyTests(unittest.TestCase):
         self.assertTrue(all(not self.registry.get(tool_id).version_args
                             for tool_id in unsupported))
 
+    def test_katana_javascript_parsing_is_opt_in(self):
+        spec = self.registry.get("katana")
+        params = {"url": "https://app.example.com", "depth": 2, "concurrency": 2,
+                  "rate_limit": 2, "scope": r"^https?://app\\.example\\.com(?::[0-9]+)?/"}
+        self.assertNotIn("-jc", spec.build_argv(params))
+        self.assertIn("-jc", spec.build_argv({**params, "javascript_flag": "-jc"}))
+
     def test_crawlers_have_explicit_bounds_and_scope(self):
         katana = self.registry.get("katana")
         argv = katana.spec.build_argv({
