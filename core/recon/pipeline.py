@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from core.intelligence.bus import DiscoveryBus
+from core.browser.routes import normalize_route
 from core.store import utc_now
 
 
@@ -611,7 +612,8 @@ class ReconnaissancePipeline:
             for item in items:
                 parsed_item = urlsplit(item["url"])
                 method = item.get("method") or "GET"
-                endpoint_key = f"{method} {origin}{parsed_item.path or '/'}"
+                template, _ = normalize_route(parsed_item.path or "/")
+                endpoint_key = f"{method} {origin}{template}"
                 endpoint_id = self.graph.node_id("endpoint", endpoint_key)
                 service_id = self.graph.node_id("service", origin)
                 try:
@@ -641,8 +643,13 @@ class ReconnaissancePipeline:
                                        "planner_projection": projected},
                               trust="observed", task_id=task_id)
                 for name in item.get("parameter_names", []):
-                    self._publish(kind="parameter",
-                                  key=f"GET {origin}{parsed.path or '/'}?query:{name}",
+                    parameter_key = f"{method} {origin}{template}?{name}"
+                    self.graph.upsert_node(
+                        "parameter", parameter_key,
+                        attributes=self._seen_attributes("parameter", parameter_key, {}),
+                        trust="observed", provenance=[{"source": item.get("source"), "task_id": task_id}],
+                        confidence=0.7)
+                    self._publish(kind="parameter", key=parameter_key,
                                   asset=parsed.hostname,
                                   payload={"name": name, "location": "query",
                                            "endpoint": endpoint_key},
