@@ -889,7 +889,8 @@ class ReconnaissancePipeline:
                 endpoint_id = self.graph.upsert_node(
                     "endpoint", endpoint_key,
                     attributes=self._seen_attributes("endpoint", endpoint_key, {
-                        "surface_state": "currently_observed", "method": method}),
+                        "surface_state": "currently_observed", "method": method,
+                        "content_types": item.get("content_types") or []}),
                     trust="observed",
                     provenance=[{"source": source, "task_id": task_id}
                                 for source in (item.get("sources") or [item.get("source")]) if source],
@@ -929,7 +930,8 @@ class ReconnaissancePipeline:
                                   asset=parsed.hostname,
                                   payload={"name": name, "location": "query",
                                            "endpoint": endpoint_key,
-                                           "sources": item.get("sources") or [item.get("source")]},
+                                           "sources": item.get("sources") or [item.get("source")],
+                                           "content_types": item.get("content_types") or []},
                                   trust="observed", evidence_refs=item.get("evidence_refs") or [],
                                   task_id=task_id)
 
@@ -985,7 +987,8 @@ class ReconnaissancePipeline:
                 sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
                 merged[key] = {**item, "url": url, "sources": sorted(set(sources)),
                                "evidence_refs": sorted(set(item.get("evidence_refs") or [])),
-                               "parameter_names": _safe_parameter_names(item.get("parameter_names"))}
+                               "parameter_names": _safe_parameter_names(item.get("parameter_names")),
+                               "content_types": sorted(set(item.get("content_types") or []))}
             else:
                 existing["parameter_names"] = sorted(
                     set(existing.get("parameter_names") or []) |
@@ -994,6 +997,8 @@ class ReconnaissancePipeline:
                 existing["sources"] = sorted(set(existing.get("sources") or []) | set(sources))
                 existing["evidence_refs"] = sorted(
                     set(existing.get("evidence_refs") or []) | set(item.get("evidence_refs") or []))
+                existing["content_types"] = sorted(
+                    set(existing.get("content_types") or []) | set(item.get("content_types") or []))
                 if existing.get("state") == "historical_only" and item.get("state") == "currently_observed":
                     existing["state"] = "currently_observed"
                     existing["source"] = item.get("source")
