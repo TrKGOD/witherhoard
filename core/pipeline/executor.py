@@ -838,6 +838,8 @@ class PipelineExecutor:
         second = self._manifest(f"pl-{nonce}-b", plan, plan["second_identity"], hid)
         paired_session_mode = bool(self.auth_sessions.get(plan["first_identity"]) or
                                    self.auth_sessions.get(plan["second_identity"]))
+        session_ids = ((self.auth_sessions[plan["first_identity"]],
+                        self.auth_sessions[plan["second_identity"]]) if paired_session_mode else None)
         task_ids = []
         second_task_id = None
         try:
@@ -888,13 +890,15 @@ class PipelineExecutor:
                 outcome = execute_object_access_comparison(
                     self.http, self.engagement_id, task_id, pinned[0]["path"], pinned[1]["path"],
                     owner_identity=plan["first_identity"], other_identity=plan["second_identity"],
-                    object_reference=plan["object_reference"], second_task_id=second_task_id)
+                    object_reference=plan["object_reference"], second_task_id=second_task_id,
+                    session_ids=session_ids)
                 first_result, second_result = outcome.get("owner_response"), outcome.get("other_response")
             else:
                 outcome = execute_readonly_pair(
                     self.http, self.engagement_id, task_id, pinned[0]["path"], pinned[1]["path"],
                     identity_mode="two_identities", first_label=plan["first_identity"],
-                    second_label=plan["second_identity"], second_task_id=second_task_id)
+                    second_label=plan["second_identity"], second_task_id=second_task_id,
+                    session_ids=session_ids)
                 first_result, second_result = outcome.get("first_response"), outcome.get("second_response")
         except ActiveExecutionError as exc:
             for current_task_id in task_ids:
