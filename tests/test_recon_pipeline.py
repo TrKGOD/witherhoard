@@ -3,6 +3,7 @@ import unittest
 
 from core.graph.schema import validate_edge
 from core.recon.pipeline import ReconConfig, ReconError, _domain, _in_domain, _parameter_names, _safe_url, classify_endpoint, ReconnaissancePipeline
+from core.intelligence.bus import DiscoveryBus
 from core.tools.runner import _sanitize_artifact_text
 
 
@@ -61,6 +62,26 @@ class ReconNormalizationTests(unittest.TestCase):
         self.assertNotIn("secret", safe)
         self.assertNotIn("sid=private", safe)
         self.assertIn("application/json", safe)
+
+    def test_host_asset_bus_projection_reuses_canonical_host_node_type(self):
+        class Graph:
+            def __init__(self):
+                self.nodes = []
+            def upsert_node(self, node_type, key, **kwargs):
+                self.nodes.append((node_type, key, kwargs))
+                return f"{node_type}:{key}"
+            def upsert_edge(self, *args, **kwargs):
+                return "edge"
+
+        bus = DiscoveryBus.__new__(DiscoveryBus)
+        bus.graph = Graph()
+        bus._project({
+            "kind": "asset", "key": "api.example.com", "trust": "observed",
+            "confidence": 0.8, "discovery_id": "disc-1", "published_by": "recon",
+            "payload": {"asset_type": "host", "surface_state": "discovered"},
+        })
+        self.assertEqual(bus.graph.nodes[0][0], "host")
+        self.assertEqual(bus.graph.nodes[0][1], "api.example.com")
 
     def test_graph_supports_recon_relationships_without_authorization_edges(self):
         validate_edge("SUBDOMAIN_OF", "host", "host")
