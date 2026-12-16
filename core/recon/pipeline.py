@@ -662,7 +662,8 @@ class ReconnaissancePipeline:
                     "surface_state": "historical_only", "method_observed": False,
                     "parameter_names": item.get("parameter_names", [])}),
                     trust="inferred",
-                    provenance=[{"source": source, "task_id": task_id}
+                    provenance=[{"source": source, "task_id": task_id,
+                                  "evidence_refs": item.get("evidence_refs") or []}
                                 for source in (item.get("sources") or [item.get("source")]) if source],
                     confidence=0.35)
                 for source in (item.get("sources") or [item.get("source")]):
@@ -676,7 +677,8 @@ class ReconnaissancePipeline:
                                        "parameter_names": item.get("parameter_names", []),
                                        "source": item.get("source"),
                                        "sources": item.get("sources") or [item.get("source")]},
-                              trust="inferred", task_id=task_id)
+                              trust="inferred", evidence_refs=item.get("evidence_refs") or [],
+                              task_id=task_id)
 
         # 8. Project only currently observed crawler routes into the standard endpoint graph.
         live = [item for item in normalized if item["state"] == "currently_observed"]
@@ -740,13 +742,15 @@ class ReconnaissancePipeline:
                                        "discovery_sources": item.get("sources") or [item.get("source")],
                                        "surface_state": "currently_observed",
                                        "planner_projection": projected},
-                              trust="observed", task_id=task_id)
+                              trust="observed", evidence_refs=item.get("evidence_refs") or [],
+                              task_id=task_id)
                 for name in item.get("parameter_names", []):
                     parameter_key = f"{method} {origin}{template}?{name}"
                     self.graph.upsert_node(
                         "parameter", parameter_key,
                         attributes=self._seen_attributes("parameter", parameter_key, {}),
-                        trust="observed", provenance=[{"source": source, "task_id": task_id}
+                        trust="observed", provenance=[{"source": source, "task_id": task_id,
+                                                         "evidence_refs": item.get("evidence_refs") or []}
                                                       for source in (item.get("sources") or [item.get("source")]) if source],
                         confidence=0.7)
                     self._publish(kind="parameter", key=parameter_key,
@@ -754,9 +758,12 @@ class ReconnaissancePipeline:
                                   payload={"name": name, "location": "query",
                                            "endpoint": endpoint_key,
                                            "sources": item.get("sources") or [item.get("source")]},
-                                  trust="observed", task_id=task_id)
+                                  trust="observed", evidence_refs=item.get("evidence_refs") or [],
+                                  task_id=task_id)
 
         report["live_urls"] = live
+        report["evidence_refs"] = sorted({ref for observation in self._observations.values()
+                                           for ref in (observation.get("evidence_refs") or []) if ref})
         report["endpoints"] = sorted(set(report["endpoints"]))
         report["endpoint_leads"] = self._dedupe_leads(report["endpoint_leads"])
         ran_any = any(item.get("ran") is True or bool(item.get("ran")) for item in report["tools"])
@@ -800,6 +807,7 @@ class ReconnaissancePipeline:
             if existing is None:
                 sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
                 merged[key] = {**item, "url": url, "sources": sorted(set(sources)),
+                               "evidence_refs": sorted(set(item.get("evidence_refs") or [])),
                                "parameter_names": sorted(set(item.get("parameter_names") or []))}
             else:
                 existing["parameter_names"] = sorted(
@@ -807,6 +815,8 @@ class ReconnaissancePipeline:
                     set(item.get("parameter_names") or []))
                 sources = item.get("sources") or ([item.get("source")] if item.get("source") else [])
                 existing["sources"] = sorted(set(existing.get("sources") or []) | set(sources))
+                existing["evidence_refs"] = sorted(
+                    set(existing.get("evidence_refs") or []) | set(item.get("evidence_refs") or []))
                 if existing.get("state") == "historical_only" and item.get("state") == "currently_observed":
                     existing["state"] = "currently_observed"
                     existing["source"] = item.get("source")
