@@ -684,7 +684,8 @@ class ReconnaissancePipeline:
                                        attributes=self._seen_attributes("endpoint", endpoint_key, {
                                            "surface_state": "currently_observed",
                                            "method": method}), trust="observed",
-                                       provenance=[{"source": item.get("source"), "task_id": task_id}],
+                                       provenance=[{"source": source, "task_id": task_id}
+                                                   for source in (item.get("sources") or [item.get("source")]) if source],
                                        confidence=0.75)
                 self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
                                        provenance=[{"source": "recon", "task_id": task_id}])
@@ -707,7 +708,8 @@ class ReconnaissancePipeline:
                     self.graph.upsert_node(
                         "parameter", parameter_key,
                         attributes=self._seen_attributes("parameter", parameter_key, {}),
-                        trust="observed", provenance=[{"source": item.get("source"), "task_id": task_id}],
+                        trust="observed", provenance=[{"source": source, "task_id": task_id}
+                                                      for source in (item.get("sources") or [item.get("source")]) if source],
                         confidence=0.7)
                     self._publish(kind="parameter", key=parameter_key,
                                   asset=parsed.hostname,
