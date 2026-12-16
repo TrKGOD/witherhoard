@@ -40,7 +40,15 @@ def _safe_url_metadata(value: str) -> tuple[str, list[str]]:
                         if name and not _is_sensitive_name(name)})
     except ValueError:
         names = []
-    safe = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return urlunsplit((parsed.scheme, host, parsed.path, "", "")), names
+    netloc = host + ((":" + str(port)) if port else "")
+    safe = urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
     return safe, names
 
 
