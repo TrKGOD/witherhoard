@@ -114,7 +114,7 @@ class ActiveSurfaceTests(unittest.TestCase):
             "schema": {"$ref": "https://attacker.invalid/schema.json"},
         }}}}
         text_only = {"requestBody": {"content": {"text/plain": {
-            "schema": {"type": "object", "properties": {"ignored": {"type": "string}}},
+            "schema": {"type": "object", "properties": {"ignored": {"type": "string"}}},
         }}}}
         self.assertEqual(_openapi_body_parameter_names(document, external), [])
         self.assertEqual(_openapi_body_parameter_names(document, text_only), [])
