@@ -684,7 +684,8 @@ class ReconnaissancePipeline:
                     tool_options={
                         "katana": {"depth": self.config.max_crawl_depth,
                                    "concurrency": self.config.max_concurrency,
-                                   "rate_limit": self.config.rate_limit_per_second},
+                                   "rate_limit": self.config.rate_limit_per_second,
+                                   **({"javascript_flag": "-jc"} if self.config.javascript_crawling else {})},
                         "hakrawler": {"depth": self.config.max_crawl_depth,
                                       "threads": self.config.max_concurrency,
                                       "timeout": self.config.request_timeout_seconds},
