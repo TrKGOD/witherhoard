@@ -79,7 +79,7 @@ CATALOG = [
     _tool("katana", name="Katana", category="enumeration", profile=SAFE,
           capabilities=("crawling", "route_discovery", "url_discovery"), parser="katana",
           command=("katana", "-silent", "-u", "{url}", "-d", "{depth}", "-c", "{concurrency}",
-                   "-rl", "{rate_limit}", "-cs", "{scope}", "-dr", "-jc"),
+                   "-rl", "{rate_limit}", "-cs", "{scope}", "-dr", "{javascript_flag}"),
           params=(_URL, _DEPTH, _CONCURRENCY, _RATE_LIMIT, _SCOPE), risk="low", timeout=90,
           description="Bounded route discovery; only explicitly scoped target URLs are supplied.", version_args=("-version",)),
     _tool("waymore", name="Waymore", category="enumeration", profile=PASSIVE,
