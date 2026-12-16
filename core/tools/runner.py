@@ -221,6 +221,7 @@ class CapabilityRunner:
         self._worker_manager = worker_manager
         self.environments = self._build_environments()
         self.selector = ToolSelector(self.registry, self.policy, environments=self.environments)
+        self._version_cache = {}
         self.observations = ObservationStore(self.store.connection, engagement_id)
         #: A worker's directory is deleted when it is torn down, and a worker must be torn
         #: down or its engagement runs out of slots. The output therefore has to leave the
@@ -452,8 +453,12 @@ class CapabilityRunner:
         refusal = self._engagement_gate()
         if refusal is not None:
             return {"tool_id": tool_id, "status": "blocked", "reason": refusal}
+        if tool_id in self._version_cache:
+            return dict(self._version_cache[tool_id])
         if not definition.version_args:
-            return {"tool_id": tool_id, "status": "version_probe_unsupported"}
+            report = {"tool_id": tool_id, "status": "version_probe_unsupported"}
+            self._version_cache[tool_id] = report
+            return dict(report)
         try:
             environment = self.environments.for_tool(definition)
             presence = environment.locate(definition.binary or tool_id)
@@ -483,8 +488,10 @@ class CapabilityRunner:
                 status = "detected"
             else:
                 status = "version_unreported"
-            return {"tool_id": tool_id, "status": status, "version": detected,
-                    "exit_status": result.get("exit_status"), "output": output}
+            report = {"tool_id": tool_id, "status": status, "version": detected,
+                      "exit_status": result.get("exit_status"), "output": output}
+            self._version_cache[tool_id] = report
+            return dict(report)
         except (WorkerError, OSError, RuntimeError) as exc:
             return {"tool_id": tool_id, "status": "requires_operator_configuration",
                     "detail": redact(str(exc))[:200]}
