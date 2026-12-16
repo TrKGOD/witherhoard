@@ -17,6 +17,8 @@
   "request_timeout_seconds": 5,
   "rate_limit_per_second": 2,
   "max_hosts": 100,
+  "max_probe_hosts": 10,
+  "probe_discovered_subdomains": false,
   "max_urls": 5000,
   "max_crawl_depth": 2,
   "max_pages": 30,
