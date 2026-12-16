@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from core.intelligence.bus import DiscoveryBus
+from core.store import utc_now
 
 
 _DOMAIN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -196,6 +197,12 @@ class ReconnaissancePipeline:
             published_by="reconnaissance-pipeline", evidence_refs=evidence_refs,
             task_id=task_id)
 
+    def _seen_attributes(self, node_type: str, key: str, attributes: dict) -> dict:
+        existing = self.graph.get_node_by_id(self.graph.node_id(node_type, key))
+        previous = (existing or {}).get("attributes", {})
+        now = utc_now()
+        return {**attributes, "first_seen": previous.get("first_seen", now), "last_seen": now}
+
     def _tool_node(self, tool_id: str) -> str:
         return self.graph.upsert_node("tool", tool_id, label=tool_id, trust="observed",
                                       provenance=[{"source": "tool-registry", "tool_id": tool_id}],
@@ -205,8 +212,9 @@ class ReconnaissancePipeline:
                       evidence_refs=(), reason=None):
         host_id = self.graph.upsert_node(
             "host", host, label=host,
-            attributes={"surface_state": state, "parent_domain": root,
-                        **({"scope_exclusion_reason": reason} if reason else {})},
+            attributes=self._seen_attributes("host", host, {
+                "surface_state": state, "parent_domain": root,
+                **({"scope_exclusion_reason": reason} if reason else {})}),
             trust="observed" if state != "scope_excluded" else "inferred",
             provenance=[{"source": "recon", "tool_id": source, "task_id": task_id}
                         for source in sorted(set(sources))],
@@ -248,8 +256,9 @@ class ReconnaissancePipeline:
         for ip in sorted(ips):
             service_id = self.graph.upsert_node(
                 "service", f"dns://{host}/{ip}", label=ip,
-                attributes={"service_type": "dns_address", "ip_address": ip,
-                            "surface_state": "dns_resolved"},
+                attributes=self._seen_attributes("service", f"dns://{host}/{ip}", {
+                    "service_type": "dns_address", "ip_address": ip,
+                    "surface_state": "dns_resolved"}),
                 trust="observed",
                 provenance=[{"source": "dnsx", "task_id": task_id}], confidence=0.75)
             self.graph.upsert_edge(host_id, "RESOLVES_TO", service_id, trust="observed",
@@ -263,15 +272,17 @@ class ReconnaissancePipeline:
             return None
         parsed = urlsplit(url)
         service_key = f"{parsed.scheme}://{parsed.netloc}"
-        attributes = {
+        attributes = self._seen_attributes("service", service_key, {
             "service_type": "http", "scheme": parsed.scheme,
             "port": parsed.port or (443 if parsed.scheme == "https" else 80),
             "status_code": data.get("status"), "title": data.get("title"),
             "content_length": data.get("content_length"), "server": data.get("server"),
             "technologies": data.get("technologies") or [],
             "redirect_destination": _safe_url(data.get("redirect") or "") if data.get("redirect") else None,
-            "response_time": data.get("response_time"), "surface_state": "http_reachable",
-        }
+            "response_time": data.get("response_time"), "content_type": data.get("content_type"),
+            "response_headers": data.get("response_headers") or {},
+            "tls": data.get("tls"), "surface_state": "http_reachable",
+        })
         service_id = self.graph.upsert_node(
             "service", service_key, label=service_key, attributes=attributes,
             trust="observed", provenance=[{"source": observation.get("tool_id"),
@@ -317,7 +328,8 @@ class ReconnaissancePipeline:
         sub_result, sub_obs = self._run(
             "subdomain_discovery", target=root, task_id=task_id,
             tool_options={"subfinder": {"timeout": self.config.request_timeout_seconds,
-                                        "rate_limit": self.config.rate_limit_per_second},
+                                        "rate_limit": self.config.rate_limit_per_second,
+                                        "concurrency": self.config.max_concurrency},
                           "amass": {"timeout": 5}})
         report["tools"].append(sub_result)
         candidates = {root: set()}
@@ -350,7 +362,9 @@ class ReconnaissancePipeline:
             if self.config.passive_only:
                 dns_by_host[host] = []
                 continue
-            dns_result, dns_obs = self._run("dns_resolution", target=host, task_id=task_id)
+            dns_result, dns_obs = self._run(
+                "dns_resolution", target=host, task_id=task_id,
+                tool_options={"dnsx": {"concurrency": self.config.max_concurrency}})
             report["tools"].append(dns_result)
             ips = self._record_dns(host_ids[host], host, dns_obs, task_id=task_id)
             dns_by_host[host] = ips
@@ -406,7 +420,8 @@ class ReconnaissancePipeline:
                 http_result, http_obs = self._run(
                     "http_probing", target=probe_target, task_id=task_id,
                     tool_options={"httpx": {"timeout": self.config.request_timeout_seconds,
-                                            "rate_limit": self.config.rate_limit_per_second}})
+                                            "rate_limit": self.config.rate_limit_per_second,
+                                            "concurrency": self.config.max_concurrency}})
                 report["tools"].append(http_result)
                 http_observations.extend(http_obs)
                 found_status = False
@@ -425,7 +440,8 @@ class ReconnaissancePipeline:
                     http_fallback, fallback_obs = self._run(
                         "http_probing", target="http://" + host, task_id=task_id,
                         tool_options={"httpx": {"timeout": self.config.request_timeout_seconds,
-                                                "rate_limit": self.config.rate_limit_per_second}})
+                                                "rate_limit": self.config.rate_limit_per_second,
+                                                "concurrency": self.config.max_concurrency}})
                     report["tools"].append(http_fallback)
                     http_observations.extend(fallback_obs)
                     for obs in fallback_obs:
@@ -548,8 +564,9 @@ class ReconnaissancePipeline:
             if item["state"] == "historical_only":
                 route_id = self.graph.upsert_node(
                     "route", url, label=url,
-                    attributes={"surface_state": "historical_only", "method_observed": False,
-                                "parameter_names": item.get("parameter_names", [])},
+                    attributes=self._seen_attributes("route", url, {
+                    "surface_state": "historical_only", "method_observed": False,
+                    "parameter_names": item.get("parameter_names", [])}),
                     trust="inferred",
                     provenance=[{"source": item.get("source"), "task_id": task_id}],
                     confidence=0.35)
@@ -603,7 +620,10 @@ class ReconnaissancePipeline:
                 except Exception:
                     pass
                 source_tool = self._tool_node(item.get("source") or "browser")
-                self.graph.upsert_node("endpoint", endpoint_key, trust="observed",
+                self.graph.upsert_node("endpoint", endpoint_key,
+                                       attributes=self._seen_attributes("endpoint", endpoint_key, {
+                                           "surface_state": "currently_observed",
+                                           "method": method}), trust="observed",
                                        provenance=[{"source": item.get("source"), "task_id": task_id}],
                                        confidence=0.75)
                 self.graph.upsert_edge(endpoint_id, "DISCOVERED_BY", source_tool, trust="observed",
