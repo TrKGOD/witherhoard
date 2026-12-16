@@ -76,9 +76,10 @@ def _domain(value: str) -> str:
         raise ReconError("A valid root domain is required")
     try:
         ipaddress.ip_address(host)
-        raise ReconError("Reconnaissance root must be a DNS domain, not an IP literal")
     except ValueError:
         pass
+    else:
+        raise ReconError("Reconnaissance root must be a DNS domain, not an IP literal")
     try:
         host = host.encode("idna").decode("ascii")
     except UnicodeError as exc:
