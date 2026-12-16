@@ -1,0 +1,61 @@
+"""Unit coverage for the integrated reconnaissance pipeline's deterministic boundaries."""
+import unittest
+
+from core.graph.schema import validate_edge
+from core.recon.pipeline import ReconConfig, ReconError, _domain, _in_domain, _parameter_names, _safe_url, classify_endpoint, ReconnaissancePipeline
+
+
+class ReconNormalizationTests(unittest.TestCase):
+    def test_domain_normalization_and_boundary(self):
+        self.assertEqual(_domain("HTTPS://API.Example.COM:443/path"), "api.example.com")
+        self.assertTrue(_in_domain("a.api.example.com", "example.com"))
+        self.assertFalse(_in_domain("notexample.com", "example.com"))
+        with self.assertRaises(ReconError):
+            _domain("127.0.0.1")
+
+    def test_safe_url_drops_all_values_and_fragment(self):
+        self.assertEqual(_safe_url("https://app.example.com/a?x=1&token=secret#frag"),
+                         "https://app.example.com/a")
+
+    def test_parameter_names_exclude_sensitive_fields(self):
+        self.assertEqual(_parameter_names("https://app.example.com/a?id=1&token=abc&q=hello"),
+                         ["id", "q"])
+
+    def test_endpoint_classification_is_leads_only(self):
+        leads = classify_endpoint("https://app.example.com/admin/search?url=x&q=y", ["url", "q"])
+        categories = {item["category"] for item in leads}
+        self.assertIn("authorization_bola_bfla", categories)
+        self.assertIn("ssrf_open_redirect", categories)
+        self.assertIn("injection_reflection", categories)
+        self.assertTrue(all(item["status"] == "investigation_lead_not_a_finding" for item in leads))
+
+    def test_config_bounds_and_tool_allowlist(self):
+        self.assertEqual(ReconConfig().validate().max_crawl_depth, 2)
+        with self.assertRaises(ReconError):
+            ReconConfig(max_concurrency=9).validate()
+        with self.assertRaises(ReconError):
+            ReconConfig(enabled_tools=("httpx", "httpx")).validate()
+        with self.assertRaises(ReconError):
+            ReconConfig(enabled_tools=("arbitrary-command",)).validate()
+
+    def test_url_dedup_merges_provenance_and_prefers_current_observation(self):
+        items = ReconnaissancePipeline._dedupe_urls([
+            {"url": "https://app.example.com/a?token=1", "parameter_names": ["id"],
+             "source": "gau", "state": "historical_only"},
+            {"url": "https://app.example.com/a?token=2", "parameter_names": ["q"],
+             "source": "katana", "state": "currently_observed"},
+        ])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["url"], "https://app.example.com/a")
+        self.assertEqual(items[0]["state"], "currently_observed")
+        self.assertEqual(items[0]["parameter_names"], ["id", "q"])
+
+    def test_graph_supports_recon_relationships_without_authorization_edges(self):
+        validate_edge("SUBDOMAIN_OF", "host", "host")
+        validate_edge("RESOLVES_TO", "host", "service")
+        validate_edge("EXPOSES", "service", "endpoint")
+        validate_edge("DISCOVERED_BY", "route", "tool")
+
+
+if __name__ == "__main__":
+    unittest.main()
