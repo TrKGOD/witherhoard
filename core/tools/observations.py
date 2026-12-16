@@ -56,8 +56,10 @@ def _sanitize_observation_payload(value):
             else:
                 cleaned[key] = _sanitize_observation_payload(item)
         if discovered_names:
-            cleaned["query_param_names"] = sorted(set(cleaned.get("query_param_names", [])) |
-                                                   discovered_names)
+            existing_names = cleaned.get("query_param_names") or []
+            if not isinstance(existing_names, (list, tuple, set)):
+                existing_names = []
+            cleaned["query_param_names"] = sorted(set(existing_names) | discovered_names)
         return _redact_value(cleaned)
     if isinstance(value, list):
         return [_sanitize_observation_payload(item) for item in value]
@@ -154,7 +156,7 @@ def normalize_tool_result(store: ObservationStore, definition, tool_result, *, t
 
         safe_data = _sanitize_observation_payload(parsed)
         url = safe_data.get("url") or safe_data.get("matched_at")
-        target = url or _clean(parsed.get("host")) or _clean(parsed.get("poc")) or asset
+        target = url or safe_data.get("host") or safe_data.get("poc") or asset
         endpoint = url if disposition in ("DETECTED", "CANDIDATE") else None
         vuln_class = None
         if disposition == "CANDIDATE":
