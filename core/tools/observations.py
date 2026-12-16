@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from core.active_executor import _strip_sensitive_query
+from core.active_executor import _is_sensitive_name
 from core.redaction import redact_value
 from core.graph.store import AttackGraph
 from core.store import new_id, utc_now
