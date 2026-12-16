@@ -494,6 +494,12 @@ class CapabilityRunner:
         for chosen in selection["selected"]:
             definition = self.registry.get(chosen["tool_id"])
             run = ToolRun(tool_id=definition.tool_id, profile=definition.execution_profile)
+            tool_refusal = self._engagement_gate(definition)
+            if tool_refusal is not None:
+                run.reason = tool_refusal
+                selection["rejected"].append({"tool_id": definition.tool_id, "reason": tool_refusal})
+                runs.append(run)
+                continue
             isolation_refusal = self._isolation_gate(definition)
             if isolation_refusal is not None:
                 run.reason = isolation_refusal
