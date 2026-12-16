@@ -656,16 +656,21 @@ class ReconnaissancePipeline:
         reachable = []
         browser_live_items = []
         browser_forms_by_origin = {}
-        probe_candidates = [host for host in in_scope_assets if host == root]
-        if self.config.probe_discovered_subdomains:
-            probe_candidates.extend(host for host in in_scope_assets if host != root)
-        probe_hosts = probe_candidates[:self.config.max_probe_hosts]
-        for host in in_scope_assets:
-            if host not in probe_hosts:
-                reason = ("subdomain_http_probing_not_enabled" if host != root
-                          and not self.config.probe_discovered_subdomains
-                          else "max_probe_hosts_reached")
-                report["unprobed_assets"].append({"host": host, "reason": reason})
+        if self.config.passive_only:
+            probe_hosts = []
+            report["unprobed_assets"].extend(
+                {"host": host, "reason": "passive_only"} for host in in_scope_assets)
+        else:
+            probe_candidates = [host for host in in_scope_assets if host == root]
+            if self.config.probe_discovered_subdomains:
+                probe_candidates.extend(host for host in in_scope_assets if host != root)
+            probe_hosts = probe_candidates[:self.config.max_probe_hosts]
+            for host in in_scope_assets:
+                if host not in probe_hosts:
+                    reason = ("subdomain_http_probing_not_enabled" if host != root
+                              and not self.config.probe_discovered_subdomains
+                              else "max_probe_hosts_reached")
+                    report["unprobed_assets"].append({"host": host, "reason": reason})
         if not self.config.passive_only:
             for host in probe_hosts:
                 probe_target = "https://" + host
