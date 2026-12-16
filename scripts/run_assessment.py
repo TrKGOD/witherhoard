@@ -206,7 +206,8 @@ def main() -> int:
         parser.error("--recon-worker-image and --recon-egress-network must be supplied together")
     if not 1 <= args.recon_concurrency <= 4 or not 1 <= args.recon_rate_limit <= 5:
         parser.error("--recon-concurrency must be 1..4 and --recon-rate-limit 1..5")
-    if not 1 <= args.recon_timeout <= 60 or not 1 <= args.recon_max_hosts <= 500:
+    if (not 1 <= args.recon_timeout <= 60 or not 1 <= args.recon_max_hosts <= 500
+            or not 1 <= args.recon_max_probe_hosts <= 100):
         parser.error("--recon-timeout must be 1..60, --recon-max-hosts 1..500 and --recon-max-probe-hosts 1..100")
     if not 1 <= args.recon_max_urls <= 20000 or not 1 <= args.recon_depth <= 4:
         parser.error("--recon-max-urls must be 1..20000 and --recon-depth 1..4")
