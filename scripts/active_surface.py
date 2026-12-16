@@ -55,6 +55,9 @@ ROUTE_PATTERNS = [
     re.compile(r"""(?:fetch|axios\.(?:get|post|put|delete|patch)|open)\s*\(\s*['"`]([^'"`]{1,500})""", re.I),
     re.compile(r"""(?:url|endpoint|baseURL|path)\s*[:=]\s*['"`]([^'"`]{1,500})""", re.I),
     re.compile(r"""['"`]((?:/api/|/graphql\b|/v[0-9]+/)[^'"`\s]{0,300})['"`]""", re.I),
+    # Preserve query-bearing route literals so discovery can record parameter NAMES without
+    # retaining or replaying application-supplied values.
+    re.compile(r"""['"`](/[^'"`\s?]{1,240}\?[^'"`\s]{1,240})['"`]""", re.I),
 ]
 SINK_PATTERNS = {
     "dom-xss-sink": re.compile(r"\b(?:innerHTML|outerHTML|document\.write)\b", re.I),
@@ -113,6 +116,25 @@ def _is_crawlable_page(url):
     return not any(token in path for token in blocked) and not path.lower().endswith(
         (".json", ".xml", ".pdf", ".zip", ".csv")
     )
+
+
+_PARAM_NAME = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}")
+
+
+def _param_names(value):
+    """Return query parameter names only; never retain discovered values."""
+    try:
+        query = urlsplit(str(value).strip()).query
+    except ValueError:
+        return []
+    names = []
+    for item in query.split("&"):
+        if not item:
+            continue
+        name = item.split("=", 1)[0].strip()
+        if name and _PARAM_NAME.fullmatch(name) and name not in names:
+            names.append(name)
+    return names
 
 
 def _headers_map(headers):
@@ -233,6 +255,14 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                 queue.append((candidate, 1))
         visited, endpoints, inferred_endpoints, js_assets, findings, tech = set(), set(), set(), set(), [], {}
         api_operations, identity_metadata = [], {}
+        # Canonical endpoint URL -> observed query parameter names. Values are deliberately dropped.
+        endpoint_params = {}
+
+        def record_params(resolved_url, raw_url):
+            names = _param_names(raw_url)
+            if resolved_url and names:
+                endpoint_params.setdefault(resolved_url, set()).update(names)
+
         evidence_refs = []
         page_count = 0
         blocked_requests = 0
@@ -322,6 +352,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                     if resolved:
                         endpoints.add(resolved)
                         inferred_endpoints.add(resolved)
+                        record_params(resolved, route)
                 if indicators:
                     findings.extend([{"url": current, **item} for item in indicators])
                 if "sourceMappingURL=" in body:
@@ -342,6 +373,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                 resolved = _safe_path_url(current, link)
                 if resolved:
                     endpoints.add(resolved)
+                    record_params(resolved, link)
                     if depth < max_depth and _is_crawlable_page(resolved) and len(visited) + len(queue) < max_pages:
                         queue.append((resolved, depth + 1))
             for script in parser.scripts:
@@ -384,6 +416,7 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
                     if resolved:
                         endpoints.add(resolved)
                         inferred_endpoints.add(resolved)
+                        record_params(resolved, route)
                 js_results.append({"url": script_url, "status_code": js_result.get("status_code"), "route_count": len(routes), "indicators": indicators, "evidence_refs": js_result.get("evidence_refs", [])})
             except ActiveExecutionError as exc:
                 blocked_requests += 1
@@ -431,6 +464,11 @@ def run_discovery(db, engagement_id, task_id, target_url, max_pages=50, max_dept
             "pages_seen": len(visited),
             "observed_endpoints": sorted(endpoints - inferred_endpoints),
             "inferred_javascript_endpoints": sorted(inferred_endpoints),
+            "endpoint_parameters": [
+                {"url": url, "method": "GET", "parameter_names": sorted(names),
+                 "trust": "inferred" if url in inferred_endpoints else "observed"}
+                for url, names in sorted(endpoint_params.items())
+            ],
             "endpoints": sorted(endpoints),
             "javascript_assets": sorted(js_assets),
             "javascript_analysis": js_results,
