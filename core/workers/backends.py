@@ -174,7 +174,7 @@ class WorkerBackend:
     isolation = "none"
 
     def run(self, argv, *, cwd, limits: ResourceLimits, env=None, network: str = "none",
-            cancel: CancelToken | None = None) -> ExecutionResult:  # pragma: no cover
+            cancel: CancelToken | None = None, stdin_data: bytes | str | None = None) -> ExecutionResult:  # pragma: no cover
         raise NotImplementedError
 
     def cleanup_orphans(self) -> int:
@@ -232,7 +232,8 @@ class SubprocessWorkerBackend(WorkerBackend):
             pass
 
     def run(self, argv, *, cwd, limits: ResourceLimits, env=None, network: str = "none",
-            cancel: CancelToken | None = None, apply_resource_limits: bool = True) -> ExecutionResult:
+            cancel: CancelToken | None = None, apply_resource_limits: bool = True,
+            stdin_data: bytes | str | None = None) -> ExecutionResult:
         """Run ``argv`` bounded by wall clock, output size, cancellation and tree termination.
 
         ``apply_resource_limits=False`` skips the per-process memory / process-count / CPU limits and
@@ -256,9 +257,31 @@ class SubprocessWorkerBackend(WorkerBackend):
             if _posix_resource is not None and apply_resource_limits:
                 task_baseline = _count_user_tasks()                  # measured before the fork (see its docstring)
                 kwargs["preexec_fn"] = self._preexec(limits, task_baseline)
+        if stdin_data is not None:
+            payload = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else bytes(stdin_data)
+            if len(payload) > 2_000_000:
+                raise WorkerBackendError("Tool stdin exceeds the 2 MB input limit")
+        else:
+            payload = None
         proc = subprocess.Popen(
-            argv, cwd=cwd, env=_scrubbed_env(cwd, env), stdin=subprocess.DEVNULL,
+            argv, cwd=cwd, env=_scrubbed_env(cwd, env),
+            stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False, **kwargs)
+        stdin_writer = None
+        if payload is not None:
+            def feed_stdin():
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+            stdin_writer = threading.Thread(target=feed_stdin, daemon=True)
+            stdin_writer.start()
         job_assigned = False
         if job is not None:
             try:
@@ -315,6 +338,8 @@ class SubprocessWorkerBackend(WorkerBackend):
                 # reader, because a survivor can hold the output pipe open indefinitely.
                 self._reap_descendants(proc, job)
             reader.join(timeout=5)
+            if stdin_writer is not None:
+                stdin_writer.join(timeout=2)
         finally:
             if job is not None:
                 job.terminate()
@@ -438,7 +463,7 @@ class ContainerWorkerBackend(WorkerBackend):
 
     # -- command construction ---------------------------------------------------------
     def build_argv(self, argv, *, cwd, limits: ResourceLimits, network: str = "none",
-                   name: str | None = None) -> list:
+                   name: str | None = None, interactive: bool = False) -> list:
         limits.validate()
         cwd = str(cwd)
         if any(ch in cwd for ch in (",", '"', "'", "\n", "\r", "\x00")):
@@ -460,6 +485,7 @@ class ContainerWorkerBackend(WorkerBackend):
         name = name or "wh-" + uuid.uuid4().hex[:16]
         prefix = [
             self.docker_bin, "run", "--rm", "--init", "--pull", "never",
+            *( ["-i"] if interactive else [] ),
             "--name", name, "--label", _LABEL, "--label", "witherhoard.container=" + name,
             "--read-only", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
             "--ipc", "none",
@@ -485,15 +511,19 @@ class ContainerWorkerBackend(WorkerBackend):
         return command[command.index("--name") + 1]
 
     def run(self, argv, *, cwd, limits: ResourceLimits, env=None, network: str = "none",
-            cancel: CancelToken | None = None) -> ExecutionResult:
+            cancel: CancelToken | None = None, stdin_data: bytes | str | None = None) -> ExecutionResult:
         if self._runner is None and not self._preflight_ok:
             self.preflight()
-        command = self.build_argv(argv, cwd=cwd, limits=limits, network=network)
+        command = self.build_argv(argv, cwd=cwd, limits=limits, network=network,
+                                  interactive=stdin_data is not None)
         name = self._container_name(command)
         self.audit("container.starting", {"container": name, "image": self.image, "network": network})
         try:
             if self._runner is not None:
-                result = self._runner(command, cwd=cwd, limits=limits, env=env)
+                if stdin_data is None:
+                    result = self._runner(command, cwd=cwd, limits=limits, env=env)
+                else:
+                    result = self._runner(command, cwd=cwd, limits=limits, env=env, stdin_data=stdin_data)
             else:
                 try:
                     # The tool's memory / process limits are enforced *inside* the container (cgroup,
@@ -501,7 +531,7 @@ class ContainerWorkerBackend(WorkerBackend):
                     # output and cancellation only: an RLIMIT_AS / RLIMIT_NPROC / job-memory limit meant
                     # for the tool would crash a Go client or starve its threads.
                     result = SubprocessWorkerBackend().run(command, cwd=cwd, limits=limits, env=env, cancel=cancel,
-                                                           apply_resource_limits=False)
+                                                           apply_resource_limits=False, stdin_data=stdin_data)
                 except FileNotFoundError as exc:
                     raise ContainerRuntimeUnavailable("container runtime disappeared during execution") from exc
                 if result.timed_out or result.cancelled or result.output_limit_exceeded:

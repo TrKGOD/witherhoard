@@ -168,7 +168,9 @@ class DiscoveryBus:
         node_types = {"endpoint": "endpoint", "parameter": "parameter", "asset": "asset",
                       "technology": "technology", "hypothesis": "hypothesis",
                       "evidence": "evidence"}
-        node_type = node_types.get(record["kind"])
+        node_type = ("host" if record["kind"] == "asset" and
+                     record["payload"].get("asset_type") == "host"
+                     else node_types.get(record["kind"]))
         if node_type is None:
             return
         try:

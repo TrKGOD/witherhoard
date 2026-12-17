@@ -74,6 +74,7 @@ class ToolSpec:
     risk: str = "low"
     timeout_seconds: int = 30
     max_output_bytes: int = 1_000_000
+    accepts_stdin: bool = False
 
     def __post_init__(self):
         if self.network not in NETWORK_MODES:

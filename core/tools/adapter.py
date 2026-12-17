@@ -51,7 +51,7 @@ class ToolAdapter:
 
     def execute(self, worker_manager, worker, definition: ToolDefinition, params: dict, *,
                 allowed_tools, policy: ProfilePolicy | None = None, auto_selected: bool = True,
-                operator_approved: bool = False) -> ToolResult:
+                operator_approved: bool = False, stdin_data: bytes | str | None = None) -> ToolResult:
         policy = policy or ProfilePolicy()
         allowed, reason = policy.authorize(
             tool_id=definition.tool_id, profile=definition.execution_profile,
@@ -65,7 +65,9 @@ class ToolAdapter:
         if definition.spec.tool_id not in worker_manager.registry:
             worker_manager.registry.register(definition.spec)
 
-        result = worker_manager.execute(worker, definition.spec.tool_id, params, allowed_tools=allowed_tools)
+        result = worker_manager.execute(worker, definition.spec.tool_id, params,
+                                        allowed_tools=allowed_tools, stdin_data=stdin_data,
+                                        execution_profile=definition.execution_profile)
         observations = self.parse(definition, result.get("output", ""))
         return ToolResult(
             tool_id=definition.tool_id, profile=definition.execution_profile,

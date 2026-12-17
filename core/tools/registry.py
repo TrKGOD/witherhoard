@@ -46,6 +46,7 @@ class ToolDefinition:
     documentation: str | None = None
     description: str = ""
     requires: tuple = ()                # named prerequisites the runtime must declare (e.g. "http_broker")
+    version_args: tuple = ()            # safe, fixed argv suffix for worker-side version detection
 
     def validate(self) -> "ToolDefinition":
         if not self.tool_id or not isinstance(self.spec, ToolSpec):
@@ -65,7 +66,8 @@ class ToolDefinition:
                 "vulnerability_classes": list(self.vulnerability_classes),
                 "execution_profile": self.execution_profile, "state_changing": self.state_changing,
                 "risk": self.risk, "network": self.network, "adapter": self.adapter,
-                "parser": self.parser, "status": self.status, "requires": list(self.requires)}
+                "parser": self.parser, "status": self.status, "requires": list(self.requires),
+                "version_args": list(self.version_args)}
 
 
 class ToolRegistry:

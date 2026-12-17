@@ -43,3 +43,9 @@ bounds. The registry is not a way around the broker.
 
 `tests/test_tool_registry.py` covers capability/class lookup, honest availability, and
 deterministic selection that excludes RESTRICTED and unavailable tools.
+
+## Reconnaissance extensions
+
+The registry now includes Subfinder, Assetfinder, passive Amass, Waymore, gau, Waybackurls, httpx, Hakrawler, Katana, URO and the existing dnsx adapter. Tool definitions include fixed `version_args`; `CapabilityRunner.detect_version()` executes these probes inside the same worker image with network disabled and reports `detected`, `version_unreported`, `version_probe_unsupported` or `requires_operator_configuration` rather than guessing.
+
+Network-capable tools require `tool-assisted-discovery`, exact scope/EgressPolicy checks, an isolated worker, `tool_egress_controls_attested=true`, and `tool_request_budget_attested=true`. The latter is an operator attestation that the dedicated egress network enforces a per-engagement quota. Third-party tool requests are not individually debited from the HTTP broker BudgetLedger. URO is the only local-only tool and uses the opt-in bounded stdin contract.

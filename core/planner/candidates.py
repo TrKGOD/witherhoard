@@ -25,6 +25,8 @@ FAMILIES = {
     "open_redirect": {"test_class": "web-open-redirect", "skill": "web-remaining-classes", "risk": "medium"},
     "ssti": {"test_class": "web-ssti", "skill": "web-injection-csrf", "risk": "high"},
     "path_traversal": {"test_class": "web-path-traversal", "skill": "web-remaining-classes", "risk": "high"},
+    "authentication_session": {"test_class": "web-authentication-session",
+                                "skill": "web-authentication", "risk": "high"},
 }
 
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -147,6 +149,19 @@ def generate_candidates(graph: AttackGraph, engagement_id: str) -> list[Hypothes
         state_changing = _is_state_changing(endpoint)
         attrs = endpoint.get("attributes", {})
         path_text = str(attrs.get("path", endpoint.get("label", "")))
+        recon_leads = {lead.get("category") for lead in (attrs.get("recon_leads") or [])
+                       if isinstance(lead, dict)}
+
+        if "authentication_session" in recon_leads:
+            candidates.append(_hyp(
+                engagement_id, "authentication_session", endpoint,
+                required_identity=identity,
+                proposed_test=f"Using only the operator-approved test identity, assess session creation, cookie attributes, session rotation, logout invalidation and recovery controls at {endpoint['key']}; do not guess credentials or perform account enumeration.",
+                expected="Weak session lifecycle or authentication control is reproducibly observed with the approved test account.",
+                supporting=["reconnaissance classified this as an authentication/session route"],
+                state_changing=state_changing, confidence=0.35,
+                preconditions=["operator-approved test account and session",
+                               "no password guessing, brute force or account enumeration"]))
 
         if params:
             names = ", ".join(sorted(p.get("label") or p["key"] for p in params))

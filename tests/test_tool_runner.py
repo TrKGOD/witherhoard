@@ -19,8 +19,9 @@ from core.store import StateStore
 from core.tools.catalog import build_default_catalog
 from core.tools import ACTIVE_CONTROLLED, ProfilePolicy, SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
-from core.tools.runner import (EGRESS_ATTESTATION, TOOL_EXECUTION_CLASS, CapabilityRunner,
-                               ToolRunError)
+from core.tools.runner import (EGRESS_ATTESTATION, REQUEST_BUDGET_ATTESTATION,
+                               TOOL_EXECUTION_CLASS, CapabilityRunner, ToolRunError,
+                               _extract_tool_version)
 from core.workers import ContainerWorkerBackend
 from core.workers.tools import ToolSpec
 from scripts.migrate import migrate
@@ -37,13 +38,21 @@ LOOPBACK_SCOPE = {"allowed_domains": [], "allowed_http_ports": [80, 443],
 
 APPROVED = {"execution_enabled": True, "authorization_verified": True,
             "allowed_test_classes": ["http-read-only", TOOL_EXECUTION_CLASS],
-            EGRESS_ATTESTATION: True}
+            EGRESS_ATTESTATION: True, REQUEST_BUDGET_ATTESTATION: True}
 
 
 def _rules(**overrides):
     merged = dict(APPROVED)
     merged.update(overrides)
     return merged
+
+
+class ToolVersionProbeTests(unittest.TestCase):
+    def test_common_explicit_version_formats(self):
+        self.assertEqual(_extract_tool_version("httpx version v1.2.3"), "1.2.3")
+        self.assertEqual(_extract_tool_version("ffuf version: 2.1.0"), "2.1.0")
+        self.assertEqual(_extract_tool_version("v3.4.5"), "3.4.5")
+        self.assertIsNone(_extract_tool_version("usage: tool --version"))
 
 
 class RunnerBase(unittest.TestCase):
@@ -157,6 +166,14 @@ class IsolationGateTests(RunnerBase):
             network="egress_allowlist", parser="httpx", status="lab_tested"))
         return registry
 
+    def test_a_network_tool_is_refused_without_a_request_budget_attestation(self):
+        runner = self.runner(rules=_rules(**{REQUEST_BUDGET_ATTESTATION: False}),
+                             registry=self._network_registry())
+        result = runner.run("http_probing", target="127.0.0.1", task_id="t1")
+        self.assertEqual(result["ran"], [])
+        self.assertEqual(result["refused"], "tool_request_budget_not_attested")
+        self.assertEqual(result["rejected"][0]["reason"], "tool_request_budget_not_attested")
+
     def test_a_network_tool_is_refused_without_an_egress_attestation(self):
         """Every tool in the default catalog declares `egress_allowlist`, so this is all of them.
 
@@ -190,12 +207,13 @@ class IsolationGateTests(RunnerBase):
         self.assertEqual(run["reason"], "execution_refused")
         self.assertIn("container", run["detail"]["error"].lower())
 
-    def test_the_default_catalog_is_entirely_network_bound(self):
-        """So the gate above governs all seven, which is why it is the one that matters."""
+    def test_only_url_normalization_is_local_only(self):
+        """Network tools require container egress controls; URO is a local stdin filter."""
         from core.tools.catalog import build_default_catalog
         registry = build_default_catalog()
         locals_only = [tool.tool_id for tool in registry.list() if tool.network == "none"]
-        self.assertEqual(locals_only, [], "a local-only catalogued tool would need its own test")
+        self.assertEqual(locals_only, ["uro"])
+        self.assertEqual(registry.get("uro").spec.network, "none")
 
     def test_a_local_only_tool_needs_no_attestation(self):
         """`network="none"` computes locally; there is no egress to contain."""
@@ -451,7 +469,9 @@ class ContainerizedRunTests(RunnerBase):
         argv = self.docker_run()
         image_at = next(i for i, token in enumerate(argv) if token.startswith("witherhoard/tool@"))
         self.assertEqual(argv[image_at + 1:],
-                         ["httpx", "-json", "-silent", "-u", "http://127.0.0.1"])
+                         ["httpx", "-json", "-silent", "-u", "http://127.0.0.1", "-sc", "-cl",
+                          "-title", "-server", "-td", "-location", "-ip", "-rt", "-ct", "-irh",
+                          "-tls-grab", "-threads", "2", "-timeout", "5", "-retries", "1", "-rl", "2"])
 
     # -- what the container path must still refuse -----------------------------------------
     def test_a_plain_bridge_network_is_never_used_as_a_substitute(self):

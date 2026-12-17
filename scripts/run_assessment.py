@@ -109,7 +109,47 @@ def run_assessment(args) -> dict:
                 comparisons.append(compare_identity_discovery_reports(
                     identity_a, report_a, identity_b, report_b
                 ))
-        result = pipeline.run()
+        recon_report = None
+        if args.recon_domain:
+            from core.recon.pipeline import ReconConfig
+            from core.tools.runner import CapabilityRunner
+            capability_runner = None
+            if args.recon_worker_image:
+                from core.workers.backends import ContainerWorkerBackend
+                if not args.recon_egress_network:
+                    raise ValueError("--recon-egress-network is required with --recon-worker-image")
+                backend = ContainerWorkerBackend(
+                    args.recon_worker_image, egress_network=args.recon_egress_network,
+                    require_pinned_image=True, audit=pipeline.audit)
+                backend.preflight()
+                backend.verify_image()
+                capability_runner = CapabilityRunner(
+                    workflow, args.engagement_id, project_root=project_root,
+                    backend=backend, audit=pipeline.audit)
+            recon_config = ReconConfig(
+                passive_only=args.recon_passive_only,
+                max_concurrency=args.recon_concurrency,
+                request_timeout_seconds=args.recon_timeout,
+                rate_limit_per_second=args.recon_rate_limit,
+                max_hosts=args.recon_max_hosts,
+                max_urls=args.recon_max_urls,
+                max_crawl_depth=args.recon_depth,
+                max_pages=args.recon_max_pages,
+                max_requests=args.recon_max_requests,
+                historical_url_collection=not args.recon_no_history,
+                javascript_crawling=not args.recon_no_js,
+                enabled_tools=tuple(item.strip() for item in args.recon_tools.split(",") if item.strip())
+                if args.recon_tools else ReconConfig().enabled_tools,
+            )
+            recon_report = pipeline.reconnaissance(
+                args.recon_domain, config=recon_config, capability_runner=capability_runner)
+        if args.seed_url or (recon_report and recon_report.get("planner_input_ready")):
+            result = pipeline.run()
+            result["assessment_status"] = "completed"
+        else:
+            result = {"status": "completed", "assessment_status": "skipped_no_actionable_surface",
+                      "results": []}
+        result["reconnaissance"] = recon_report
         result["discovery_runs"] = discoveries
         result["identity_surface_comparisons"] = comparisons
         result["engagement_id"] = args.engagement_id
@@ -122,7 +162,7 @@ def main() -> int:
     parser.add_argument("--project-root", default=str(ROOT))
     parser.add_argument("--engagement-id", required=True)
     parser.add_argument(
-        "--seed-url", action="append", required=True,
+        "--seed-url", action="append", default=[],
         help="In-scope seed URL; repeat for multiple explicitly authorized application entrypoints",
     )
     parser.add_argument("--identities-json", help="Optional JSON file containing identity -> header -> environment-variable mappings")
@@ -136,10 +176,37 @@ def main() -> int:
     parser.add_argument("--max-cycles", type=int, default=5)
     parser.add_argument("--max-tasks", type=int, default=20)
     parser.add_argument("--select-per-cycle", type=int, default=3)
+    parser.add_argument("--recon-domain", help="Run integrated subdomain, URL and HTTP reconnaissance for an in-scope root domain")
+    parser.add_argument("--recon-passive-only", action="store_true", help="Disable DNS, HTTP probing and crawling")
+    parser.add_argument("--recon-tools", help="Comma-separated allowlist of reconnaissance tool IDs")
+    parser.add_argument("--recon-concurrency", type=int, default=2)
+    parser.add_argument("--recon-timeout", type=int, default=5)
+    parser.add_argument("--recon-rate-limit", type=int, default=2)
+    parser.add_argument("--recon-max-hosts", type=int, default=100)
+    parser.add_argument("--recon-max-urls", type=int, default=5000)
+    parser.add_argument("--recon-depth", type=int, default=2)
+    parser.add_argument("--recon-max-pages", type=int, default=30)
+    parser.add_argument("--recon-max-requests", type=int, default=150)
+    parser.add_argument("--recon-no-history", action="store_true")
+    parser.add_argument("--recon-no-js", action="store_true")
+    parser.add_argument("--recon-worker-image", help="Digest-pinned, pre-provisioned recon worker image")
+    parser.add_argument("--recon-egress-network", help="Operator-provisioned egress allowlist network for the worker")
     parser.add_argument("--skip-retests", action="store_true")
     parser.add_argument("--out")
     args = parser.parse_args()
 
+    if not args.seed_url and not args.recon_domain:
+        parser.error("provide at least one --seed-url or --recon-domain")
+    if bool(args.recon_worker_image) != bool(args.recon_egress_network):
+        parser.error("--recon-worker-image and --recon-egress-network must be supplied together")
+    if not 1 <= args.recon_concurrency <= 4 or not 1 <= args.recon_rate_limit <= 5:
+        parser.error("--recon-concurrency must be 1..4 and --recon-rate-limit 1..5")
+    if not 1 <= args.recon_timeout <= 60 or not 1 <= args.recon_max_hosts <= 500:
+        parser.error("--recon-timeout must be 1..60 and --recon-max-hosts 1..500")
+    if not 1 <= args.recon_max_urls <= 20000 or not 1 <= args.recon_depth <= 4:
+        parser.error("--recon-max-urls must be 1..20000 and --recon-depth 1..4")
+    if not 1 <= args.recon_max_pages <= 100 or not 1 <= args.recon_max_requests <= 500:
+        parser.error("--recon-max-pages must be 1..100 and --recon-max-requests 1..500")
     if not 1 <= args.max_pages <= 100 or not 0 <= args.max_depth <= 4:
         parser.error("--max-pages must be 1..100 and --max-depth must be 0..4")
     if not 1 <= args.browser_max_requests <= 5000:
