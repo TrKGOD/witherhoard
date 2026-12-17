@@ -80,8 +80,10 @@ class AuthSessionPropagationTests(unittest.TestCase):
             "first_response": {"evidence_refs": ["owner-req", "owner-resp"], "execution_id": "exec-owner"},
             "second_response": {"evidence_refs": ["actor-req", "actor-resp"], "execution_id": "exec-actor"},
         }
-        with patch("core.pipeline.executor.execute_readonly_pair", return_value=pair_result) as pair_exec, \\
-             patch("core.pipeline.executor.HypothesisStore.set_last_execution"):
+        with (
+            patch("core.pipeline.executor.execute_readonly_pair", return_value=pair_result) as pair_exec,
+            patch("core.pipeline.executor.HypothesisStore.set_last_execution"),
+        ):
             result = executor._execute_pair(
                 {"hypothesis_id": "hyp-123456789"}, SimpleNamespace(
                     category="bfla", vulnerability_class="web-authorization-bac"),
