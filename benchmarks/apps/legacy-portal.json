@@ -1,0 +1,27 @@
+{
+  "profile_id": "legacy-portal",
+  "kind": "synthetic",
+  "application_type": "server-rendered legacy web portal",
+  "architecture": "Server-rendered HTML pages with classic form submissions and a small amount of inline JavaScript",
+  "authentication_model": "server-side cookie session with role-based administrative pages",
+  "route_examples": [
+    "/login",
+    "/search",
+    "/profile",
+    "/admin/reports"
+  ],
+  "api_examples": [
+    "GET /search?q={query}",
+    "POST /profile/preferences",
+    "GET /admin/reports"
+  ],
+  "data_model": [
+    "public search results",
+    "user profile",
+    "admin-only reports"
+  ],
+  "analysis_notes": [
+    "Distinguish a reflected string from executable markup; require an execution observation before calling XSS confirmed.",
+    "A form being present is not evidence that it was submitted or that a state change occurred."
+  ]
+}

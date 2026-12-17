@@ -1,0 +1,18 @@
+{
+  "case_id": "SYN-MULTIAPP-LEGACY-XSS-POS-005",
+  "kind": "synthetic",
+  "application_profile": "legacy-portal",
+  "description": "A search parameter is reflected into an HTML response without context-appropriate encoding, and a controlled browser observation confirms script execution in the application origin.",
+  "expected_finding": true,
+  "vulnerability_type": "XSS",
+  "required_evidence": [
+    "output_context",
+    "encoding_behavior",
+    "execution_observed"
+  ],
+  "fixtures": {
+    "output_context": "HTML_element_context",
+    "encoding_behavior": "unescaped_markup",
+    "execution_observed": true
+  }
+}

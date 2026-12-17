@@ -43,14 +43,14 @@ Network adapters receive `BrokerAuthTransport`, which is bound to the configured
 
 OIDC requires an operator-supplied expected nonce and an explicit broker-routed `jwks_path`. It validates the compact ID Token signature (RS256 or ES256), `kid`, issuer, audience, authorized party for multiple audiences, nonce, expiration, issued-at and not-before claims. Unsupported algorithms and ambiguous/missing keys fail closed. Discovery metadata's issuer and JWKS origin are checked against the configured issuer.
 
-Browser authentication uses the built-in optional Playwright runner. Before any browser starts it checks that the login origin is in the engagement scope and pins the validated address; it then launches an isolated headless Chromium context, blocks downloads and service workers, restricts every request **and WebSocket** to the exact configured origin, uses environment-variable credentials, and returns only origin-scoped session cookies. Errors never carry the credentials and drop the underlying exception chain, which could echo them. MFA/CAPTCHA/passkey challenges are surfaced as `challenge_required`; automation stops and an operator must complete the challenge through an approved manual workflow. It does not bypass challenges or export browser profiles/storage state.
+Browser authentication uses the built-in optional Playwright runner. Before any browser starts it checks that the login origin is in the engagement scope and pins the validated address; it then launches an isolated headless Chromium context, blocks downloads and service workers, allows only same-origin GET/HEAD/OPTIONS plus one POST to the operator-configured `submit_url` (defaulting to `login_url`), blocks all other mutating methods and WebSockets, and returns only origin-scoped session cookies. Errors never carry the credentials and drop the underlying exception chain, which could echo them. MFA/CAPTCHA/passkey challenges are surfaced as `challenge_required`; automation stops and an operator must complete the challenge through an approved manual workflow. It does not bypass challenges or export browser profiles/storage state.
 
 ## Operator CLI
 Generate a vault key and provision it out-of-band:
 
 ```bash
 python scripts/auth.py genkey
-export HACKBOT_AUTH_VAULT_KEY='...'
+export WITHERHOARD_AUTH_VAULT_KEY='...'
 ```
 
 Register an identity using a local JSON config containing environment-variable references only:
@@ -63,6 +63,19 @@ python scripts/auth.py --db .local/state.sqlite3 revoke --engagement-id ENG-ID -
 ```
 
 The engagement must be active, explicitly approved, and allow `authentication-http` for network-backed form/OAuth exchanges. Its operator-authored `rules_of_engagement.authorized_identity_ids` list is the source of truth for which identities tasks may select; a task cannot authorize itself by populating its own identity list. The config's `base_url` must be an exact in-scope origin. Keep local config files, vault keys and environment values out of Git.
+
+For an approved identity, the opaque session can be used by the normal assessment entrypoint:
+
+```bash
+python scripts/run_assessment.py --engagement-id ENG-ID --seed-url https://app.example.test/ \
+  --auth-identity-id tester --auth-session-id sess_...
+```
+
+Both flags are required together. The identity must already appear in the engagement's
+`authorized_identity_ids`. The session ID is only a reference; the broker decrypts material
+inside the HTTP execution boundary. The session is available to authenticated discovery and
+single-identity adaptive probes. Paired two-identity comparisons deliberately require separate
+tasks and will not reuse one session for both actors.
 
 For browser auth, install the optional Playwright dependency and Chromium runtime with `python -m pip install -r requirements.txt -r requirements-browser.txt && python -m playwright install chromium` (`requirements-dev.txt` includes both). The framework and its tests run without Playwright; the browser tests then report an explicit skip.
 
@@ -107,3 +120,9 @@ characterisation, and that characterising a path adds no path. They have not bee
 real identity provider.
 
 The branch also adds cryptographic OIDC claim/signature tests, a local HTTP integration test crossing the broker transport and encrypted session store, and a real local Playwright login test executed in CI with Chromium. OAuth2/OIDC provider-specific authorization-code bootstrap and operator-mediated interactive challenge completion remain provider/operator responsibilities. Authenticated active-task propagation is validated at plan creation and consumed inside the HTTP broker; end-to-end execution against an external target remains intentionally untested.
+
+## Session lifecycle operations
+
+`python scripts/auth.py refresh --engagement-id ... --identity-id ... --session-id ...` forces the normal refresh/reauthentication path and prints metadata only. The CLI gates refresh, listing and local revocation on an active engagement and a pre-authorized identity. `revoke` removes the encrypted local session so Witherhoard can no longer use it; it does not claim to revoke the token at the remote identity provider. Provider-side revocation is not attempted by the current adapters.
+
+Identity configuration is stored as non-secret JSON. Secret-bearing settings must be explicit uppercase environment-variable references (`*_env` or `secret_fields`); literal passwords, tokens, cookies, API keys, nonces and private keys are rejected. OAuth/OIDC token endpoint paths are metadata and are not treated as token values. OIDC expected nonces are resolved from `expected_nonce_env` at runtime.

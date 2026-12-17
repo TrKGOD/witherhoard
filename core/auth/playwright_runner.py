@@ -70,15 +70,19 @@ class PlaywrightAuthRunner:
         username_selector = config.get("username_selector")
         password_selector = config.get("password_selector")
         submit_selector = config.get("submit_selector")
+        submit_url = config.get("submit_url") or login_url
         if not all((target, login_url, username_env, password_env,
-                    username_selector, password_selector, submit_selector)):
+                    username_selector, password_selector, submit_selector, submit_url)):
             raise RuntimeError("Browser auth configuration is incomplete")
         base = urlsplit(target)
         login = urlsplit(login_url)
+        submit = urlsplit(submit_url)
         if (base.scheme not in {"https", "http"} or not base.hostname or
                 (base.scheme, base.hostname, base.port) !=
-                (login.scheme, login.hostname, login.port)):
-            raise RuntimeError("Browser login URL must share the exact configured origin")
+                (login.scheme, login.hostname, login.port) or
+                (base.scheme, base.hostname, base.port) !=
+                (submit.scheme, submit.hostname, submit.port)):
+            raise RuntimeError("Browser login and submit URLs must share the exact configured origin")
         if base.scheme != "https" and base.hostname not in {"localhost", "127.0.0.1"}:
             raise RuntimeError("Browser authentication requires HTTPS outside localhost labs")
         pinned_ip = self.scope_guard(login_url) if self.scope_guard is not None else None
@@ -96,15 +100,16 @@ class PlaywrightAuthRunner:
                             "--no-proxy-server"]
         try:
             return self._login(
-                factory, base, login_url, target, username, password, timeout,
+                factory, base, login_url, submit_url, target, username, password, timeout,
                 (username_selector, password_selector, submit_selector), challenge_selectors, launch_args)
         except Exception as exc:  # noqa: BLE001 - re-raised scrubbed; the cause chain is dropped on purpose
             raise RuntimeError("Browser authentication failed: " + _scrub(exc, username, password)) from None
 
-    def _login(self, factory, base, login_url, target, username, password, timeout,
+    def _login(self, factory, base, login_url, submit_url, target, username, password, timeout,
                selectors, challenge_selectors, launch_args):
         username_selector, password_selector, submit_selector = selectors
         origin = (base.scheme, base.hostname, base.port or _DEFAULT_PORTS[base.scheme])
+        submit_path = urlsplit(submit_url).path or "/"
         with factory() as playwright:
             browser = playwright.chromium.launch(headless=True, args=launch_args) \
                 if launch_args else playwright.chromium.launch(headless=True)
@@ -115,19 +120,32 @@ class PlaywrightAuthRunner:
                 )
 
                 def guard(route):
-                    if _origin(urlsplit(route.request.url)) != origin:
+                    request = route.request
+                    parsed = urlsplit(request.url)
+                    method = str(getattr(request, "method", "GET")).upper()
+                    if _origin(parsed) != origin:
                         route.abort()
-                    else:
+                    elif method in {"GET", "HEAD", "OPTIONS"}:
                         route.continue_()
+                    elif method == "POST" and (parsed.path or "/") == submit_path:
+                        # Only the operator-configured login submission may mutate state.
+                        route.continue_()
+                    else:
+                        route.abort()
                 context.route("**/*", guard)
-                if hasattr(context, "route_web_socket"):
-                    def websocket_guard(socket):
-                        if _origin(urlsplit(socket.url)) != origin:
-                            socket.close(code=1008, reason="blocked by scope guard")
-                        else:
-                            socket.connect_to_server()
-                    context.route_web_socket("**/*", websocket_guard)
+                if not hasattr(context, "route_web_socket"):
+                    raise RuntimeError("This Playwright version cannot enforce WebSocket blocking")
+                context.route_web_socket(
+                    "**/*", lambda websocket: websocket.close(
+                        code=1008, reason="WebSockets are disabled during authentication"
+                    )
+                )
                 page = context.new_page()
+                # Popup pages are surfaced by BrowserContext, not Page. Keep the guard
+                # compatible with the small injected test doubles as well.
+                context_on = getattr(context, "on", None)
+                if callable(context_on):
+                    context_on("page", lambda popup: popup.close())
                 page.goto(login_url, wait_until="domcontentloaded", timeout=timeout)
                 page.locator(username_selector).fill(username, timeout=timeout)
                 page.locator(password_selector).fill(password, timeout=timeout)

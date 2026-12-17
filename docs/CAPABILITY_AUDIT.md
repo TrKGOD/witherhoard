@@ -102,7 +102,7 @@ capability; a named file means it does.
 | Same-origin crawling, route/form discovery | recon, enumeration | `scripts/active_surface.py` | — (in-process) | `core/active_executor.py` | n/a (discovery) | yes, vault | `test_active_surface.py` | `connected_unproven` |
 | Static JS route/sink indicators | enumeration | `active_surface.py` | — | `active_executor.py` | n/a | yes | `test_active_surface.py` | `connected_unproven` |
 | Security headers / cookie flags / CORS / OPTIONS | recon, enumeration | `active_surface.py` | — | `active_executor.py` | `oracles.security_header` | yes | `test_active_surface.py`, `test_exploit_validation.py` | `operational` |
-| Browser route/network/form discovery (SPA) | — | `core/browser/` | `playwright_driver.py` | `browser/runner.py` | n/a | yes | `test_browser_intelligence.py` | `partial` — no agent or plan stage dispatches it |
+| Browser route/network/form discovery (SPA) | recon | `core/browser/` + `AssessmentPipeline.discover_browser` | `playwright_driver.py` | `ActiveHTTPExecutor` via broker request handler | n/a (discovery) | yes, broker vault refs | `test_browser_intelligence.py` | `connected_unproven` — optional `--browser` dispatch; synthetic browser tests, no production target run |
 | Subdomain / DNS / port / HTTP probing | recon | `catalog.py` (subfinder, dnsx, httpx) | `adapter.py` | `core/workers/` | n/a | yes | `test_tool_adapters.py` | `needs_operator_config` — no binaries shipped |
 | Crawling via Katana, content discovery via ffuf | enumeration | `catalog.py` | `adapter.py` | `core/workers/` | n/a | yes | `test_tool_adapters.py` | `needs_operator_config` |
 | Technology fingerprinting | technology-profiler | httpx | `adapter.py` | `core/workers/` | — | yes | `test_tool_adapters.py` | `needs_operator_config` |
@@ -194,12 +194,7 @@ can be read against the work; the rest are open.
    (subfinder/dnsx/httpx/katana/ffuf/nuclei/dalfox) with real parsers, correctly reporting
    `requires_operator_configuration`. Honest, but it means recon beyond the same-origin HTTP
    runner needs operator setup, and nothing degrades gracefully to the in-process runner.
-3. **The Browser Intelligence *Engine* has no caller.** `core/browser/runner.py` and the
-   Playwright driver discover routes, network endpoints and forms, and `graph/ingest.py` has an
-   `ingest_browser_report` entry point for the result — but no agent, plan template or pipeline
-   stage dispatches the engine, so it is reachable only from tests. The package is not entirely
-   dead: `core/pipeline/discovery.py` reuses `core.browser.routes.normalize_route` to project the
-   HTTP discovery runner's report. That is a shared helper, not the engine.
+3. ~~**The Browser Intelligence *Engine* has no caller.**~~ **RESOLVED for bounded SPA discovery.** `AssessmentPipeline.discover_browser` and `scripts/run_assessment.py --browser` dispatch the engine as a scoped recon task. The integrated Playwright driver routes each GET/OPTIONS through the existing `ActiveHTTPExecutor` broker, ignores page-controlled request headers/bodies, blocks mutating methods and WebSockets, enforces an exact-origin and request budget, and carries vault evidence references into the handoff. Normalized routes, network endpoints, query parameter names and observed form fields are projected into the attack graph. Header-based identities can be selected only when listed in the engagement's operator-approved identity allowlist; comparisons remain reachability leads, not findings. Cookie/session-backed browser auth and active workflow clicks remain open.
 4. ~~**No SSRF oracle.**~~ **RESOLVED.** `ORACLES["ssrf"]` exists, `_plan_ssrf` + `_execute_ssrf`
    produce its evidence, and the marker a callback event is matched against is proved present in
    the executed request, so one probe's callback cannot be presented as another's
@@ -319,7 +314,7 @@ are kept with their original wording so the register can be audited rather than 
 |---|---|---|---|---|
 | 1 | **A SQLi executor** | Same shape as the reflection executor, against the existing, sound `analyze_sqli_pair`. Must guard against the reflection confound: an endpoint that merely echoes differing input fingerprints its own true/false samples for reasons having nothing to do with SQL, which the existing oracle would read as a confirmed differential. | M | **DONE** — `_plan_sqli` + `_execute_sqli`, `shape="triple"`, with the reflection-confound check in the executor |
 | 2 | **An SSRF oracle** | `ORACLES` has no `ssrf` entry, so callback evidence cannot be validated. Absence of a callback must never reach REFUTED. | S | **DONE** — `oracles.ssrf`, no REFUTED outcome, callback marker bound to the executed request |
-| 3 | **Dispatch the Browser Intelligence *discovery* engine** | `core/browser/runner.py` still has no caller. `core/browser/execution.py` is now reached from the pipeline, but discovery is not; wiring it is a plan stage, not new capability. | S | open |
+| 3 | ~~**Dispatch the Browser Intelligence *discovery* engine**~~ | `core/browser/runner.py` needed a scoped pipeline caller and broker transport. | S | **DONE** — `AssessmentPipeline.discover_browser`, `--browser`, broker-only HTTP transport, exact-origin and read-only guards; synthetic E2E coverage added |
 | 4 | **Graceful degradation when a catalog binary is absent** | Recon silently has no tools in a default install; the in-process runner could cover part of it. | S | open |
 | 5 | **A second probed parameter, and non-query sinks** | The reflection executor probes one non-sensitive query parameter of one read-only endpoint. A second parameter, or one in a POST body, a header or a cookie, stays untested; so does stored XSS. | M | **PARTLY DONE** — the planner now proposes one hypothesis per parameter, capped at `MAX_PROBED_PARAMETERS` (4), and `/report` in the lab measures a true positive in a second-ranked parameter that was previously unreachable. POST bodies, JSON documents, headers, cookies and stored XSS are still untested: see #9. **The cap's cost is now measured, not argued:** the lab engagement added `/archive`, whose six parameters put the one that actually reaches the sink at rank 12 of the hint list, so the generator produced no candidate for it and only a *coverage gap proposal* reached the defect — which it did, as a validated finding (`docs/LAB_ENGAGEMENT.md`). Raising the cap is not the fix; the proposal path is, and it works |
 | 6 | **Coverage- and budget-based stopping criteria** | §5.4 of the original request; the loop is bounded by cycle/task count only. | M | open |
@@ -330,7 +325,7 @@ Added after the classes above were connected, and now the top of the list:
 
 | # | Gap | Why it is the bottleneck | Effort | State |
 |---|---|---|---|---|
-| 9 | **Non-query input locations** | Every probe in the pipeline travels in a query parameter of a GET request. A POST body, a JSON document, a header and a cookie are each a distinct transport the broker, the probe builders and the `_sent` evidence check would all have to handle, and together they are where most modern API input arrives. Closing this multiplies the reach of all eight existing classes without adding one. | M | open |
+| 9 | **Non-query input locations** | Every active vulnerability probe still travels in a query parameter of a GET request. A POST body, a JSON document, a header and a cookie are distinct transports that the broker, probe builders and `_sent` evidence check must support before those classes can be tested. | M | **PARTLY DONE** — OpenAPI JSON/form request-body field names are now discovered from bounded local schemas (external `$ref`s ignored, sensitive names omitted, values never retained) and projected into location-aware graph parameters (`query`, `body`, `header`, `cookie`, `form`, `path`). No body/header/cookie probe is executed yet. |
 | 10 | **Technique breadth inside the connected classes** | One quote-delimited boolean pair for SQLi (no error-based, time-based, UNION or numeric-context variant); one canonical `../` form for traversal (no encoding or filter-bypass variant); three template syntaxes and no blind oracle for SSTI. A target that needs a variant is REFUTED, and that is a recall limit the lab cannot show because its routes accept the canonical form. | M each | open |
 | 11 | **XXE, NoSQL injection, file upload, mass assignment, authentication/session, OAuth/OIDC and JWT** | Named in the request; no hypothesis family, no executor, no oracle. Each needs the full path — probe, broker transport, evidence spec, deterministic oracle, lab route and ground truth — and adding any of them as a prompt or a placeholder would be exactly the failure mode this audit exists to prevent. | M–L each | open |
 | 12 | **A container-based benchmark against a real application** | Juice Shop, DVWA, crAPI and WebGoat all need a container runtime, which the environment this work was done in does not have. (Partly unblocked in CI: `tests/test_tool_runner_container.py` shows the pattern — an `--internal` network and a target container the test provisions — so the remaining work is a real application image and its ground truth, not the harness.) The purpose-built lab measures the oracles; it cannot estimate behaviour against framework routing, WAFs, authentication flows or multi-step state. This is the single largest gap in the benchmark. | M | open — blocked on a container runtime |
@@ -605,3 +600,19 @@ branch is unaffected. Regression test:
 Full suite after the fix: 846 tests, 0 failures, 0 errors, 16 skipped (unchanged), 0 warnings
 (`ResourceWarning` as error). All five validators and `compileall` pass. A secret-pattern scan and
 a 3.12+-syntax scan found nothing new.
+
+## Integrated reconnaissance pipeline (2026-12-16)
+
+| Capability | State | Evidence / limitation |
+|---|---|---|
+| Passive subdomain discovery | adapter_implemented | Subfinder, Assetfinder and passive-only Amass registered with parsers and worker contracts; binaries not bundled. |
+| Historical URL intelligence | adapter_implemented | Waymore, gau and Waybackurls preserve historical-only state; no historical URL is treated as live. |
+| HTTP probing and route crawling | adapter_implemented | httpx, Hakrawler and Katana have bounded args and scope checks; external traffic requires isolated worker, egress and request-budget attestations. |
+| URL normalization | adapter_implemented | URO is local-only and consumes bounded stdin; explicit in-process fallback is reported if unavailable. |
+| Graph and Shared Intelligence Bus | implemented, not lab_verified | Host/service/endpoint/parameter/tool relationships and provenance are projected; historical and scope-excluded states remain distinct. |
+| Adaptive planner handoff | implemented, not lab_verified | Only currently observed endpoints are projected as planner-ready endpoints; hypotheses remain leads, not findings. |
+| Version detection | implemented, not lab_verified | Fixed no-network version probes execute inside the worker image; tools without a reliable version flag report unreported/unsupported. |
+| End-to-end lab validation | not_run | No provisioned third-party tool image or controlled HTTP lab was executed in this implementation session. |
+| Per-request budget for external CLI tools | operator-attested | Third-party requests are not individually charged to the HTTP broker BudgetLedger; the dedicated egress network must enforce the per-engagement quota. Execution fails closed without the attestation. |
+
+Implementation entrypoint: `scripts/run_assessment.py --recon-domain`. Detailed design and known limitations: [RECONNAISSANCE_PIPELINE.md](RECONNAISSANCE_PIPELINE.md). Do not promote these capabilities to `lab_verified` or `production_ready` until CI and a controlled local target run pass.

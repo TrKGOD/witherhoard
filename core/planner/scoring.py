@@ -24,6 +24,7 @@ CATEGORY_PRIORS = {
     "sqli": {"impact": 0.95, "exploitability": 0.60},
     "ssrf": {"impact": 0.85, "exploitability": 0.50},
     "xss": {"impact": 0.60, "exploitability": 0.70},
+    "authentication_session": {"impact": 0.75, "exploitability": 0.45},
 }
 _DEFAULT_PRIOR = {"impact": 0.5, "exploitability": 0.5}
 

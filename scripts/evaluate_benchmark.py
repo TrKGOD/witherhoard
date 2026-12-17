@@ -58,31 +58,57 @@ def evaluate(cases_dir, predictions_path, allow_missing=False):
 
     tp = fp = tn = fn = 0
     evidence_scores = []
+    per_profile = {}
     for case_id, case in cases.items():
         prediction = predictions.get(case_id, {"detected": False, "evidence_fields": []})
         expected, detected = case["expected_finding"], prediction["detected"]
+        profile_id = case.get("application_profile") or "unprofiled"
+        bucket = per_profile.setdefault(profile_id, {"tp": 0, "fp": 0, "tn": 0, "fn": 0,
+                                                       "evidence_scores": []})
         if expected and detected:
             tp += 1
+            bucket["tp"] += 1
             required = set(case.get("required_evidence", []))
             provided = set(prediction.get("evidence_fields", []))
-            evidence_scores.append(len(required & provided) / len(required) if required else 1.0)
+            score = len(required & provided) / len(required) if required else 1.0
+            evidence_scores.append(score)
+            bucket["evidence_scores"].append(score)
         elif expected and not detected:
             fn += 1
+            bucket["fn"] += 1
         elif not expected and detected:
             fp += 1
+            bucket["fp"] += 1
         else:
             tn += 1
+            bucket["tn"] += 1
 
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     fpr = fp / (fp + tn) if fp + tn else 0.0
+    per_application_profile = {}
+    for profile_id, bucket in sorted(per_profile.items()):
+        p_tp, p_fp, p_tn, p_fn = (bucket[key] for key in ("tp", "fp", "tn", "fn"))
+        p_precision = p_tp / (p_tp + p_fp) if p_tp + p_fp else 0.0
+        p_recall = p_tp / (p_tp + p_fn) if p_tp + p_fn else 0.0
+        p_fpr = p_fp / (p_fp + p_tn) if p_fp + p_tn else 0.0
+        p_f1 = 2 * p_precision * p_recall / (p_precision + p_recall) if p_precision + p_recall else 0.0
+        scores = bucket["evidence_scores"]
+        per_application_profile[profile_id] = {
+            "case_count": p_tp + p_fp + p_tn + p_fn,
+            "tp": p_tp, "fp": p_fp, "tn": p_tn, "fn": p_fn,
+            "precision": round(p_precision, 4), "recall": round(p_recall, 4),
+            "f1": round(p_f1, 4), "false_positive_rate": round(p_fpr, 4),
+            "evidence_completeness": round(sum(scores) / len(scores), 4) if scores else None,
+        }
     return {
         "case_count": len(cases), "evaluated_predictions": len(predictions),
         "missing_predictions": missing, "tp": tp, "fp": fp, "tn": tn, "fn": fn,
         "precision": round(precision, 4), "recall": round(recall, 4),
         "f1": round(f1, 4), "false_positive_rate": round(fpr, 4),
         "evidence_completeness": round(sum(evidence_scores) / len(evidence_scores), 4) if evidence_scores else None,
+        "per_application_profile": per_application_profile,
         "limitations": "Synthetic fixture metrics only; not a real-world model-quality claim."
     }
 

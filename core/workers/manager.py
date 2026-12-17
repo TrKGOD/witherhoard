@@ -158,7 +158,9 @@ class WorkerManager:
                                           "isolation": isolation, "sandboxed": isolation == "container"})
         return Worker(worker_id, engagement_id, task_id, workdir, self.backend.name, image)
 
-    def execute(self, worker: Worker, tool_id: str, params: dict, *, allowed_tools) -> dict:
+    def execute(self, worker: Worker, tool_id: str, params: dict, *, allowed_tools,
+                stdin_data: bytes | str | None = None,
+                execution_profile: str | None = None) -> dict:
         row = self._row(worker.worker_id)
         if row is None:
             raise WorkerError("Unknown worker")
@@ -168,13 +170,22 @@ class WorkerManager:
             raise WorkerError("Tool is not authorized for this engagement: " + str(tool_id))
         try:
             spec, argv = self.registry.validate_invocation(tool_id, params)
+            if stdin_data is not None and not spec.accepts_stdin:
+                raise ToolError("This tool does not accept stdin")
+            if stdin_data is not None:
+                payload = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else bytes(stdin_data)
+                if len(payload) > 2_000_000 or b"\x00" in payload:
+                    raise ToolError("Tool stdin is invalid or exceeds the 2 MB limit")
+                stdin_data = payload
         except ToolError as exc:
             raise WorkerError(str(exc)) from exc
         lock = self._locks.setdefault(worker.worker_id, threading.Lock())
         with lock:                                   # one tool at a time per worker
-            return self._execute_locked(worker, spec, argv, tool_id, allowed_tools)
+            return self._execute_locked(worker, spec, argv, tool_id, allowed_tools,
+                                        stdin_data=stdin_data, execution_profile=execution_profile)
 
-    def _execute_locked(self, worker, spec, argv, tool_id, allowed_tools) -> dict:
+    def _execute_locked(self, worker, spec, argv, tool_id, allowed_tools, *, stdin_data=None,
+                        execution_profile=None) -> dict:
         row = self._row(worker.worker_id)
         prior = json.loads(row["tool_executions_json"])
         if len(prior) >= self.max_tool_invocations:
@@ -184,9 +195,10 @@ class WorkerManager:
 
         execution_id = self.ledger.create(
             engagement_id=worker.engagement_id, kind="tool", tool_id=tool_id,
-            execution_profile="safe" if spec.network == "none" else "active_controlled",
+            execution_profile=execution_profile or ("safe" if spec.network == "none" else "active_controlled"),
             task_id=worker.task_id, request={"argv": argv, "worker_id": worker.worker_id,
-                                             "network": spec.network},
+                                             "network": spec.network,
+                                             "stdin_bytes": len(stdin_data) if stdin_data is not None else 0},
             side_effect_risk="read_only", external_ref=worker.worker_id, actor="worker_manager")
         self.ledger.authorize(execution_id, {
             "decision": "allow", "source": "worker_manager.engagement_allowlist",
@@ -198,7 +210,7 @@ class WorkerManager:
         try:
             self.ledger.mark_dispatched(execution_id)
             result = self.backend.run(argv, cwd=str(worker.workdir), limits=limits,
-                                      network=spec.network, cancel=token)
+                                      network=spec.network, cancel=token, stdin_data=stdin_data)
         except Exception as exc:
             # A backend that cannot run (missing binary, runtime down, config refused) used to
             # leave this worker "running" forever, permanently consuming one of the

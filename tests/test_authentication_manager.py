@@ -65,6 +65,36 @@ class AuthenticationManagerTests(unittest.TestCase):
         result = adapter.authenticate({}, lambda _: "unused")
         self.assertTrue(result["challenge_required"])
 
+    def test_manual_refresh_returns_metadata_and_never_exposes_headers(self):
+        class RefreshAdapter:
+            name = "api_key"
+            def authenticate(self, config, secret_resolver, transport=None):
+                return {"headers": {"X-API-Key": "initial-secret"}, "expires_in": 30}
+            def refresh(self, material, config, secret_resolver, transport=None):
+                return {"headers": {"X-API-Key": "rotated-secret"}, "expires_in": 3600}
+            def headers(self, material, config):
+                return dict(material.get("headers", {}))
+
+        self.manager.register_identity("refresh-user", "api_key", {"key_env": "PTF_REFRESH_KEY"})
+        self.manager.adapters["api_key"] = RefreshAdapter()
+        session_id = self.manager.authenticate("refresh-user")
+        result = self.manager.refresh_session(session_id, "refresh-user")
+        self.assertEqual(result["session_id"], session_id)
+        self.assertEqual(result["state"], "AUTHENTICATED")
+        self.assertGreater(result["expires_at"], 0)
+        self.assertNotIn("headers", result)
+        self.assertNotIn("rotated-secret", str(result))
+
+    def test_revoked_session_cannot_be_used_or_refreshed(self):
+        self.manager.register_identity("revoke-user", "api_key", {"key_env": "PTF_REVOKE_KEY"})
+        with patch.dict(os.environ, {"PTF_REVOKE_KEY": "synthetic-secret"}):
+            session_id = self.manager.authenticate("revoke-user")
+        self.manager.revoke(session_id, "revoke-user")
+        with self.assertRaises(Exception):
+            self.manager.material_for_broker(session_id, "revoke-user")
+        with self.assertRaises(Exception):
+            self.manager.refresh_session(session_id, "revoke-user")
+
     def test_oauth2_refresh_uses_injected_transport_and_rotates_tokens(self):
         adapter = OAuth2Adapter()
         calls = []
@@ -81,12 +111,35 @@ class AuthenticationManagerTests(unittest.TestCase):
         adapter = OIDCAdapter()
         with self.assertRaisesRegex(RuntimeError, "issuer mismatch"):
             adapter.authenticate({"issuer": "https://issuer.example", "client_id": "client",
-                "token_path": "/oauth/token", "expected_nonce": "synthetic",
+                "token_path": "/oauth/token", "expected_nonce_env": "PTF_TEST_NONCE",
                 "discovery_document": {"issuer": "https://attacker.example"}},
-                lambda _: "unused", lambda *args, **kwargs: {})
+                lambda _: "synthetic", lambda *args, **kwargs: {})
+
+    def test_environment_reference_fields_are_validated_and_nonce_is_not_persisted(self):
+        self.manager.register_identity("oidc-user", "oidc", {
+            "issuer": "https://issuer.example", "client_id": "synthetic-client",
+            "token_path": "/oauth/token", "expected_nonce_env": "PTF_TEST_NONCE",
+        })
+        with self.assertRaisesRegex(Exception, "uppercase environment variable"):
+            self.manager.register_identity("bad-env", "api_key", {"key_env": "literal-api-key"})
+        with self.assertRaisesRegex(Exception, "expected_nonce"):
+            self.manager.register_identity("bad-nonce", "oidc", {
+                "issuer": "https://issuer.example", "client_id": "client",
+                "token_path": "/oauth/token", "expected_nonce": "literal-nonce",
+            })
+
+    def test_form_secret_fields_require_environment_variable_names(self):
+        self.manager.register_identity("form-user", "form", {
+            "login_path": "/login", "fields": {"username": "synthetic-user"},
+            "secret_fields": {"password": "PTF_TEST_PASSWORD"},
+        })
+        with self.assertRaisesRegex(Exception, "secret_fields values"):
+            self.manager.register_identity("bad-form", "form", {
+                "login_path": "/login", "secret_fields": {"password": "literal-password"},
+            })
 
     def test_identity_configuration_rejects_nested_literal_secrets(self):
-        with self.assertRaisesRegex(Exception, "must reference environment variables"):
+        with self.assertRaisesRegex(Exception, "Sensitive form fields"):
             self.manager.register_identity("bad", "form", {
                 "login_path": "/login", "fields": {"username": "tester", "password": "literal"}})
 

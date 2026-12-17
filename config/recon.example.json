@@ -1,0 +1,28 @@
+{
+  "enabled_tools": [
+    "subfinder",
+    "assetfinder",
+    "amass",
+    "waymore",
+    "gau",
+    "waybackurls",
+    "httpx",
+    "hakrawler",
+    "katana",
+    "uro",
+    "dnsx"
+  ],
+  "passive_only": false,
+  "max_concurrency": 2,
+  "request_timeout_seconds": 5,
+  "rate_limit_per_second": 2,
+  "max_hosts": 100,
+  "max_probe_hosts": 10,
+  "probe_discovered_subdomains": false,
+  "max_urls": 5000,
+  "max_crawl_depth": 2,
+  "max_pages": 30,
+  "max_requests": 150,
+  "historical_url_collection": true,
+  "javascript_crawling": true
+}

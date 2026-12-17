@@ -23,7 +23,7 @@ def _load_manifest(executor, relative_path: str) -> dict[str, Any]:
     return load_request_manifest(executor.project_root, relative_path, label="Security-test")
 
 
-def _validate_readonly_pair(left: dict, right: dict, identity_mode: str) -> None:
+def _validate_readonly_pair(left: dict, right: dict, identity_mode: str, session_ids=None) -> None:
     for item in (left, right):
         if str(item.get("method", "")).upper() not in READ_ONLY:
             raise ActiveExecutionError("Security comparison allows only GET, HEAD and OPTIONS")
@@ -47,6 +47,14 @@ def _validate_readonly_pair(left: dict, right: dict, identity_mode: str) -> None
     if not isinstance(left_secrets, dict) or not isinstance(right_secrets, dict):
         raise ActiveExecutionError("secret_headers must be objects of environment-variable references")
     if identity_mode == "two_identities":
+        if session_ids is not None:
+            if (not isinstance(session_ids, (list, tuple)) or len(session_ids) != 2
+                    or not all(isinstance(value, str) and value for value in session_ids)
+                    or session_ids[0] == session_ids[1]):
+                raise ActiveExecutionError("Session-backed comparisons require two distinct session IDs")
+            if left_secrets or right_secrets:
+                raise ActiveExecutionError("Session-backed comparisons cannot mix session and header credentials")
+            return
         if not left_secrets or set(left_secrets) != set(right_secrets):
             raise ActiveExecutionError("Both identities must use the same secret header names")
         if set(left_secrets.values()) & set(right_secrets.values()):
@@ -64,15 +72,16 @@ def _validate_readonly_pair(left: dict, right: dict, identity_mode: str) -> None
 
 def execute_readonly_pair(executor, engagement_id: str, task_id: str,
                           first_file: str, second_file: str, *, identity_mode: str,
-                          first_label: str, second_label: str) -> dict[str, Any]:
+                          first_label: str, second_label: str,
+                          second_task_id: str | None = None, session_ids=None) -> dict[str, Any]:
     if not first_label.strip() or not second_label.strip() or first_label == second_label:
         raise ActiveExecutionError("Two distinct non-empty identity labels are required")
     first = _load_manifest(executor, first_file)
     second = _load_manifest(executor, second_file)
-    _validate_readonly_pair(first, second, identity_mode)
+    _validate_readonly_pair(first, second, identity_mode, session_ids=session_ids)
     first_result = executor.execute_request_file(engagement_id, task_id, first_file)
     try:
-        second_result = executor.execute_request_file(engagement_id, task_id, second_file)
+        second_result = executor.execute_request_file(engagement_id, second_task_id or task_id, second_file)
     except Exception as exc:
         return {
             "status": "partial_execution", "first_label": first_label, "second_label": second_label,

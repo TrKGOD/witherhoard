@@ -62,6 +62,9 @@ class PolicyValidator:
             except ActiveExecutionError:
                 return "BLOCKED", "target_out_of_scope"
 
+        if test_class == "web-authentication-session" and not identity:
+            return "BLOCKED", "authentication_test_identity_required"
+
         if not self._identity_authorized(identity):
             return "BLOCKED", "identity_not_authorized"
 

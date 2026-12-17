@@ -1,14 +1,14 @@
 """Network request intelligence captured from the browser.
 
 Ingests per-request *metadata* only and deduplicates by (method, normalized path,
-origin). Sensitive query values are stripped via the broker's existing redaction helper,
+origin). Query values are discarded entirely (only bounded, non-sensitive key names remain),
 header *names* are kept but values are discarded, and bodies are never represented.
 """
 from __future__ import annotations
 
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from core.active_executor import _is_sensitive_name, _strip_sensitive_query
+from core.active_executor import _is_sensitive_name
 from core.browser.models import NetworkObservation
 from core.browser.routes import normalize_route
 from core.browser.scope import _origin
@@ -54,14 +54,17 @@ class NetworkIntelligence:
         method = str(raw.get("method", "GET")).upper()
         template, _ = normalize_route(url)
         # Keep non-secret query parameter names for intelligence; drop sensitive ones entirely.
+        try:
+            query_pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=100)
+        except ValueError:
+            query_pairs = []
         query_param_names = tuple(sorted({
-            name for name, _ in parse_qsl(parsed.query, keep_blank_values=True)
-            if name and not _is_sensitive_name(name)
+            name for name, _ in query_pairs if name and not _is_sensitive_name(name)
         }))
         header_map = raw.get("headers")
         observation = NetworkObservation(
             method=method,
-            url=_strip_sensitive_query(str(url)),
+            url=urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")),
             origin=_origin(url),
             path_template=template,
             status=raw.get("status"),

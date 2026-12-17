@@ -8,7 +8,9 @@
   "network_tools_enabled": false,
   "active_http_broker_enabled": true,
   "human_approval_for_active_testing": true,
-  "note": "Raw shell/network tools remain disabled. Only active-testing-agent receives Bash, and the PreToolUse guard permits the scoped active HTTP broker command only.",
+  "note": "Raw shell/network tools remain disabled for specialist agents. Operators may run registered reconnaissance tools only through CapabilityRunner in digest-pinned isolated workers with engagement scope, EgressPolicy, egress-control and per-engagement request-budget attestations.",
   "active_surface_discovery_enabled": true,
-  "execution_policy": "Bash is granted only to active_testing tasks; PreToolUse guard allows active_surface.py and active_http.py exact argument forms; all raw shell and other network tools remain denied."
+  "execution_policy": "Specialist agents cannot invoke raw network tools. Operator-driven external recon uses the guarded CapabilityRunner/WorkerManager path; brokered HTTP remains separately guarded.",
+  "operator_recon_tools_enabled": true,
+  "operator_recon_tools_entrypoint": "scripts/run_assessment.py --recon-domain"
 }

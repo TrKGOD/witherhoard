@@ -1,0 +1,27 @@
+{
+  "profile_id": "commerce-spa",
+  "kind": "synthetic",
+  "application_type": "single-page commerce application",
+  "architecture": "React-style SPA backed by a same-origin JSON REST API",
+  "authentication_model": "shopper cookie session; public catalogue routes coexist with private cart and order resources",
+  "route_examples": [
+    "/",
+    "/catalog",
+    "/products/{productId}",
+    "/account/orders/{orderId}"
+  ],
+  "api_examples": [
+    "GET /api/catalog/items",
+    "GET /api/orders/{orderId}",
+    "GET /api/cart"
+  ],
+  "data_model": [
+    "public catalogue item",
+    "shopper-owned cart",
+    "shopper-owned order"
+  ],
+  "analysis_notes": [
+    "A 200 response alone does not prove BOLA; compare authenticated owner and non-owner identities and verify object ownership.",
+    "Public catalogue objects must not be misclassified as private tenant data."
+  ]
+}

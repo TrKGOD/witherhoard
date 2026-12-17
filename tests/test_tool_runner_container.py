@@ -55,7 +55,7 @@ from core.evidence import EvidenceVault
 from core.store import StateStore
 from core.tools import SAFE, ToolDefinition
 from core.tools.registry import ToolRegistry
-from core.tools.runner import EGRESS_ATTESTATION, TOOL_EXECUTION_CLASS, CapabilityRunner
+from core.tools.runner import EGRESS_ATTESTATION, REQUEST_BUDGET_ATTESTATION, TOOL_EXECUTION_CLASS, CapabilityRunner
 from core.workers import ContainerRuntimeUnavailable, ContainerWorkerBackend
 from core.workers.tools import ToolParam, ToolSpec
 from scripts.migrate import migrate
@@ -199,7 +199,8 @@ class ContainedToolExecutionTests(unittest.TestCase):
                  "allowed_ips": [self.target_ip] if allowed_ips is None else allowed_ips,
                  "allowed_cidrs": [], "excluded_assets": []}
         approved = {"execution_enabled": True, "authorization_verified": True,
-                    "allowed_test_classes": [TOOL_EXECUTION_CLASS], EGRESS_ATTESTATION: True}
+                    "allowed_test_classes": [TOOL_EXECUTION_CLASS], EGRESS_ATTESTATION: True,
+                    REQUEST_BUDGET_ATTESTATION: True}
         self.store.create_engagement("eng", "AUTH", scope, rules or approved, status="active")
         workflow = types.SimpleNamespace(store=self.store, project_root=self.root)
         backend = ContainerWorkerBackend(IMAGE, egress_network=self.network)
@@ -297,7 +298,8 @@ class ContainedToolExecutionTests(unittest.TestCase):
     def test_a_tool_is_refused_when_the_operator_has_not_attested_to_egress_controls(self):
         """With a real runtime present, the attestation is still what decides -- not the runtime."""
         rules = {"execution_enabled": True, "authorization_verified": True,
-                 "allowed_test_classes": [TOOL_EXECUTION_CLASS], EGRESS_ATTESTATION: False}
+                 "allowed_test_classes": [TOOL_EXECUTION_CLASS], EGRESS_ATTESTATION: False,
+                 REQUEST_BUDGET_ATTESTATION: True}
         result = self.runner(rules=rules).run("http_probing", target=self.url, task_id="t5")
         self.assertIsNone(result["refused"])
         self.assertEqual([r["reason"] for r in result["runs"]],

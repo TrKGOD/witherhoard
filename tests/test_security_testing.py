@@ -54,6 +54,45 @@ class SecurityAnalysisTests(unittest.TestCase):
         self.assertEqual(self.executor.execute_request_file.call_count, 2)
         self.assertEqual(set(pair["evidence_refs"]), {"a-req", "a-resp", "b-req", "b-resp"})
 
+    def test_two_identity_pair_can_use_distinct_auth_task_ids(self):
+        self.executor.execute_request_file.side_effect = [
+            {"status_code": 200, "evidence_refs": ["a-req", "a-resp"]},
+            {"status_code": 200, "evidence_refs": ["b-req", "b-resp"]},
+        ]
+        pair = execute_readonly_pair(
+            self.executor, "eng", "task-a", self.first_path, self.second_path,
+            identity_mode="two_identities", first_label="identity-a",
+            second_label="identity-b", second_task_id="task-b")
+        calls = self.executor.execute_request_file.call_args_list
+        self.assertEqual(calls[0].args[:2], ("eng", "task-a"))
+        self.assertEqual(calls[1].args[:2], ("eng", "task-b"))
+        self.assertEqual(pair["status"], "comparison_completed")
+
+    def test_session_pair_requires_distinct_ids_and_uses_two_task_contexts(self):
+        first = dict(self.first)
+        second = dict(self.second)
+        first.pop("secret_headers", None)
+        second.pop("secret_headers", None)
+        first_path = self._write("session-a.json", first)
+        second_path = self._write("session-b.json", second)
+        self.executor.execute_request_file.side_effect = [
+            {"status_code": 200, "evidence_refs": ["a-req", "a-resp"]},
+            {"status_code": 200, "evidence_refs": ["b-req", "b-resp"]},
+        ]
+        pair = execute_readonly_pair(
+            self.executor, "eng", "task-a", first_path, second_path,
+            identity_mode="two_identities", first_label="identity-a", second_label="identity-b",
+            second_task_id="task-b", session_ids=("sess-a", "sess-b"))
+        self.assertEqual(pair["status"], "comparison_completed")
+        calls = self.executor.execute_request_file.call_args_list
+        self.assertEqual(calls[0].args[:2], ("eng", "task-a"))
+        self.assertEqual(calls[1].args[:2], ("eng", "task-b"))
+        with self.assertRaisesRegex(ActiveExecutionError, "distinct session IDs"):
+            execute_readonly_pair(
+                self.executor, "eng", "task-a", first_path, second_path,
+                identity_mode="two_identities", first_label="identity-a", second_label="identity-b",
+                second_task_id="task-b", session_ids=("same", "same"))
+
     def test_authenticated_vs_anonymous_pair_requires_one_secret_identity(self):
         anonymous = {**self.first, "request_id": "pair-anon-001"}
         anonymous.pop("secret_headers")

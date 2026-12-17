@@ -1,0 +1,26 @@
+{
+  "profile_id": "tenant-api",
+  "kind": "synthetic",
+  "application_type": "multi-tenant JSON API",
+  "architecture": "REST API with an OpenAPI document and versioned JSON endpoints",
+  "authentication_model": "JWT bearer tokens with tenant and role claims",
+  "route_examples": [
+    "/openapi.json",
+    "/api/v2/tenants/{tenantId}/users",
+    "/api/v2/invoices/{invoiceId}"
+  ],
+  "api_examples": [
+    "GET /api/v2/tenants/{tenantId}/users",
+    "GET /api/v2/invoices/{invoiceId}",
+    "POST /api/v2/reports"
+  ],
+  "data_model": [
+    "tenant-owned users",
+    "tenant-owned invoices",
+    "role-restricted reports"
+  ],
+  "analysis_notes": [
+    "Treat token claim names as context, not proof of authorization.",
+    "An object identifier or tenant identifier is sensitive only when the evidence shows an access-control boundary."
+  ]
+}

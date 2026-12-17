@@ -128,6 +128,7 @@ class NetworkRedactionTests(unittest.TestCase):
         self.assertIn("authorization", obs["header_names"])  # name kept, value gone
         self.assertEqual(obs["path_template"], "/api/me")
         self.assertIn("page", obs["query_param_names"])
+        self.assertEqual(obs["url"], BASE + "api/me")  # no query values are retained
         self.assertNotIn("token", json.dumps(obs["query_param_names"]))
 
     def test_endpoint_captured_once_across_dynamic_ids(self):
@@ -295,7 +296,16 @@ class PlaywrightBrowserDriverE2ETests(unittest.TestCase):
         require_browser_or_skip()
 
         class SpaHandler(BaseHTTPRequestHandler):
+            post_hits = 0
+            get_hits = 0
+
+            def do_POST(self):
+                type(self).post_hits += 1
+                self.send_response(204)
+                self.end_headers()
+
             def do_GET(self):
+                type(self).get_hits += 1
                 if self.path.startswith("/api/"):
                     body = b'{"ok": true}'
                     self.send_response(200)
@@ -305,7 +315,7 @@ class PlaywrightBrowserDriverE2ETests(unittest.TestCase):
                     self.wfile.write(body)
                     return
                 body = (b"<html><body><a href='/about'>About</a>"
-                        b"<script>fetch('/api/items/1');history.pushState({},'', '/dash/7');</script>"
+                        b"<script>fetch('/api/items/1');fetch('/api/mutate',{method:'POST',body:'x'});history.pushState({},'', '/dash/7');</script>"
                         b"</body></html>")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
@@ -328,10 +338,78 @@ class PlaywrightBrowserDriverE2ETests(unittest.TestCase):
             cls.server.server_close()
             cls.thread.join(timeout=2)
 
+    def test_broker_transport_serves_pages_without_direct_network_access(self):
+        from core.browser.playwright_driver import PlaywrightBrowserDriver
+
+        base = f"http://127.0.0.1:{self.port}/"
+        self.server.RequestHandlerClass.get_hits = 0
+        calls = []
+
+        def broker_fetch(url, method):
+            calls.append((url, method))
+            path = urlsplit(url).path
+            if path == "/":
+                body = "<html><body><a href='/about'>About</a><script>fetch('/api/items/1')</script></body></html>"
+                content_type = "text/html"
+            elif path == "/api/items/1":
+                body = '{"ok":true}'
+                content_type = "application/json"
+            else:
+                body = "<html><body>about</body></html>"
+                content_type = "text/html"
+            return {"status_code": 200, "response_headers": {"content-type": content_type},
+                    "response_excerpt": body, "evidence_refs": ["ev_brokered_synthetic"]}
+
+        scope = OriginScope(
+            {"allowed_ips": ["127.0.0.1"], "allowed_http_ports": [self.port]},
+            ["127.0.0.1"],
+        )
+        driver = PlaywrightBrowserDriver(scope, timeout_ms=8000, request_handler=broker_fetch)
+        try:
+            report = BrowserIntelligenceRunner(
+                driver, scope, budget=BrowserBudget(max_pages=5),
+            ).explore([base])
+        finally:
+            driver.close()
+        self.assertTrue(calls)
+        self.assertTrue(all(method in {"GET", "OPTIONS"} for _, method in calls))
+        self.assertEqual(self.server.RequestHandlerClass.get_hits, 0)
+        self.assertIn("ev_brokered_synthetic", report["evidence_refs"])
+        self.assertIn("/api/items/{id}", {item["path_template"] for item in report["network_endpoints"]})
+
+    def test_broker_transport_enforces_request_budget_before_fetching(self):
+        from core.browser.playwright_driver import PlaywrightBrowserDriver
+
+        base = f"http://127.0.0.1:{self.port}/"
+        calls = []
+
+        def broker_fetch(url, method):
+            calls.append((url, method))
+            body = "<html><body><a href='/next'>Next</a><script>fetch('/api/extra')</script></body></html>"
+            return {"status_code": 200, "response_headers": {"content-type": "text/html"},
+                    "response_excerpt": body, "evidence_refs": []}
+
+        scope = OriginScope(
+            {"allowed_ips": ["127.0.0.1"], "allowed_http_ports": [self.port]},
+            ["127.0.0.1"],
+        )
+        driver = PlaywrightBrowserDriver(scope, timeout_ms=8000, request_handler=broker_fetch, max_requests=1)
+        try:
+            report = BrowserIntelligenceRunner(
+                driver, scope, budget=BrowserBudget(max_pages=5, max_requests=1),
+            ).explore([base])
+        finally:
+            driver.close()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any(item.get("reason") == "request_budget_exhausted"
+                            for item in report["coverage"]["blocked_actions"]))
+
     def test_real_browser_discovers_route_and_endpoint(self):
         from core.browser.playwright_driver import PlaywrightBrowserDriver
 
         base = f"http://127.0.0.1:{self.port}/"
+        self.server.RequestHandlerClass.post_hits = 0
+        self.server.RequestHandlerClass.get_hits = 0
         scope = OriginScope(
             {"allowed_ips": ["127.0.0.1"], "allowed_http_ports": [self.port]},
             ["127.0.0.1"],
@@ -346,6 +424,10 @@ class PlaywrightBrowserDriverE2ETests(unittest.TestCase):
         self.assertIn("/about", templates)
         endpoints = {e["path_template"] for e in report["network_endpoints"]}
         self.assertIn("/api/items/{id}", endpoints)
+        self.assertNotIn("/api/mutate", endpoints)
+        self.assertEqual(self.server.RequestHandlerClass.post_hits, 0)
+        blocked = report["coverage"]["blocked_actions"]
+        self.assertTrue(any(item.get("reason") == "read_only_method_blocked" for item in blocked))
 
 
 if __name__ == "__main__":
