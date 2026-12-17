@@ -134,6 +134,16 @@ class AuthenticationManager:
         self._recover(session_id,identity_id,transport)
         return {"retry":True,"reason":"reauthenticated_read_only_request_once"}
 
+    def refresh_session(self, session_id, identity_id, transport=None):
+        """Force the normal refresh/reauth path and return metadata only, never credentials."""
+        current = self.store.get(session_id, self.engagement_id, identity_id)
+        if current["state"] in self._UNUSABLE_STATES:
+            raise AuthError("Session cannot be refreshed from state=" + current["state"])
+        self._recover(session_id, identity_id, transport)
+        refreshed = self.store.get(session_id, self.engagement_id, identity_id)
+        return {"session_id": session_id, "state": refreshed["state"],
+                "expires_at": refreshed["expires_at"]}
+
     def revoke(self, session_id, identity_id):
         self.store.revoke(session_id,self.engagement_id,identity_id)
         self.audit("auth.session_revoked", {"identity_id":identity_id,"session_id":session_id})

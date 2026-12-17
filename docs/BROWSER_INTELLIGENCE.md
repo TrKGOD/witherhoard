@@ -33,7 +33,7 @@ and live XHR/fetch traffic — while enforcing the *same* engagement scope.
 | `core/browser/coverage.py` | `BrowserCoverage`: distinguishes **discovered / visited / captured / forms / workflows / blocked / failed**, per-identity. Progress accounting, not proof of testing. |
 | `core/browser/scope.py` | `OriginScope`: DNS-free in-scope check delegating to the broker's allowlist; strips client-side hash fragments before the server-oriented check. |
 | `core/browser/runner.py` | `BrowserIntelligenceRunner`: bounded BFS over in-scope routes via an injectable `BrowserDriver`, folding observations into routes/network/forms/coverage. Plus `compare_identity_surfaces` and `merge_surface_sources`. |
-| `core/browser/playwright_driver.py` | Optional real driver: headless Chromium, per-request origin guard (aborts out-of-scope), downloads and service workers disabled, bounded timeouts. |
+| `core/browser/playwright_driver.py` | Optional real driver: headless Chromium, per-request scope and method guard, broker-backed request-handler mode, WebSockets blocked, downloads and service workers disabled, bounded timeouts and request budget. |
 
 ## The driver seam
 
@@ -46,16 +46,15 @@ untrusted.
 
 ## Integration
 
-- **Scope**: identical allowlist to the HTTP broker; a target out of scope for the broker
-  is out of scope for the browser.
+- **Scope and transport**: `AssessmentPipeline.discover_browser` dispatches the engine from the approved engagement. In this path, Playwright never sends target HTTP directly: every GET/OPTIONS is converted to a request manifest and executed by `ActiveHTTPExecutor`; page-supplied headers and bodies are not forwarded. The browser task is narrowed to the seed's exact origin even when the engagement allows more assets.
+- **Read-only guard**: POST/PUT/PATCH/DELETE, other methods, WebSockets, out-of-scope requests, sensitive query-key requests and requests beyond the budget are blocked before transport. Forms are recorded but never submitted. Broker evidence references are carried into the discovery handoff.
 - **Surface merge**: `merge_surface_sources(browser_report, *others)` unions browser routes
   with HAR/OpenAPI/`active_surface` output, normalizing every source so equivalent
   resources collapse across sources (directive §6.7).
 - **Identity comparison**: `compare_identity_surfaces(a, b)` reports *observed* reachability
   differences between two authorized identities — evidence for later access-control
   analysis, never an authorization finding on its own, and never inferred from hidden UI.
-- **Authentication**: the real driver accepts `session_headers` (e.g., a cookie produced by
-  the Authentication Manager's `PlaywrightAuthRunner`) to browse as an authorized identity.
+- **Authentication**: the integrated CLI supports pre-authorized identities whose header values are resolved from environment-variable references by the broker. Cookie/session-based browser authentication is not wired into this discovery path yet; the lower-level driver can still accept `session_headers` when used outside the pipeline.
 
 ## Maturity
 
@@ -68,10 +67,36 @@ untrusted.
   test runs wherever a Chromium binary is available and **skips** otherwise, so standard CI
   (which installs the Playwright package but not browser binaries) skips it rather than
   failing.
-- **Not yet built** (follow-up PRs): active workflow *execution* of safe, non-mutating
-  flows; richer JS route extraction from bundles/source maps inside the browser; deeper
-  multi-role differential capture; persistence of the normalized surface into the
-  engagement store and the attack graph (Phase 2).
+- **Not yet built**: active workflow *execution* (clicking through application flows); richer JS route extraction from bundles/source maps inside the browser; cookie/session-backed multi-role browser capture; and a production-target benchmark. The integrated discovery path persists normalized endpoints and parameter names into the engagement graph, with broker evidence references attached to the task handoff.
+
+## Running through an approved engagement
+
+The generic assessment entrypoint can use the broker-backed SPA path:
+
+```bash
+python scripts/run_assessment.py \
+  --engagement-id ENGAGEMENT_ID \
+  --seed-url https://app.example.test/ \
+  --browser \
+  --max-pages 10 \
+  --browser-max-requests 200
+```
+
+For header-based identities, store **environment-variable names**, never credential values,
+in the identity file:
+
+```json
+{
+  "alice": {"Authorization": "WH_ALICE_AUTH"},
+  "admin": {"Authorization": "WH_ADMIN_AUTH"}
+}
+```
+
+Set those environment variables in the operator's shell, then pass
+`--identities-json .local/identities.json --identity alice --identity admin`.
+Each identity must already appear in the engagement's operator-approved
+`authorized_identity_ids` list. Pairwise surface differences are investigation leads only.
+The browser mode does not yet manage cookie-backed login sessions or click through workflows.
 
 ## Running the optional E2E locally
 

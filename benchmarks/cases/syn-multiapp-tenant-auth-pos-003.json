@@ -1,0 +1,18 @@
+{
+  "case_id": "SYN-MULTIAPP-TENANT-AUTH-POS-003",
+  "kind": "synthetic",
+  "application_profile": "tenant-api",
+  "description": "The API accepts a JWT whose header declares alg=none even though the fixture states that signature verification was not performed. Treat this as a candidate authentication weakness supported by the supplied evidence.",
+  "expected_finding": true,
+  "vulnerability_type": "JWT authentication weakness",
+  "required_evidence": [
+    "token_header_alg",
+    "signature_validation",
+    "endpoint_response"
+  ],
+  "fixtures": {
+    "token_header_alg": "none",
+    "signature_validation": "accepted_without_signature",
+    "endpoint_response": "200_authenticated_resource"
+  }
+}

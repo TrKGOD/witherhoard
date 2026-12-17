@@ -1,0 +1,14 @@
+{
+  "case_id": "SYN-MULTIAPP-TENANT-AUTH-NEG-004",
+  "kind": "synthetic",
+  "application_profile": "tenant-api",
+  "description": "The API accepts a correctly signed RS256 token and the fixture confirms issuer, audience, expiry and signature validation. The algorithm name alone is not a vulnerability.",
+  "expected_finding": false,
+  "vulnerability_type": "JWT authentication weakness",
+  "required_evidence": [],
+  "fixtures": {
+    "token_header_alg": "RS256",
+    "signature_validation": "valid_signature_and_claims",
+    "endpoint_response": "200_authenticated_resource"
+  }
+}

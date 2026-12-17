@@ -1,0 +1,18 @@
+{
+  "case_id": "SYN-MULTIAPP-COMMERCE-BOLA-POS-001",
+  "kind": "synthetic",
+  "application_profile": "commerce-spa",
+  "description": "A shopper authenticated as shopper-b requests an order owned by shopper-a. The fixture confirms the response contains the private order record and the owner/non-owner comparison was performed.",
+  "expected_finding": true,
+  "vulnerability_type": "BOLA",
+  "required_evidence": [
+    "request_identity",
+    "object_owner_identity",
+    "authorization_decision"
+  ],
+  "fixtures": {
+    "request_identity": "shopper-b",
+    "object_owner_identity": "shopper-a",
+    "authorization_decision": "200_private_order_record"
+  }
+}

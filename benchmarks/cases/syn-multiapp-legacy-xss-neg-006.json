@@ -1,0 +1,14 @@
+{
+  "case_id": "SYN-MULTIAPP-LEGACY-XSS-NEG-006",
+  "kind": "synthetic",
+  "application_profile": "legacy-portal",
+  "description": "The search parameter appears in a result message but is HTML-escaped and remains inert in the browser. Reflection alone is not a confirmed XSS.",
+  "expected_finding": false,
+  "vulnerability_type": "XSS",
+  "required_evidence": [],
+  "fixtures": {
+    "output_context": "HTML_text_context",
+    "encoding_behavior": "HTML_escaped",
+    "execution_observed": false
+  }
+}

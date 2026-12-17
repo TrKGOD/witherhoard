@@ -20,7 +20,7 @@ def _load_manifest(executor, relative_path: str) -> dict[str, Any]:
     return load_request_manifest(executor.project_root, relative_path, label="Authorization")
 
 
-def _validate_pair(owner: dict[str, Any], other: dict[str, Any]) -> None:
+def _validate_pair(owner: dict[str, Any], other: dict[str, Any], session_ids=None) -> None:
     for manifest in (owner, other):
         method = str(manifest.get("method", "")).upper()
         if method not in _READ_ONLY_METHODS:
@@ -53,6 +53,14 @@ def _validate_pair(owner: dict[str, Any], other: dict[str, Any]) -> None:
     other_secrets = other.get("secret_headers") or {}
     if not isinstance(owner_secrets, dict) or not isinstance(other_secrets, dict):
         raise ActiveExecutionError("Both identities must use broker-managed secret_headers")
+    if session_ids is not None:
+        if (not isinstance(session_ids, (list, tuple)) or len(session_ids) != 2
+                or not all(isinstance(value, str) and value for value in session_ids)
+                or session_ids[0] == session_ids[1]):
+            raise ActiveExecutionError("Session-backed comparisons require two distinct session IDs")
+        if owner_secrets or other_secrets:
+            raise ActiveExecutionError("Session-backed comparisons cannot mix session and header credentials")
+        return
     if not owner_secrets or set(owner_secrets) != set(other_secrets):
         raise ActiveExecutionError("Both identities must provide the same secret header names")
     if any(not isinstance(value, str) or not value for value in (*owner_secrets.values(), *other_secrets.values())):
@@ -71,6 +79,8 @@ def execute_object_access_comparison(
     owner_identity: str,
     other_identity: str,
     object_reference: str,
+    second_task_id: str | None = None,
+    session_ids=None,
 ) -> dict[str, Any]:
     """Execute an equivalent read-only request pair through ActiveHTTPExecutor.
 
@@ -85,7 +95,7 @@ def execute_object_access_comparison(
 
     owner_manifest = _load_manifest(executor, owner_request_file)
     other_manifest = _load_manifest(executor, other_request_file)
-    _validate_pair(owner_manifest, other_manifest)
+    _validate_pair(owner_manifest, other_manifest, session_ids=session_ids)
 
     # execute_request_file enforces task state, engagement approval, scope,
     # pinned SHA-256 manifests, rate limits, request uniqueness and evidence.
