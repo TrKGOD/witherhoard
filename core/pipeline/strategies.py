@@ -25,11 +25,19 @@ The honest state of this release:
   ``core/validation_engine/oracles.py``.
 
 Every automated class above is deliberately narrower than "test this endpoint": one parameter of
-one read-only endpoint, GET/HEAD only, and the exact technique named with it. SQL injection,
-reflection and SSRF take the first (alphabetically) query-string or GET-form parameter; the three
-probe classes take the first parameter whose *name* carries their signal (``core.probes``). Form
-POST bodies, JSON bodies, headers and a second query parameter on the same endpoint are not
-probed, and no class tries a second technique or an encoding variant.
+one endpoint, and the exact technique named with it. SQL injection and reflection take the first
+(alphabetically) parameter; the probe classes take the first parameter whose *name* carries their
+signal (``core.probes``); SSRF takes the first URL-fetch parameter.
+
+The probe is placed in the parameter's own **input location** (``core.request_shape``): a query
+parameter is a read-only GET exactly as before, and -- since CAPABILITY_AUDIT #9 -- a form or JSON
+**body** parameter is sent with the endpoint's body method (POST/PUT/PATCH). A body probe is
+state-changing, so it runs only against an endpoint the operator has individually approved in
+``rules_of_engagement.approved_active_probes`` (and with the ``state-changing-http`` class allowed);
+absent that, it fails closed with an evidence request. Headers, cookies, path segments and
+multipart are the remainder of #9 and are still not probed, because a marker placed in a header or
+cookie would not appear in the vaulted request evidence the resolver checks. No class tries a second
+technique or an encoding variant.
 
 ``shape`` says how the executor drives a strategy:
 
@@ -76,10 +84,10 @@ STRATEGIES = {
         "Paired read-only requests to a role-restricted function as a privileged and an unprivileged identity."),
     "sqli": Strategy(
         "sqli", "injection_testing", "sqli", "active_controlled", True, "SQL injection",
-        "One quote-delimited boolean pair against the endpoint's first query parameter, GET-only; "
-        "no numeric-context, UNION, stacked, time-based or error-extraction technique. A "
-        "reflection-confound check declines to trust the differential when the endpoint simply "
-        "echoes the payload back.", shape="triple"),
+        "One quote-delimited boolean pair against the endpoint's first parameter, in its own input "
+        "location (a query GET, or an operator-approved form/JSON body); no numeric-context, UNION, "
+        "stacked, time-based or error-extraction technique. A reflection-confound check declines to "
+        "trust the differential when the endpoint simply echoes the payload back.", shape="triple"),
     "xss": Strategy(
         "xss", "reflection_testing", "reflected_input", "active_controlled", True, "Reflected input",
         "One benign, non-executing markup probe in a single non-sensitive query parameter of a "

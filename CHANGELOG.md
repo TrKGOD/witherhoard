@@ -1,6 +1,30 @@
 # Changelog
 
 ## Unreleased
+- **Probes can now travel in a request body, not only the query string** (`core/request_shape.py`,
+  `core/pipeline/executor.py`, `core/planner/policy.py`). Every automated probe used to go in a GET
+  query parameter -- the single largest reach limit in the pipeline (CAPABILITY_AUDIT #9), because a
+  POST form field and a JSON document are where most modern API input arrives. The broker transport,
+  the request schema's `body` field and the resolver's `_sent` check (`url + " " + body`) already
+  carried a body; the pipeline's plan methods only ever built a query string.
+  - *One placement helper.* `core/request_shape.place_probe` turns a parameter, a value and an input
+    location (`query` / `form_body` / `json_body`) into a concrete request shape -- method, URL,
+    body and `Content-Type`. The executor reads the location discovery already records on each
+    parameter node (`core/graph/ingest.py` labels a query parameter `query` and a form field
+    `form`) and places the probe there; `sqli`, the reflection/probe classes all share it.
+  - *A body probe is state-changing, and stays gated.* Form/JSON means POST/PUT/PATCH, which the
+    broker refuses without a timestamped operator approval (CLAUDE.md rule 6). The operator approves
+    such probes one endpoint+method at a time in `rules_of_engagement.approved_active_probes` -- the
+    same shape the broker requires, matched by one shared function so the planner policy gate and
+    the executor cannot drift (`core/request_shape.find_active_probe_approval`). No entry, no probe:
+    the planner leaves the hypothesis `awaiting_operator_approval_for_state_change` and the executor
+    returns `operator_approval_required_for_body_probe`. The query path is byte-for-byte unchanged.
+  - *Proven, not declared.* `tests/test_pipeline_e2e.py::NonQueryInputLocationTests` drives the real
+    broker: a JSON-body SSTI and a form-body path traversal each reach a **confirmed** finding, a
+    safe body endpoint is **REFUTED**, an unapproved endpoint sends nothing, and the scope gate
+    refuses an out-of-scope body target exactly as it does a GET. `tests/test_request_shape.py`
+    pins the placement helper. **Still open (#9 remainder):** headers, cookies, path, nested JSON
+    and multipart, and body-located reflected XSS (the DOM execution prober drives a query GET).
 - **Availability now asks the machine that will run the tool** (`core/tools/environments.py`,
   `core/tools/registry.py`, `core/tools/selection.py`, `core/tools/runner.py`).
   `availability_report` called `shutil.which` on the **orchestrator host** for every tool, and
