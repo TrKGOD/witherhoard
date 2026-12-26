@@ -186,16 +186,25 @@ class SensitiveParameterTests(unittest.TestCase):
         the same brittleness `test_the_planner_never_proposes_a_probe_for_a_sensitive_parameter`
         above was rewritten to escape. What is worth pinning is that the rule the executor gates
         on really does reject a credential-shaped name, and that the executor gates on it itself.
+
+        The gating now lives in the helpers `_plan_parameter_probe` calls -- `probeable_parameter`
+        in `_endpoint_probe_parameters`, `_READ_METHODS` in `_probe_gate` (CAPABILITY_AUDIT #9 made
+        a probe's input location decide its method, so the read-only gate moved behind one gate
+        method). So the pin follows the executor's own selection+gating code rather than one
+        function's literal body, while still proving the executor applies each rule itself.
         """
         import inspect
         for name in ("password", "access_token", "api_key", "authorization", "session", "cookie"):
             with self.subTest(name=name):
                 self.assertFalse(probeable_parameter(name),
                                  "a probe placed here would be judged on a redacted request")
-        source = inspect.getsource(PipelineExecutor._plan_parameter_probe)
-        self.assertIn("probeable_parameter", source,
+        gating = "".join(inspect.getsource(method) for method in (
+            PipelineExecutor._plan_parameter_probe,
+            PipelineExecutor._endpoint_probe_parameters,
+            PipelineExecutor._probe_gate))
+        self.assertIn("probeable_parameter", gating,
                       "the executor must apply the shared rule itself, not trust the planner")
-        self.assertIn("_READ_METHODS", source,
+        self.assertIn("_READ_METHODS", gating,
                       "only a read-only method may be probed automatically")
 
     def test_structural_parameters_are_excluded_from_template_probing(self):

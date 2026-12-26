@@ -109,11 +109,12 @@ After a safety stop during this work I did **not** build exploit-oriented probe 
 4. Commit and open PRs only when asked (no AI attribution lines, per the project's convention).
 5. The capability gaps that are now the top of the list are registered in
    [`CAPABILITY_AUDIT.md`](CAPABILITY_AUDIT.md) §5, items 9–12, rather than duplicated here:
-   input locations other than the query string (#9, the largest — it bounds all eight
-   automated classes at once), technique breadth inside the connected classes (#10), the
-   classes with no code at all — XXE, NoSQL, file upload, mass assignment,
-   authentication/session, OAuth/OIDC, JWT (#11), and a container-based benchmark against a
-   real application, which is blocked on a container runtime (#12).
+   input locations other than the query string (#9 — **partly closed**: query, form and JSON
+   bodies are now placed by `core/request_shape.py` and sent through the broker under an operator
+   approval; headers, cookies, path, nested JSON and multipart remain), technique breadth inside
+   the connected classes (#10), the classes with no code at all — XXE, NoSQL, file upload, mass
+   assignment, authentication/session, OAuth/OIDC, JWT (#11), and a container-based benchmark
+   against a real application, which is blocked on a container runtime (#12).
 6. The evidence & artifact program is now measured by one real engagement against the local
    vulnerable lab — see [`LAB_ENGAGEMENT.md`](LAB_ENGAGEMENT.md) for what it established and,
    more usefully, the list of paths it did not reach. The two new entries in

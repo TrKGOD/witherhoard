@@ -41,6 +41,8 @@ from core.html_context import new_probe
 from core.orchestration import WorkflowError, _scope_assets
 from core.pathsafe import is_link_like
 from core.probes import PROBES, ProbeError, choose_probe_parameter, probeable_parameter
+from core.request_shape import (BODY_METHODS, QUERY, RequestShapeError, find_active_probe_approval,
+                                normalize_location, place_probe)
 from core.pipeline.identities import IdentityDirectory
 from core.pipeline.strategies import STRATEGIES
 from core.pipeline.tools import build_pipeline_registry
@@ -276,28 +278,21 @@ class PipelineExecutor:
             return {"reason": "target_or_identity_missing", "needs": [evidence_request(
                 "select_target_endpoint", "an in-scope endpoint with an origin and path is required")]}
         attrs = node["attributes"]
-        method = str(attrs.get("method", "GET")).upper()
-        if method not in _READ_METHODS:
-            # Load-bearing in the executor, not only in planner policy: a reflection probe must
-            # never be sent to an endpoint that changes state.
-            return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
-                "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
         path = str(attrs.get("path", ""))
         if "{" in path:
             return {"reason": "templated_path_needs_a_concrete_identifier", "needs": [evidence_request(
                 "declare_object_identifier", "the path template has no concrete value to probe",
                 endpoint=node["key"])]}
-        names = []
-        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
-            parameter = self.graph.get_node_by_id(edge["dst"])
-            if parameter is None or parameter["node_type"] != "parameter":
-                continue
-            name = str(parameter.get("label") or "").strip()
-            if probeable_parameter(name):
-                names.append(name)
+        names, location_by = self._endpoint_probe_parameters(node)
         parameter, failure = self._select_parameter(
             hypothesis, node, names, kind=strategy.probe,
             request_kind="identify_reflected_parameter")
+        if failure is not None:
+            return failure
+        # The method, and whether an operator approval is required, follow the parameter's input
+        # location: a query parameter stays a read-only GET exactly as before; a form or JSON
+        # parameter is a body-method request the operator must have approved (CAPABILITY_AUDIT #9).
+        method, approval, failure = self._probe_gate(node, location_by.get(parameter))
         if failure is not None:
             return failure
         if strategy.probe:
@@ -310,16 +305,22 @@ class PipelineExecutor:
         else:
             reflection = new_probe()
             probe = {"marker": reflection["marker"], "payload": reflection["payload"], "detail": {}}
-        base = urlsplit(attrs["origin"].rstrip("/") + path)
-        url = urlunsplit((base.scheme, base.netloc, base.path or "/",
-                          urlencode({parameter: probe["payload"]}), ""))
+        try:
+            placed = place_probe(origin=attrs["origin"], path=path, endpoint_method=method,
+                                 location=location_by.get(parameter), parameter=parameter,
+                                 value=probe["payload"])
+        except RequestShapeError as exc:
+            return {"reason": "probe_placement_failed", "needs": [evidence_request(
+                "probe_placement_failed", redact(str(exc))[:200], endpoint=node["key"])]}
         # A probe is meaningful unauthenticated, so a named identity without provisioned
         # credentials degrades to an anonymous probe rather than blocking. ``identity`` records who
         # the request was actually sent as -- never who the hypothesis hoped for -- because the
         # graph projection attributes observed access to it.
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
-        return {"url": url, "method": "GET", "endpoint": node, "marker": probe["marker"],
+        return {"url": placed.url, "method": placed.method, "body": placed.body,
+                "extra_headers": dict(placed.headers), "operator_approval": approval,
+                "location": placed.location, "endpoint": node, "marker": probe["marker"],
                 "payload": probe["payload"], "probe_detail": probe["detail"], "parameter": parameter,
                 "secret_headers": headers or {}, "identity": named if headers else None,
                 "requested_identity": named}
@@ -362,53 +363,131 @@ class PipelineExecutor:
             return chosen[0], None
         return sorted(names)[0], None
 
-    def _plan_sqli(self, hypothesis) -> dict:
-        """A baseline and a quote-delimited true/false boolean pair against one query parameter.
+    def _endpoint_probe_parameters(self, node) -> tuple[list, dict]:
+        """The endpoint's probeable parameter names and where each one lives.
 
-        As narrow as ``_plan_parameter_probe``: read-only endpoints only, no templated path, and only the
-        first alphabetical, non-sensitive, safely-named parameter. The baseline uses an ordinary
-        value so the executor can later tell a genuine boolean differential apart from a
-        parameter whose value always changes the response for reasons having nothing to do with
-        SQL (see the reflection-confound check in ``_execute_sqli``).
+        One reader for every ``single``/``triple`` class, so the planner and the executor agree on
+        both which parameters exist and -- new for non-query input (CAPABILITY_AUDIT #9) -- which
+        input location discovery recorded for each (``core.graph.ingest`` labels a query parameter
+        ``query`` and a form field ``form``). The name decides whether a probe is worth proposing;
+        the location decides how it is placed.
+        """
+        names, location_by = [], {}
+        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
+            parameter = self.graph.get_node_by_id(edge["dst"])
+            if parameter is None or parameter["node_type"] != "parameter":
+                continue
+            name = str(parameter.get("label") or "").strip()
+            if not probeable_parameter(name):
+                continue
+            names.append(name)
+            location_by[name] = str((parameter.get("attributes") or {}).get("location", "query"))
+        return names, location_by
+
+    def _approval_for(self, node, method: str):
+        """The operator approval for a body-method probe of this endpoint, or ``None``.
+
+        A form or JSON body is sent with POST/PUT/PATCH, which the broker treats as state-changing
+        and refuses without a timestamped operator approval (CLAUDE.md rule 6). This never invents
+        one: the operator lists the endpoints they have individually approved for automated benign
+        probing in ``rules_of_engagement.approved_active_probes``, exactly as they configure an
+        SSRF callback, and this returns the matching entry's approval verbatim. No entry, no probe.
+        """
+        attrs = node["attributes"]
+        return find_active_probe_approval(
+            self.rules.get("approved_active_probes"), method=method,
+            path=str(attrs.get("path", "")), origin=str(attrs.get("origin", "")))
+
+    def _probe_gate(self, node, location):
+        """How a probe at ``location`` on this endpoint must be sent, or the failure to report.
+
+        Returns ``(method, operator_approval, None)`` or ``(None, None, {"reason","needs"})``.
+
+        * A **query** probe is read-only and a GET whatever the endpoint's method -- but the
+          endpoint itself must be read-only, which is the long-standing rule for this pipeline and
+          is unchanged. A query parameter recorded on a state-changing endpoint is refused exactly
+          as before.
+        * A **body** probe (form/JSON) is a POST/PUT/PATCH, so it needs both a body-capable
+          endpoint method and the operator approval the broker requires. Either missing fails
+          closed with an evidence request that names what to supply.
+        """
+        attrs = node["attributes"]
+        method = str(attrs.get("method", "GET")).upper()
+        try:
+            loc = normalize_location(location)
+        except RequestShapeError:
+            return None, None, {"reason": "unsupported_input_location", "needs": [evidence_request(
+                "input_location_unsupported",
+                f"a probe cannot yet be placed in input location {location!r}; headers, cookies, "
+                "path segments and multipart are the remainder of CAPABILITY_AUDIT #9",
+                endpoint=node["key"], location=str(location))]}
+        if loc == QUERY:
+            if method not in _READ_METHODS:
+                return None, None, {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
+                    "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
+            return "GET", None, None
+        if method not in BODY_METHODS:
+            return None, None, {"reason": "body_parameter_without_body_method", "needs": [evidence_request(
+                "reconcile_input_location",
+                f"the parameter is recorded as {loc} but the endpoint's method {method or 'unset'} "
+                "cannot carry a body; discovery recorded a contradiction", endpoint=node["key"])]}
+        approval = self._approval_for(node, method)
+        if approval is None:
+            return None, None, {"reason": "operator_approval_required_for_body_probe", "needs": [evidence_request(
+                "approve_active_probe",
+                f"a {loc} probe is a {method} request; rules_of_engagement.approved_active_probes "
+                f"must carry a timestamped operator approval for {method} {attrs.get('path','')} "
+                "before it is sent automatically (CLAUDE.md rule 6)",
+                endpoint=node["key"], method=method)]}
+        return method, approval, None
+
+    def _plan_sqli(self, hypothesis) -> dict:
+        """A baseline and a quote-delimited true/false boolean pair against one parameter.
+
+        As narrow as ``_plan_parameter_probe``: no templated path, and only the first alphabetical,
+        non-sensitive, safely-named parameter. The three values are placed in the parameter's own
+        input location -- the query string for a query parameter (a read-only GET, as always), or a
+        form/JSON body for a body parameter (a POST the operator has approved). The baseline uses an
+        ordinary value so the executor can later tell a genuine boolean differential apart from a
+        parameter whose value always changes the response for reasons having nothing to do with SQL
+        (see the reflection-confound check in ``_execute_sqli``).
         """
         node = self._endpoint(hypothesis)
         if node is None:
             return {"reason": "target_or_identity_missing", "needs": [evidence_request(
                 "select_target_endpoint", "an in-scope endpoint with an origin and path is required")]}
         attrs = node["attributes"]
-        method = str(attrs.get("method", "GET")).upper()
-        if method not in _READ_METHODS:
-            return {"reason": "not_a_read_only_endpoint", "needs": [evidence_request(
-                "operator_pinned_manifests", "only read-only probes run automatically", method=method)]}
         path = str(attrs.get("path", ""))
         if "{" in path:
             return {"reason": "templated_path_needs_a_concrete_identifier", "needs": [evidence_request(
                 "declare_object_identifier", "the path template has no concrete value to probe",
                 endpoint=node["key"])]}
-        names = []
-        for edge in self.graph.edges("ACCEPTS", src_id=node["node_id"]):
-            parameter = self.graph.get_node_by_id(edge["dst"])
-            if parameter is None or parameter["node_type"] != "parameter":
-                continue
-            name = str(parameter.get("label") or "").strip()
-            if probeable_parameter(name):
-                names.append(name)
+        names, location_by = self._endpoint_probe_parameters(node)
         parameter, failure = self._select_parameter(
             hypothesis, node, names, kind="", request_kind="identify_injectable_parameter")
         if failure is not None:
             return failure
-        base = urlsplit(attrs["origin"].rstrip("/") + path)
-
-        def url_for(value):
-            return urlunsplit((base.scheme, base.netloc, base.path or "/",
-                               urlencode({parameter: value}), ""))
-
+        location = location_by.get(parameter)
+        method, approval, failure = self._probe_gate(node, location)
+        if failure is not None:
+            return failure
+        try:
+            placed = {role: place_probe(origin=attrs["origin"], path=path, endpoint_method=method,
+                                        location=location, parameter=parameter, value=value)
+                      for role, value in (("baseline", _SQLI_BASELINE_VALUE),
+                                          ("true_case", _SQLI_TRUE_VALUE),
+                                          ("false_case", _SQLI_FALSE_VALUE))}
+        except RequestShapeError as exc:
+            return {"reason": "probe_placement_failed", "needs": [evidence_request(
+                "probe_placement_failed", redact(str(exc))[:200], endpoint=node["key"])]}
         named = hypothesis.get("required_identity")
         headers = self.identities.secret_headers(named) if named else None
-        return {"urls": {"baseline": url_for(_SQLI_BASELINE_VALUE), "true_case": url_for(_SQLI_TRUE_VALUE),
-                         "false_case": url_for(_SQLI_FALSE_VALUE)},
+        return {"requests": {role: {"url": p.url, "method": p.method, "body": p.body}
+                             for role, p in placed.items()},
+                "extra_headers": dict(placed["baseline"].headers), "operator_approval": approval,
                 "payloads": {"true_case": _SQLI_TRUE_VALUE, "false_case": _SQLI_FALSE_VALUE},
-                "method": "GET", "endpoint": node, "parameter": parameter, "secret_headers": headers or {},
+                "method": placed["baseline"].method, "endpoint": node, "parameter": parameter,
+                "location": placed["baseline"].location, "secret_headers": headers or {},
                 "identity": named if headers else None, "requested_identity": named}
 
     def _plan_ssrf(self, hypothesis) -> dict:
@@ -563,6 +642,23 @@ class PipelineExecutor:
                        {"task_id": task_id,
                         "artifacts": result["catalogued"] + extra["catalogued"]})
 
+    @staticmethod
+    def _attach_body(manifest: dict, source: dict) -> dict:
+        """Copy any request body, Content-Type header and operator approval from a plan onto a manifest.
+
+        One definition, so the single-probe path and the SQLi triple cannot drift on how a
+        body-located probe becomes a broker request. ``source`` carries ``body`` /
+        ``extra_headers`` / ``operator_approval`` only for a form or JSON probe; a query probe
+        leaves the manifest a plain read-only GET exactly as before.
+        """
+        if source.get("body") is not None:
+            manifest["body"] = source["body"]
+        if source.get("extra_headers"):
+            manifest["headers"] = dict(source["extra_headers"])
+        if source.get("operator_approval"):
+            manifest["operator_approval"] = source["operator_approval"]
+        return manifest
+
     def _send_single_probe(self, hypothesis, strategy, plan) -> dict:
         """Send one brokered read-only probe and return the validation request it produced.
 
@@ -584,13 +680,16 @@ class PipelineExecutor:
                 "target_outside_engagement_assets", [evidence_request(
                     "scope_review", "the target is not covered by an explicit engagement asset")])}
         nonce = uuid.uuid4().hex[:10]
+        location = plan.get("location", QUERY)
+        where = "query parameter" if location == QUERY else f"{location} (operator-approved)"
         manifest = {
             "request_id": f"pl-{nonce}-r", "method": plan["method"], "url": plan["url"],
-            "purpose": f"Authorized read-only {strategy.title.lower()} probe for hypothesis "
-                       f"{hid[4:16]} (deterministic pipeline; benign probe, no executing payload "
-                       "and no state change)",
+            "purpose": f"Authorized {strategy.title.lower()} probe for hypothesis "
+                       f"{hid[4:16]} in a {where} (deterministic pipeline; benign probe, no "
+                       "executing payload and no destructive effect)",
             "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
             "max_response_bytes": 65536, "follow_redirects": False}
+        self._attach_body(manifest, plan)
         try:
             pinned = [self._pin(manifest)]
             created = self.workflow.create_plan(self.engagement_id, {"tasks": [{
@@ -692,9 +791,13 @@ class PipelineExecutor:
 
         # Evidence-led escalation. Only once the parser has established that markup survived is an
         # *executing* payload justified, and only if a driver was configured. Firing one
-        # speculatively would be the behaviour this framework exists not to have.
+        # speculatively would be the behaviour this framework exists not to have. The DOM prober
+        # drives a GET with the probe in the query string, so escalation applies only to a
+        # query-located reflection; a form/JSON-body reflection establishes markup survival and
+        # stops at INCONCLUSIVE until a body-aware execution prober exists (CAPABILITY_AUDIT #9).
         if (record.comparison.get("structural_injection") and self.execution_driver is not None
-                and strategy.vulnerability_class == "reflected_input"):
+                and strategy.vulnerability_class == "reflected_input"
+                and plan.get("location", QUERY) == QUERY):
             escalated = self._observe_execution(plan, task_id, hid, strategy)
             if escalated is not None:
                 # The independent validator must re-judge the evidence that actually supported the
@@ -863,19 +966,26 @@ class PipelineExecutor:
         cannot tell the two apart from a genuine logic difference.
         """
         hid = hypothesis["hypothesis_id"]
-        subset = self._scope_subset(plan["urls"]["baseline"])
+        requests = plan["requests"]
+        subset = self._scope_subset(requests["baseline"]["url"])
         if not subset:
             return self._inconclusive("target_outside_engagement_assets", [evidence_request(
                 "scope_review", "the target is not covered by an explicit engagement asset")])
         nonce = uuid.uuid4().hex[:10]
         roles = ("baseline", "true_case", "false_case")
         tags = {"baseline": "b", "true_case": "t", "false_case": "f"}
-        manifests = {role: {
-            "request_id": f"pl-{nonce}-{tags[role]}", "method": "GET", "url": plan["urls"][role],
-            "purpose": f"Authorized read-only SQL-injection boolean probe for hypothesis {hid[4:16]} "
-                       "(deterministic pipeline; non-destructive quote-delimited technique)",
+        location = plan.get("location", QUERY)
+        where = "query" if location == QUERY else location + " (operator-approved)"
+        manifests = {role: self._attach_body({
+            "request_id": f"pl-{nonce}-{tags[role]}", "method": requests[role]["method"],
+            "url": requests[role]["url"],
+            "purpose": f"Authorized SQL-injection boolean probe for hypothesis {hid[4:16]} in a "
+                       f"{where} parameter (deterministic pipeline; non-destructive quote-delimited "
+                       "technique)",
             "secret_headers": plan.get("secret_headers") or {}, "timeout_seconds": 8,
-            "max_response_bytes": 65536, "follow_redirects": False} for role in roles}
+            "max_response_bytes": 65536, "follow_redirects": False},
+            {"body": requests[role]["body"], "extra_headers": plan.get("extra_headers"),
+             "operator_approval": plan.get("operator_approval")}) for role in roles}
         try:
             pinned = {role: self._pin(manifests[role]) for role in roles}
             created = self.workflow.create_plan(self.engagement_id, {"tasks": [{

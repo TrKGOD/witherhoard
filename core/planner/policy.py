@@ -8,6 +8,7 @@ class, or auto-run a state-changing test. It never grants authorization — it o
 from __future__ import annotations
 
 from core.active_executor import ActiveExecutionError, _validate_request_scope
+from core.request_shape import find_active_probe_approval
 
 
 class PolicyValidator:
@@ -33,6 +34,26 @@ class PolicyValidator:
         if not origin:
             return None
         return origin.rstrip("/") + (path or "/")
+
+    def _preapproved_active_probe(self, target_id) -> bool:
+        """Whether the operator pre-approved automated active probing of this endpoint.
+
+        A body-located probe (form/JSON) is a POST/PUT/PATCH and therefore state-changing. Rather
+        than flip the blanket ``human_approval_required_for_state_changes`` switch for the whole
+        engagement, the operator approves such probes one endpoint+method at a time in
+        ``rules_of_engagement.approved_active_probes`` -- the same record the broker requires on the
+        request and the executor attaches. A matching, complete entry lifts the state-change block
+        for THAT endpoint only; every other state-changing test stays blocked.
+        """
+        if not target_id:
+            return False
+        node = self.graph.get_node_by_id(target_id)
+        if node is None:
+            return False
+        attrs = node.get("attributes", {})
+        return find_active_probe_approval(
+            self.rules.get("approved_active_probes"), method=str(attrs.get("method", "")),
+            path=str(attrs.get("path", "")), origin=str(attrs.get("origin", ""))) is not None
 
     def _identity_authorized(self, identity_key: str | None) -> bool:
         if not identity_key:
@@ -68,7 +89,7 @@ class PolicyValidator:
         if test_class not in self.allowed:
             return "BLOCKED", "test_class_not_allowed"
 
-        if state_changing and self.require_approval:
+        if state_changing and self.require_approval and not self._preapproved_active_probe(target_id):
             return "BLOCKED", "awaiting_operator_approval_for_state_change"
 
         return "READY", None

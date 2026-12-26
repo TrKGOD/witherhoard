@@ -43,9 +43,10 @@ DIMENSIONS: dict[str, tuple] = {
 
 SUBJECT_TYPES = frozenset(subject for subjects in DIMENSIONS.values() for subject in subjects)
 
-#: Input locations a parameter can live in. The pipeline currently probes only ``query``
-#: (CAPABILITY_AUDIT.md §5 #9); the rest are tracked so they are visible as gaps rather than
-#: silently absent from the coverage picture.
+#: Input locations a parameter can live in. The pipeline probes ``query`` and -- since
+#: CAPABILITY_AUDIT.md §5 #9 was partly closed -- operator-approved ``form_body`` and ``json_body``
+#: (``core.request_shape``). ``path``, ``header``, ``cookie`` and ``multipart`` are still tracked
+#: but not probed, so they are visible as gaps rather than silently absent from the coverage picture.
 INPUT_LOCATIONS = ("query", "path", "header", "cookie", "form_body", "json_body", "multipart")
 
 #: Planner hypothesis category -> the oracle's vulnerability class, read straight from the

@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from core.benchmark.vulnerable_lab import _PASSWD_FIXTURE, _evaluate_template
 from core.browser.execution import EXECUTED, NOT_EXECUTED, ExecutionObservation
 from core.coverage import CoverageLedger
 from core.execution_ledger import ExecutionLedger
@@ -26,6 +27,7 @@ from core.graph import AttackGraph, GraphIngestor
 from core.pipeline import AssessmentPipeline, IdentityDirectory, build_pipeline_registry
 from core.pipeline.executor import (PipelineExecutor, _SQLI_BASELINE_VALUE,
                                    _SQLI_FALSE_VALUE, _SQLI_TRUE_VALUE)
+from core.pipeline.strategies import STRATEGIES
 from core.planner import PlannerBudget
 from core.regression import REGRESSION_DETECTED, RegressionTester
 from core.regression.stage import RETEST_VALIDATOR
@@ -123,6 +125,45 @@ class AccessPolicyFixture(BaseHTTPRequestHandler):
                 self._send(200, f"<html><body>fetching {url}</body></html>".encode(), "text/html")
             else:
                 self._send(200, {"status": "queued"})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        # Non-query input locations (CAPABILITY_AUDIT #9): a probe arriving in a form body or a
+        # JSON document, not the query string. The routes below are read-only in effect -- they
+        # evaluate or look up the submitted value and return a result; nothing is stored -- which
+        # is why an operator can legitimately approve them for automated probing. The raw body is
+        # recorded in `hits` so a test can prove the probe travelled in the body, not the URL.
+        path = urlsplit(self.path).path
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+        who = self.tokens.get(self.headers.get("Authorization", ""))
+        type(self).hits.append((f"{path} [POST body={raw}]", who))
+        if "application/json" in self.headers.get("Content-Type", ""):
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except ValueError:
+                parsed = {}
+            values = {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+        else:
+            values = {k: (v[0] if v else "") for k, v in parse_qs(raw, keep_blank_values=True).items()}
+
+        if path == "/api/render":
+            # Vulnerable: the JSON-body `template` field is evaluated as a template, so an SSTI
+            # probe's arithmetic comes back as its product between the probe's own fences.
+            self._send(200, f"<html><body><p>{_evaluate_template(values.get('template', ''))}</p></body></html>".encode(),
+                       "text/html")
+        elif path == "/api/safe-render":
+            # Safe: the same field is escaped and never evaluated -- a true negative for SSTI.
+            self._send(200, f"<html><body><p>{escape(values.get('template', ''))}</p></body></html>".encode(),
+                       "text/html")
+        elif path == "/api/lookup":
+            # Vulnerable: the form-body `doc` field reaches a file read, so a traversal to the
+            # fixture returns its content signature.
+            if "etc/passwd" in values.get("doc", ""):
+                self._send(200, _PASSWD_FIXTURE.encode(), "text/plain; charset=utf-8")
+            else:
+                self._send(404, {"error": "not found"})
         else:
             self._send(404, {"error": "not found"})
 
@@ -1188,6 +1229,120 @@ class BflaRoleTrustTests(PipelineBase):
         self.assertEqual(plan["first_identity"], "admin")
         self.assertEqual(plan["second_identity"], "alice")
         self.assertEqual(plan["baseline_role"], "admin-role")
+
+
+class NonQueryInputLocationTests(PipelineBase):
+    """CAPABILITY_AUDIT #9: a probe carried in a POST body -- a form field or a JSON document --
+    rather than the query string, executed through the broker and judged by the same oracle.
+
+    Each body probe is a POST, which the broker treats as state-changing and refuses without a
+    timestamped operator approval (CLAUDE.md rule 6). The operator approves these specific
+    read-only-in-effect endpoints in ``rules_of_engagement.approved_active_probes``; nothing here
+    auto-fires a POST the operator did not individually approve, which the fail-closed test proves.
+    """
+
+    APPROVED_AT = "2026-06-01T00:00:00+00:00"
+
+    def rules(self):
+        def approve(path):
+            return {"method": "POST", "path": path, "approved_by": "lab-operator",
+                    "approved_at": self.APPROVED_AT,
+                    "reason": "Lab endpoint approved for automated benign read-only body probing"}
+        # "state-changing-http" is what authorizes POST at the broker's plan gate at all
+        # (core/orchestration.create_plan); the methodology classes authorize the hypotheses; and
+        # human_approval_required_for_state_changes stays True so every POST manifest must still
+        # carry the per-request operator approval approved_active_probes supplies.
+        return {"allowed_test_classes": CLASSES + ["web-ssti", "web-path-traversal",
+                                                   "web-open-redirect", "state-changing-http"],
+                "approved_active_probes": [approve("/api/render"), approve("/api/safe-render"),
+                                           approve("/api/lookup")]}
+
+    def seed_body_endpoint(self, path, *, parameter, location, method="POST", authorize="alice"):
+        verb = method.upper()
+        node = self.ingest.register_endpoint(verb, self.origin, path, trust="observed",
+                                             provenance="discovery")
+        param = self.graph.upsert_node(
+            "parameter", f"{verb} {self.origin}{path}#{parameter}", label=parameter,
+            attributes={"name": parameter, "location": location}, trust="observed",
+            provenance=[{"source": "discovery"}], confidence=0.5)
+        self.graph.upsert_edge(node, "ACCEPTS", param, trust="observed",
+                               provenance=[{"source": "discovery"}])
+        if authorize:
+            self.ingest.register_identity(authorize)
+            self.ingest.authorize_access(authorize, node)
+        return node
+
+    def _hyp(self, endpoint_id, category, parameter):
+        return {"hypothesis_id": "hyp-" + (category[:3] + "a" * 12)[:12], "category": category,
+                "target_node_id": endpoint_id, "required_identity": "alice", "parameter": parameter}
+
+    def _validated_findings(self):
+        return self.connection.execute(
+            "SELECT COUNT(*) c FROM findings WHERE status='validated'").fetchone()["c"]
+
+    def test_json_body_ssti_is_confirmed_through_the_broker(self):
+        self.seed_body_endpoint("/api/render", parameter="template", location="json")
+        self.pipeline().run()
+
+        ssti = self.hypothesis(category="ssti")
+        self.assertEqual(ssti["status"], "SUPPORTED")
+        # The probe travelled in the JSON body, not the URL: the recorded request line carries the
+        # probe's arithmetic in its POST body.
+        posts = self.target_requests("/api/render")
+        self.assertTrue(posts, "a POST reached the render endpoint")
+        self.assertTrue(any("POST body=" in line and "7919" in line for line, _who in posts),
+                        "the SSTI probe's arithmetic must be in the request body, not the query")
+        # The broker executed it as a POST -- GET could not have carried the body.
+        self.assertIn("POST", {e["request"].get("method") for e in self.http_executions()})
+        self.assertGreaterEqual(self._validated_findings(), 1)
+
+    def test_form_body_traversal_is_confirmed_through_the_broker(self):
+        self.seed_body_endpoint("/api/lookup", parameter="doc", location="form")
+        self.pipeline().run()
+
+        traversal = self.hypothesis(category="path_traversal")
+        self.assertEqual(traversal["status"], "SUPPORTED")
+        posts = self.target_requests("/api/lookup")
+        self.assertTrue(any("POST body=" in line and "etc" in line for line, _who in posts),
+                        "the traversal probe must travel in the form body")
+        self.assertIn("POST", {e["request"].get("method") for e in self.http_executions()})
+        self.assertGreaterEqual(self._validated_findings(), 1)
+
+    def test_a_safe_json_render_is_refuted_not_a_false_positive(self):
+        # The same JSON-body shape, correctly defended (escaped, never evaluated): the oracle must
+        # REFUTE it, so the body path does not manufacture a finding where there is none.
+        self.seed_body_endpoint("/api/safe-render", parameter="template", location="json")
+        self.pipeline().run()
+        self.assertEqual(self.hypothesis(category="ssti")["status"], "REFUTED")
+        self.assertEqual(self._validated_findings(), 0)
+
+    def test_a_body_probe_without_operator_approval_fails_closed(self):
+        # /api/unapproved is a body endpoint that is NOT in approved_active_probes. The executor
+        # must refuse to plan it, and the whole pipeline must send it nothing.
+        endpoint = self.seed_body_endpoint("/api/unapproved", parameter="template", location="json")
+        executor = PipelineExecutor(self.lab.workflow, self.lab.engagement_id, self.graph,
+                                    IdentityDirectory(IDENTITIES), project_root=self.lab.root)
+        plan = executor._plan_parameter_probe(self._hyp(endpoint, "ssti", "template"),
+                                              STRATEGIES["ssti"])
+        self.assertEqual(plan.get("reason"), "operator_approval_required_for_body_probe")
+        self.assertNotIn("url", plan)
+
+        self.pipeline().run()
+        self.assertEqual(self.target_requests("/api/unapproved"), [],
+                         "an unapproved body endpoint must never be probed")
+        self.assertEqual(self._validated_findings(), 0)
+
+    def test_the_scope_gate_rejects_an_out_of_scope_body_target_like_a_get(self):
+        # The scope gate every manifest passes through (core/orchestration.create_plan ->
+        # _validate_request_scope) takes no method, so a body POST is confined to exactly the same
+        # assets as a GET. An in-scope target is accepted; an out-of-scope one is refused the same.
+        from core.active_executor import ActiveExecutionError, _validate_request_scope
+        scope = json.loads(self.connection.execute(
+            "SELECT scope_json FROM engagements WHERE engagement_id=?",
+            (self.lab.engagement_id,)).fetchone()["scope_json"])
+        _validate_request_scope(self.origin + "/api/render", scope, ["127.0.0.1"])  # in scope: ok
+        with self.assertRaises(ActiveExecutionError):
+            _validate_request_scope("http://10.10.10.10/api/render", scope, ["127.0.0.1"])
 
 
 if __name__ == "__main__":
